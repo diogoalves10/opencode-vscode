@@ -15,7 +15,8 @@
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
-    "onView:opencodeChat.view"
+    "onView:opencodeChat.view",
+    "onStartupFinished"
   ],
   "contributes": {
     "viewsContainers": {

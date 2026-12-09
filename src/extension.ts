@@ -1,6 +1,17 @@
 import * as vscode from "vscode"
 import { ChatViewProvider } from "./chatView"
-import { fileToPart, selectionToPart } from "./context"
+import { fileToPart, rangeToPart, relativePath, selectionToPart } from "./context"
+import {
+  agentForCodeAction,
+  buildExplainPrompt,
+  buildFixPrompt,
+  clampRangeToLineCount,
+  parseCodeActionPayload,
+  planCodeActions,
+  type CodeActionPayload,
+  type DiagnosticLike,
+  type TextRangeLike,
+} from "./core/codeActions"
 import { prepareInlineChat } from "./core/inlineChat"
 import { isInsideFolders } from "./core/paths"
 import { OpencodeBridge } from "./opencodeClient"
@@ -36,6 +47,19 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),
     vscode.commands.registerCommand("opencodeChat.addFile", (uri?: vscode.Uri) => addFile(provider, uri)),
     vscode.commands.registerCommand("opencodeChat.inlineChat", () => inlineChat(provider)),
+    // Acções de código (T23): comando interno, sem entrada na paleta —
+    // só o `CodeActionProvider` abaixo o invoca, com o payload validado
+    // pelo núcleo (`parseCodeActionPayload`).
+    vscode.commands.registerCommand("opencodeChat.codeAction", (payload?: unknown) =>
+      runCodeAction(provider, payload),
+    ),
+    vscode.languages.registerCodeActionsProvider(
+      { scheme: "file" },
+      new OpenCodeCodeActionProvider(),
+      {
+        providedCodeActionKinds: [vscode.CodeActionKind.QuickFix, vscode.CodeActionKind.Refactor],
+      },
+    ),
     vscode.commands.registerCommand("opencodeChat.restartServer", () => provider.restart()),
     vscode.commands.registerCommand("opencodeChat.showLogs", () => output.show()),
   )
@@ -96,6 +120,161 @@ async function inlineChat(provider: ChatViewProvider): Promise<void> {
   })
   if (instruction === undefined) return
   await provider.sendInlineChat(item, instruction, [item.chip.label, editor.document.uri.fsPath])
+}
+
+/** O URI está dentro de alguma pasta do workspace? (a guarda de T21/T22). */
+function isInWorkspace(uri: vscode.Uri): boolean {
+  const folders = vscode.workspace.workspaceFolders
+  return (
+    !!folders &&
+    folders.length > 0 &&
+    isInsideFolders(
+      uri.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+    )
+  )
+}
+
+function toTextRange(range: vscode.Range): TextRangeLike {
+  return {
+    startLine: range.start.line,
+    startCharacter: range.start.character,
+    endLine: range.end.line,
+    endCharacter: range.end.character,
+  }
+}
+
+function toVscodeRange(range: TextRangeLike): vscode.Range {
+  return new vscode.Range(range.startLine, range.startCharacter, range.endLine, range.endCharacter)
+}
+
+function severityLabel(severity: vscode.DiagnosticSeverity): string {
+  switch (severity) {
+    case vscode.DiagnosticSeverity.Warning:
+      return "Aviso"
+    case vscode.DiagnosticSeverity.Information:
+      return "Informação"
+    case vscode.DiagnosticSeverity.Hint:
+      return "Dica"
+    default:
+      return "Erro"
+  }
+}
+
+function toDiagnosticLike(diagnostic: vscode.Diagnostic): DiagnosticLike {
+  const code =
+    typeof diagnostic.code === "string" || typeof diagnostic.code === "number"
+      ? diagnostic.code
+      : diagnostic.code?.value
+  return {
+    message: diagnostic.message,
+    range: toTextRange(diagnostic.range),
+    severity: severityLabel(diagnostic.severity),
+    ...(diagnostic.source ? { source: diagnostic.source } : {}),
+    ...(code !== undefined ? { code } : {}),
+  }
+}
+
+/**
+ * Acções de código (T23): na lâmpada do editor, "Corrigir com OpenCode"
+ * para os diagnósticos do contexto (quick fix, com os diagnósticos
+ * anexados para aparecer também na vista de Problemas) e "Explicar com
+ * OpenCode" para a seleção pedida (refactor). Quem decide o que oferecer
+ * é o núcleo puro (`planCodeActions`); aqui só se converte entre as
+ * formas do VS Code e as do núcleo e se embrulha o payload no comando —
+ * executar é `runCodeAction`. Só ficheiros do workspace (`scheme: file`
+ * no registo e a mesma guarda do contexto implícito): nem a lâmpada
+ * aparece fora do projeto. A extensão activa também em
+ * `onStartupFinished` (ver `package.json`) para registar este provider
+ * antes de a vista ser aberta: sem isso, a lâmpada só existia depois
+ * de abrir o painel pela primeira vez.
+ */
+class OpenCodeCodeActionProvider implements vscode.CodeActionProvider {
+  provideCodeActions(
+    document: vscode.TextDocument,
+    range: vscode.Range | vscode.Selection,
+    context: vscode.CodeActionContext,
+  ): vscode.CodeAction[] {
+    if (document.uri.scheme !== "file" || !isInWorkspace(document.uri)) return []
+    const fileLabel = relativePath(document.uri)
+    const planned = planCodeActions({
+      diagnostics: context.diagnostics.map(toDiagnosticLike),
+      range: toTextRange(range),
+      only: context.only?.value,
+    })
+    return planned.map((action) => {
+      const kind =
+        action.intent === "fix" ? vscode.CodeActionKind.QuickFix : vscode.CodeActionKind.Refactor
+      const codeAction = new vscode.CodeAction(action.title, kind)
+      if (action.intent === "fix") codeAction.diagnostics = [...context.diagnostics]
+      const payload: CodeActionPayload = {
+        intent: action.intent,
+        uri: document.uri.toString(),
+        fileLabel,
+        range: action.range,
+        diagnostics: action.diagnostics,
+      }
+      codeAction.command = {
+        title: action.title,
+        command: "opencodeChat.codeAction",
+        arguments: [payload],
+      }
+      return codeAction
+    })
+  }
+}
+
+/**
+ * Executa a acção escolhida na lâmpada (T23): valida o payload pelo
+ * núcleo, confirma outra vez que o ficheiro está no workspace (o menu
+ * pode ter ficado aberto enquanto o documento mudava de sítio), reabre
+ * o documento e manda o prompt já montado pelo núcleo ao chat
+ * (`sendCodeAction`: agente `build` para corrigir — com a gama do erro
+ * como contexto, ou o ficheiro inteiro havendo vários diagnósticos —
+ * e `plan` para explicar, com a seleção fotografada). As gamas são
+ * aparadas ao documento actual antes de ler texto: entre oferecer e
+ * executar, o ficheiro pode ter encolhido. Payload inválido (o comando
+ * invocado à mão, sem acção nenhuma) não faz nada.
+ */
+async function runCodeAction(provider: ChatViewProvider, raw: unknown): Promise<void> {
+  const payload = parseCodeActionPayload(raw)
+  if (!payload) return
+  const uri = vscode.Uri.parse(payload.uri)
+  if (uri.scheme !== "file" || !isInWorkspace(uri)) {
+    void vscode.window.showInformationMessage("Este ficheiro está fora do projeto.")
+    return
+  }
+  let document: vscode.TextDocument
+  try {
+    document = await vscode.workspace.openTextDocument(uri)
+  } catch {
+    void vscode.window.showInformationMessage(`Ficheiro não encontrado: ${payload.fileLabel}.`)
+    return
+  }
+  const agent = agentForCodeAction(payload.intent)
+  if (payload.intent === "explain") {
+    const clamped = clampRangeToLineCount(payload.range, document.lineCount)
+    if (!clamped) return
+    const range = toVscodeRange(clamped)
+    if (range.isEmpty) {
+      void vscode.window.showInformationMessage("A seleção já não existe no ficheiro.")
+      return
+    }
+    const text = buildExplainPrompt(payload.fileLabel, clamped)
+    if (!text) return
+    await provider.sendCodeAction(rangeToPart(document, range), text, agent, [])
+    return
+  }
+  const text = buildFixPrompt(payload.fileLabel, payload.diagnostics)
+  if (!text) return
+  const [first] = payload.diagnostics
+  const clampedFirst = first ? clampRangeToLineCount(first.range, document.lineCount) : undefined
+  const item =
+    payload.diagnostics.length === 1 && clampedFirst
+      ? rangeToPart(document, toVscodeRange(clampedFirst))
+      : fileToPart(uri)
+  await provider.sendCodeAction(item, text, agent, [payload.fileLabel, uri.fsPath])
 }
 
 export async function deactivate(): Promise<void> {

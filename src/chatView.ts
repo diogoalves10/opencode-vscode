@@ -228,6 +228,49 @@ export class ChatViewProvider
   ): Promise<void> {
     const request = prepareInlineChat(instruction, item.chip.kind === "selection")
     if (!request) return
+    await this.sendPreparedPrompt(item, request.text, request.agent, candidates, "envio inline")
+  }
+
+  /**
+   * Acção de código (T23, lâmpada do editor): "Corrigir com OpenCode" e
+   * "Explicar com OpenCode" chegam já com texto e agente decididos pelo
+   * núcleo (`buildFixPrompt`/`buildExplainPrompt` e `agentForCodeAction`
+   * em `src/core/codeActions.ts`) e o contexto já fotografado
+   * (`rangeToPart`/`fileToPart` em `src/context.ts`). O envio é o mesmo
+   * do inline — modelo predefinido, fila de T18 se ocupado, retomar a
+   * fila pausada, sem tocar nos chips do input — com duas diferenças:
+   * ao fim foca a vista do chat, para a resposta (ou o erro) se ver sem
+   * ir procurar a sidebar, e só com candidatos de caminho (o corrigir)
+   * se regista a espera do diff do ficheiro de T22 — explicar não mexe
+   * em ficheiros, não há diff para abrir. Texto vazio não envia nada.
+   */
+  async sendCodeAction(
+    item: ChipWithPart,
+    text: string,
+    agent: AgentName,
+    candidates: readonly string[] = [],
+  ): Promise<void> {
+    const prepared = text.trim()
+    if (!prepared) return
+    await this.sendPreparedPrompt(item, prepared, agent, candidates, "ação de código")
+    await vscode.commands.executeCommand("opencodeChat.view.focus")
+  }
+
+  /**
+   * Envio partilhado do inline (T22) e das acções de código (T23): texto
+   * e agente já preparados por quem chama, contexto `item` já
+   * fotografado. Com candidatos de caminho a entrega regista a espera
+   * do diff do ficheiro-alvo (`deliverPrompt`); sem eles, não há espera
+   * nenhuma. Falha ao ligar/entregar só fica registada no canal de
+   * saída e mostrada no chat — quem chama não precisa de a apanhar.
+   */
+  private async sendPreparedPrompt(
+    item: ChipWithPart,
+    text: string,
+    agent: AgentName,
+    candidates: readonly string[],
+    logContext: string,
+  ): Promise<void> {
     try {
       await this.ensureConnected()
       const bridge = this.bridge
@@ -236,14 +279,17 @@ export class ChatViewProvider
       const entry: QueuedSend = {
         id: randomUUID(),
         sessionID: sid,
-        text: request.text,
+        text,
         modelID: this.modelOptions()[0].modelID,
-        agent: request.agent,
+        agent,
         chips: [item.chip],
-        parts: [item.part, { type: "text", text: request.text }],
+        parts: [item.part, { type: "text", text }],
         // O rótulo da seleção traz `#L10-20`: para o casamento com o diff
         // fica só o caminho (`parseFileRef`); o absoluto não tem sufixo.
-        inlineFileCandidates: candidates.map((c) => parseFileRef(c).path),
+        // Sem candidatos (explicar, T23) não há espera do diff de T22.
+        ...(candidates.length > 0
+          ? { inlineFileCandidates: candidates.map((c) => parseFileRef(c).path) }
+          : {}),
       }
       // Enviar à mão retoma a fila pausada, como no `send` (T18).
       if (this.messageQueue.paused) this.messageQueue.resume()
@@ -258,7 +304,7 @@ export class ChatViewProvider
       // Mensagem nova depois de um revert: o "Refazer" deixa de fazer sentido.
       this.post({ type: "redoAvailable", available: false })
     } catch (err) {
-      this.output.appendLine(`[chat] envio inline falhou: ${errorMessage(err)}`)
+      this.output.appendLine(`[chat] ${logContext} falhou: ${errorMessage(err)}`)
       this.post({ type: "error", message: errorMessage(err) })
       this.post({ type: "status", state: "error", message: errorMessage(err) })
     }
