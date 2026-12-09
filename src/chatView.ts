@@ -5,6 +5,7 @@ import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "
 import type { ChipWithPart } from "./context"
 import { parseModelID } from "./core/model"
 import { isInsideFolders, parseFileRef } from "./core/paths"
+import { PendingPermissions } from "./core/permissions"
 import type { AgentName, FromWebview, ModelOption, ToWebview } from "./protocol"
 
 type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
@@ -30,6 +31,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Incrementa a cada dispose/restart: um connect() antigo não pode atribuir estado. */
   private generation = 0
   private busy = false
+  /** Permissões pendentes da sessão activa, para repor no webview recriado (o SDK v1 não as lista). */
+  private readonly pending = new PendingPermissions()
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -88,7 +91,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const sid = await bridge.createSession()
     if (this.bridge !== bridge) return
-    this.sessionID = sid
+    this.setSessionID(sid)
     this.busy = false
     this.post({ type: "sessionReset", sessionID: sid })
     this.post({ type: "status", state: "ready" })
@@ -202,6 +205,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: "sessionReset", sessionID: this.sessionID })
       await this.replayHistory(this.bridge, this.sessionID)
       this.postChips()
+      this.postPendingPermissions()
       await this.resync()
       return
     }
@@ -248,7 +252,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (this.bridge !== bridge || this.sessionID !== sid) return
       this.busy = state === "busy"
       this.post({ type: "status", state })
-      for (const request of perms) this.post({ type: "permission", request })
+      // O SDK v1 devolve [] aqui; as pendentes vêm do mapa guardado nos eventos.
+      for (const request of perms) this.pending.add(request)
+      this.postPendingPermissions()
     } catch (err) {
       this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
     }
@@ -287,7 +293,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return
       }
       this.bridge = created
-      this.sessionID = sid
+      this.setSessionID(sid)
       this.busy = false
       this.post({ type: "sessionReset", sessionID: sid })
       this.post({ type: "status", state: "ready" })
@@ -307,8 +313,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.generation++
     this.bridge?.dispose()
     this.bridge = undefined
-    this.sessionID = undefined
+    this.setSessionID(undefined)
     this.busy = false
+  }
+
+  /** Muda a sessão activa e, com ela, as permissões pendentes guardadas (as da sessão anterior caem). */
+  private setSessionID(sid: string | undefined): void {
+    this.sessionID = sid
+    this.pending.setSession(sid)
+  }
+
+  /** Volta a enviar ao webview as permissões ainda pendentes da sessão activa. */
+  private postPendingPermissions(): void {
+    const sid = this.sessionID
+    if (!sid) return
+    for (const request of this.pending.forSession(sid)) {
+      this.post({ type: "permission", request })
+    }
   }
 
   // ---------- Ações ----------
@@ -396,8 +417,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           delta: ev.delta,
         })
       case "permission":
+        this.pending.add(ev.request)
         return this.post({ type: "permission", request: ev.request })
       case "permissionResolved":
+        this.pending.resolve(ev.permissionID)
         return this.post({ type: "permissionResolved", permissionID: ev.permissionID })
       case "status":
         return this.post({ type: "status", state: ev.state })
