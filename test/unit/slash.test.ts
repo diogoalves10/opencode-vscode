@@ -4,8 +4,10 @@ import {
   BUILTIN_SLASH_COMMANDS,
   filterSlashCommands,
   findModelOption,
+  hasUserMessage,
   lastUserMessageID,
   parseSlash,
+  revertMessageIDOf,
   slashCommandOptions,
   slashMenuQuery,
   sliceBeforeRevert,
@@ -171,6 +173,39 @@ test("lastUserMessageID: última do utilizador com id, ou undefined", () => {
   )
   assert.equal(lastUserMessageID([{ role: "assistant" }, { role: "user" }]), undefined)
   assert.equal(lastUserMessageID([]), undefined)
+})
+
+test("hasUserMessage: só ids de mensagens do utilizador da lista (T17)", () => {
+  const msgs = [
+    { role: "user", id: "msg_u1" },
+    { role: "assistant" },
+    { role: "user", id: "msg_u2" },
+    { role: "assistant", id: "msg_a1" },
+    { role: "user" },
+  ]
+  assert.equal(hasUserMessage(msgs, "msg_u1"), true)
+  assert.equal(hasUserMessage(msgs, "msg_u2"), true)
+  // id do assistente, id desconhecido (ex.: o UUID provisório do envio ao
+  // vivo), id vazio e lista vazia não são pontos de retorno válidos.
+  assert.equal(hasUserMessage(msgs, "msg_a1"), false)
+  assert.equal(hasUserMessage(msgs, "00000000-0000-1000-0000-000000000001"), false)
+  assert.equal(hasUserMessage(msgs, ""), false)
+  assert.equal(hasUserMessage([], "msg_u1"), false)
+})
+
+test("revertMessageIDOf: lê Session.revert.messageID, tolerante ao resto (T17)", () => {
+  assert.equal(
+    revertMessageIDOf({ id: "ses_1", revert: { messageID: "msg_u2", snapshot: "abc" } }),
+    "msg_u2",
+  )
+  assert.equal(revertMessageIDOf({ id: "ses_1" }), undefined)
+  assert.equal(revertMessageIDOf({ revert: {} }), undefined)
+  assert.equal(revertMessageIDOf({ revert: { messageID: "" } }), undefined)
+  assert.equal(revertMessageIDOf({ revert: { messageID: 42 } }), undefined)
+  assert.equal(revertMessageIDOf({ revert: "msg_u2" }), undefined)
+  assert.equal(revertMessageIDOf(null), undefined)
+  assert.equal(revertMessageIDOf(undefined), undefined)
+  assert.equal(revertMessageIDOf("ses_1"), undefined)
 })
 
 test("sliceBeforeRevert: corta na mensagem revertida, sem mexer na entrada", () => {

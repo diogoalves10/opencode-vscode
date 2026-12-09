@@ -2,8 +2,9 @@
  * Lógica pura dos slash commands (sem imports de `vscode`, testável em Node):
  * parsing de `/comando argumentos`, catálogo de comandos incorporados,
  * conversão dos comandos do projeto vindos de `GET /command` do SDK v1,
- * filtragem do menu e dois auxiliares do `/undo`/`/redo` (última mensagem do
- * utilizador e mensagens visíveis antes de um revert).
+ * filtragem do menu e auxiliares do `/undo`/`/redo` e dos checkpoints (T17):
+ * última mensagem do utilizador, mensagens visíveis antes de um revert,
+ * confirmação de uma mensagem do utilizador e ponto de retorno da sessão.
  *
  * Só importa tipos do protocolo: um import de valor sem extensão não
  * resolveria quando o Node corre os testes `.ts` como ESM.
@@ -193,6 +194,37 @@ export function lastUserMessageID(
     if (m.role === "user" && m.id) return m.id
   }
   return undefined
+}
+
+/**
+ * `true` se `messageID` é de uma mensagem do utilizador desta lista já
+ * convertida. É a guarda do "Voltar a este ponto" (T17): o webview só manda
+ * o id que viu na mensagem, e ids que o servidor não conhece nessa sessão —
+ * por exemplo o UUID provisório de uma bolha que ainda não foi associada
+ * ao id real (ou de uma invocação de slash, que nunca o é), que nunca
+ * chega ao histórico com esse id — não podem ir para o `session.revert`.
+ * Id do assistente, id vazio e lista vazia valem `false`.
+ */
+export function hasUserMessage(
+  messages: readonly { role: string; id?: string }[],
+  messageID: string,
+): boolean {
+  if (!messageID) return false
+  return messages.some((m) => m.role === "user" && m.id === messageID)
+}
+
+/**
+ * Ponto de retorno de uma sessão do servidor (`Session.revert.messageID` do
+ * SDK v1): a partir desta mensagem a sessão está revertida e um
+ * `session.unrevert` repõe tudo. Devolve `undefined` sem revert ou com forma
+ * inesperada. É a mesma leitura que o corte do histórico (`sliceBeforeRevert`)
+ * faz e que alimenta o botão "Refazer" (T17).
+ */
+export function revertMessageIDOf(session: unknown): string | undefined {
+  const revert = asRecord(session)?.revert
+  const rec = asRecord(revert)
+  const id = rec?.messageID
+  return typeof id === "string" && id !== "" ? id : undefined
 }
 
 /**

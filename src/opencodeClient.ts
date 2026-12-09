@@ -12,7 +12,7 @@ import {
 } from "./core/events"
 import { toContextLimits } from "./core/contextUsage"
 import { toMentionResults } from "./core/mentions"
-import { sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
+import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
 import {
   isTaskTool,
@@ -137,6 +137,16 @@ export class OpencodeBridge implements IOpencodeBridge {
     if (res.error) throw new Error(`Não foi possível refazer a mensagem: ${errText(res.error)}`)
   }
 
+  async getRevertMessageID(sessionID: string): Promise<string | undefined> {
+    // `session.get` do SDK v1: o revert activo vive em `Session.revert`
+    // (a mesma leitura que `history` faz para o corte `sliceBeforeRevert`).
+    const res = await this.client.session.get({ path: { id: sessionID }, query: this.query })
+    if (res.error || !res.data) {
+      throw new Error(`Não foi possível ler o ponto de retorno da sessão: ${errText(res.error)}`)
+    }
+    return revertMessageIDOf(res.data)
+  }
+
   async initSession(sessionID: string, providerID: string, modelID: string, messageID: string): Promise<void> {
     this.activeModelLabel = `${providerID}/${modelID}`
     const res = await this.client.session.init({
@@ -232,7 +242,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     let revertMessageID: string | undefined
     try {
       const sess = await this.client.session.get({ path: { id: sessionID }, query: this.query })
-      if (!sess.error && sess.data) revertMessageID = sess.data.revert?.messageID
+      if (!sess.error && sess.data) revertMessageID = revertMessageIDOf(sess.data)
     } catch {
       revertMessageID = undefined
     }
@@ -463,10 +473,20 @@ export class OpencodeBridge implements IOpencodeBridge {
     switch (ev.type) {
       case "message.updated": {
         const info = ev.properties.info
+        // Primeira vez que este id aparece (ainda não está em `roles`, que
+        // o histórico também alimenta): se for do utilizador, emite-se o id
+        // real para o checkpoint da bolha enviada ao vivo (T17). As
+        // actualizações seguintes do mesmo id não voltam a emitir.
+        const firstSeen = !this.roles.has(info.id)
         this.roles.set(info.id, info.role)
+        const out: BridgeEvent[] = []
+        if (firstSeen && info.role === "user") {
+          out.push({ kind: "userMessage", sessionID: info.sessionID, messageID: info.id })
+        }
         // Erros do provider chegam dentro da mensagem do assistente
         const err = info.role === "assistant" ? (info as { error?: unknown }).error : undefined
-        return err ? [{ kind: "error", sessionID: info.sessionID, message: errText(err) }] : []
+        if (err) out.push({ kind: "error", sessionID: info.sessionID, message: errText(err) })
+        return out
       }
       case "message.part.updated": {
         // parts de mensagens do utilizador voltam pelo SSE: descartar

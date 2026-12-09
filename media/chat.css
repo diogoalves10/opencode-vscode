@@ -83,6 +83,18 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
   border-radius: 6px; padding: 6px 8px;
 }
 .msg.user .text { white-space: pre-wrap; }
+/* checkpoint por mensagem (T17) */
+.msg-actions { display: flex; margin-top: 6px; }
+.revert-btn { font-size: 0.85em; padding: 2px 8px; }
+
+/* barra do refazer depois de voltar atrás (T17) */
+.redo-bar {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; border-top: 1px solid var(--vscode-panel-border);
+  color: var(--vscode-descriptionForeground); font-size: 0.85em;
+}
+.redo-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.redo-btn { flex: none; }
 .msg.assistant { display: flex; flex-direction: column; gap: 6px; }
 .separator {
   text-align: center; color: var(--vscode-descriptionForeground);

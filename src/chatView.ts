@@ -3,11 +3,13 @@ import * as path from "node:path"
 import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
 import { fileToPart, type ChipWithPart } from "./context"
+import { PendingUserMessageIDs } from "./core/checkpoints"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
 import {
   findModelOption,
+  hasUserMessage,
   lastUserMessageID,
   parseSlash,
   slashCommandOptions,
@@ -54,6 +56,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private busy = false
   /** Permissões pendentes da sessão activa, para repor no webview recriado (o SDK v1 não as lista). */
   private readonly pending = new PendingPermissions()
+  /**
+   * Ids provisórios das mensagens enviadas ao vivo nesta sessão, por
+   * associar ao id real do servidor (T17): é o que liga a bolha otimista
+   * ao `message.updated` do utilizador, para o "Voltar a este ponto"
+   * funcionar logo na primeira conversa e não só no histórico reposto.
+   */
+  private readonly pendingUserMessages = new PendingUserMessageIDs()
   /** Última lista de tarefas da sessão activa (`todo.updated`/`session.todo`), para repor no webview recriado. */
   private todos: UiTodo[] = []
   /**
@@ -378,6 +387,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "permissionReply":
         await this.bridge?.replyPermission(msg.sessionID, msg.permissionID, msg.response)
         return
+      case "revertToMessage":
+        return this.revertToMessage(msg.messageID)
+      case "redoRevert":
+        return this.redoRevert()
       case "setMode":
         if (isPermissionMode(msg.mode)) this.setPermissionMode(msg.mode)
         return
@@ -395,6 +408,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.bridge && this.sessionID) {
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
+      // As bolhas voltam do histórico já com o id real (T17): os provisórios
+      // pendentes eram da vista anterior e já não têm bloco onde trocar.
+      this.pendingUserMessages.clear()
       await this.replayHistory(this.bridge, this.sessionID)
       this.postChips()
       this.postPendingPermissions()
@@ -549,6 +565,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
     }
     await this.resyncTodos(bridge, sid)
+    await this.resyncRedo(bridge, sid)
+  }
+
+  /**
+   * Relê o ponto de retorno da sessão (`Session.revert` no servidor) e repõe
+   * a barra do "Refazer" (T17): cobre a vista recriada e o rearranque, onde
+   * o `redoAvailable` do revert ao vivo já não existe. Falha só fica no canal
+   * de saída e mantém o estado que o webview já tem.
+   */
+  private async resyncRedo(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const revertID = await bridge.getRevertMessageID(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.post({ type: "redoAvailable", available: revertID !== undefined })
+    } catch (err) {
+      this.output.appendLine(`[chat] ler ponto de retorno falhou: ${errorMessage(err)}`)
+    }
   }
 
   /**
@@ -726,6 +759,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (sid !== this.sessionID) {
       this.todos = []
       this.autoReplied.clear()
+      // Os provisórios por associar são da sessão anterior: trocá-la (ou
+      // perder a ligação) descarta a fila do checkpoint ao vivo (T17).
+      this.pendingUserMessages.setSession(sid)
       // O uso (tokens/custo) é da sessão anterior: a nova recomeça do zero e
       // o histórico reposto volta a enchê-lo.
       this.usage.reset()
@@ -829,7 +865,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
       const items = [...this.chips.values()]
       const parts: PromptPart[] = [...items.map((i) => i.part), { type: "text", text }]
-      this.post({ type: "userMessage", id: randomUUID(), text, chips: items.map((i) => i.chip) })
+      // Bolha otimista com id provisório: fica na fila à espera do id real
+      // (`userMessage` da bridge) que o troca no webview (T17). Só o `send`
+      // põe provisórios na fila — os slash commands não, e as mensagens que
+      // geram no servidor chegam sem pendente e são ignoradas na associação.
+      const tempID = randomUUID()
+      this.pendingUserMessages.add(tempID, sid)
+      this.post({ type: "userMessage", id: tempID, text, chips: items.map((i) => i.chip) })
       this.busy = true
       this.post({ type: "status", state: "busy" })
       // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
@@ -840,12 +882,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       try {
         await bridge.prompt(sid, { parts, providerID: parsed.providerID, modelID: parsed.modelID, agent })
       } catch (err) {
+        // O servidor não aceitou: este provisório nunca vai ter id real e
+        // não pode roubar a associação da mensagem seguinte (T17).
+        this.pendingUserMessages.discard(tempID)
         this.busy = false
         this.postChips() // mantém os chips
         throw err
       }
       for (const i of items) this.chips.delete(i.chip.id)
       this.postChips()
+      // Mensagem nova depois de um revert: a conversa segue outro ramo e o
+      // "Refazer" (T17) deixa de fazer sentido nesta vista.
+      this.post({ type: "redoAvailable", available: false })
     } catch (err) {
       this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
       this.post({ type: "error", message: errorMessage(err) })
@@ -906,9 +954,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /**
-   * Confirmação modal de `/undo` e `/redo`: o revert/unrevert do OpenCode
-   * repõem ficheiros do projeto inteiro a partir de snapshots e podem apagar
-   * alterações feitas fora do agente (incidente T06c/T11).
+   * Confirmação modal de `/undo`, de `/redo` e dos checkpoints (T17): o
+   * revert/unrevert do OpenCode repõem ficheiros do projeto inteiro a partir
+   * de snapshots e podem apagar alterações feitas fora do agente (incidente
+   * T06c/T11). O texto é o mesmo nos três sítios; só muda o rótulo do botão.
    */
   private async confirmRevertRedo(action: string): Promise<boolean> {
     const confirm = await vscode.window.showWarningMessage(
@@ -917,6 +966,105 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       action,
     )
     return confirm === action
+  }
+
+  /**
+   * Reverte a sessão a partir de `targetID` (T11/T17): a confirmação modal, o
+   * `session.revert`, o reset da vista com o histórico cortado
+   * (`sliceBeforeRevert` na bridge) e o ressincronizar são exactamente os do
+   * `/undo` — só muda o alvo e o texto do separador. Depois do reset vem o
+   * `redoAvailable: true`, para o "Refazer" aparecer já a seguir ao reset.
+   */
+  private async applyRevert(
+    bridge: IOpencodeBridge,
+    sid: string,
+    targetID: string,
+    label: string,
+  ): Promise<void> {
+    if (!(await this.confirmRevertRedo("Desfazer"))) return
+    await bridge.revertSession(sid, targetID)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    this.post({ type: "sessionReset", sessionID: sid, label })
+    // O reset apaga as bolhas e o histórico reposto já traz os ids reais:
+    // nenhum provisório pendente tem bloco onde possa ser trocado (T17).
+    this.pendingUserMessages.clear()
+    this.post({ type: "redoAvailable", available: true })
+    this.usage.reset()
+    await this.replayHistory(bridge, sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    await this.resync()
+  }
+
+  /** Repõe as mensagens revertidas (T11/T17): o mesmo caminho de `applyRevert` ao contrário, com o "Refazer" a desaparecer. */
+  private async applyUnrevert(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    if (!(await this.confirmRevertRedo("Refazer"))) return
+    await bridge.unrevertSession(sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
+    this.pendingUserMessages.clear()
+    this.post({ type: "redoAvailable", available: false })
+    this.usage.reset()
+    await this.replayHistory(bridge, sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    await this.resync()
+  }
+
+  /**
+   * Botão "Voltar a este ponto" de uma mensagem do utilizador (T17): valida o
+   * id contra o histórico da sessão activa. As bolhas enviadas ao vivo já
+   * trazem o id real (`userMessageID` troca o provisório quando o servidor
+   * anuncia a mensagem), mas um id que aí não esteja — por exemplo o
+   * provisório de uma invocação de slash, que nunca é associado — falha
+   * aqui com um aviso em vez de ir para o `session.revert`. Com id válido,
+   * é o mesmo caminho do `/undo`.
+   */
+  private async revertToMessage(messageID: string): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const targetID = typeof messageID === "string" ? messageID.trim() : ""
+      const history = targetID ? await bridge.history(sid) : []
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (!hasUserMessage(history, targetID)) {
+        this.post({
+          type: "error",
+          message: "Esta mensagem não está no histórico desta sessão, por isso não há ponto a que voltar.",
+        })
+        return
+      }
+      await this.applyRevert(bridge, sid, targetID, "Voltou a este ponto")
+    } catch (err) {
+      this.reportError(err, "voltar a este ponto falhou")
+    }
+  }
+
+  /** Botão "Refazer" da barra de checkpoint (T17): o mesmo caminho do `/redo`. */
+  private async redoRevert(): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      await this.applyUnrevert(bridge, sid)
+    } catch (err) {
+      this.reportError(err, "refazer falhou")
+    }
   }
 
   private async serverSlash(
@@ -951,25 +1099,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           this.post({ type: "error", message: "Não há mensagem para desfazer." })
           return
         }
-        if (!(await this.confirmRevertRedo("Desfazer"))) return
-        await bridge.revertSession(sid, targetID)
-        if (this.bridge !== bridge || this.sessionID !== sid) return
-        this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem desfeita" })
-        this.usage.reset()
-        await this.replayHistory(bridge, sid)
-        if (this.bridge !== bridge || this.sessionID !== sid) return
-        await this.resync()
+        await this.applyRevert(bridge, sid, targetID, "Última mensagem desfeita")
         return
       }
       if (kind === "redo") {
-        if (!(await this.confirmRevertRedo("Refazer"))) return
-        await bridge.unrevertSession(sid)
-        if (this.bridge !== bridge || this.sessionID !== sid) return
-        this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
-        this.usage.reset()
-        await this.replayHistory(bridge, sid)
-        if (this.bridge !== bridge || this.sessionID !== sid) return
-        await this.resync()
+        await this.applyUnrevert(bridge, sid)
         return
       }
 
@@ -1070,6 +1204,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private onEvent(ev: BridgeEvent): void {
     if (ev.kind === "disconnected") {
+      // Um `message.updated` perdido na queda não volta pela reconexão: os
+      // provisórios pendentes já não podem ser associados com segurança
+      // (o id real seguinte seria de outra mensagem), por isso a fila cai.
+      this.pendingUserMessages.clear()
       this.post({ type: "status", state: "error", message: "Ligação perdida, a reconectar…" })
       return
     }
@@ -1086,6 +1224,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {
     switch (ev.kind) {
+      case "userMessage": {
+        // `onEvent` já filtrou para a sessão activa; aqui associa-se o id
+        // real ao provisório mais antigo pendente e avisa-se o webview para
+        // trocar o id da bolha (T17). Sem pendente (slash/comando do
+        // projeto) a associação devolve undefined e nada se envia.
+        const association = this.pendingUserMessages.associate(ev.sessionID, ev.messageID)
+        if (!association) return
+        return this.post({ type: "userMessageID", tempID: association.tempID, messageID: association.messageID })
+      }
       case "part":
         this.usage.addPart(ev.part)
         this.post({ type: "partUpdate", part: ev.part })

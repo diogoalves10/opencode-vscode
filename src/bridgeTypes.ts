@@ -35,6 +35,14 @@ export interface CommandArgs {
 
 /** Eventos do servidor, já filtrados e convertidos para o formato da UI. */
 export type BridgeEvent =
+  /**
+   * Primeira vez que o servidor anuncia uma mensagem do utilizador
+   * (`message.updated` com `role === "user"`): traz o id real (`msg_…`)
+   * para a extensão o associar ao id provisório da bolha enviada ao vivo
+   * (T17) e o botão "Voltar a este ponto" passar a usar o id do servidor.
+   * Só a primeira vez por `messageID`; as seguintes são actualizações.
+   */
+  | { kind: "userMessage"; sessionID: string; messageID: string }
   | { kind: "part"; sessionID: string; part: UiPart }
   | { kind: "delta"; sessionID: string; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { kind: "permission"; request: PermissionRequest }
@@ -86,6 +94,12 @@ export interface IOpencodeBridge extends vscode.Disposable {
   revertSession(sessionID: string, messageID: string): Promise<void>
   /** `/redo`: repõe as mensagens revertidas (`session.unrevert`); repõe ficheiros do projeto inteiro. */
   unrevertSession(sessionID: string): Promise<void>
+  /**
+   * Ponto de retorno da sessão (`Session.revert.messageID` do SDK v1, via
+   * `session.get`), ou `undefined` se a sessão não está revertida: é o que
+   * liga o botão "Refazer" dos checkpoints (T17) ao repor a vista.
+   */
+  getRevertMessageID(sessionID: string): Promise<string | undefined>
   /** `/init`: cria/atualiza o `AGENTS.md` (`session.init`); `messageID` tem de ser `msg_`+26. */
   initSession(sessionID: string, providerID: string, modelID: string, messageID: string): Promise<void>
   /** Comando do projeto (`session.command`); a resposta chega por eventos SSE. */

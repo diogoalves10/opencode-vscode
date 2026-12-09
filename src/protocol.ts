@@ -166,6 +166,15 @@ export type FromWebview =
   /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
   | { type: "addFileChip"; path: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
+  /**
+   * Botão "Voltar a este ponto" de uma mensagem do utilizador (T17):
+   * `session.revert` a partir dessa mensagem, com a mesma confirmação modal
+   * do `/undo`. A extensão valida que o id é mesmo uma mensagem do utilizador
+   * desta sessão antes de chamar o servidor.
+   */
+  | { type: "revertToMessage"; messageID: string }
+  /** Botão "Refazer" da barra de checkpoint (T17): `session.unrevert`, com a mesma confirmação modal do `/redo`. */
+  | { type: "redoRevert" }
   /** Seletor de modo / `Shift+Tab` no input: a extensão guarda o modo só em memória (cada arranque começa em `ask`) e confirma com `modeChanged`. */
   | { type: "setMode"; mode: PermissionMode }
   /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */
@@ -184,16 +193,30 @@ export type ToWebview =
       mode: PermissionMode
     }
   | { type: "status"; state: "starting" | "ready" | "busy" | "idle" | "error"; message?: string }
-  /** `label` é o texto do separador (omissão mantém "Nova sessão"); usado pelo `/undo`/`/redo`. */
+  /** `label` é o texto do separador (omissão mantém "Nova sessão"); usado pelo `/undo`/`/redo` e pelos checkpoints (T17). Esconde a barra do "Refazer": um `redoAvailable` a seguir pode voltar a mostrá-la. */
   | { type: "sessionReset"; sessionID: string; label?: string }
+  /**
+   * Há mensagens revertidas para refazer (`Session.revert` no servidor, ou um
+   * revert acabado de fazer nesta vista): `true` mostra a barra com o botão
+   * "Refazer" (T17), `false` esconde-a. Substitui o estado anterior, como os
+   * `todos` e o `contextUsage`.
+   */
+  | { type: "redoAvailable"; available: boolean }
   /** Lista completa do menu de slash commands (incorporados + projeto), para o webview filtrar. */
   | { type: "slashCommands"; commands: SlashCommandOption[] }
   | { type: "agentChanged"; agent: AgentName }
   /** Modo de permissão actual (confirmação do `setMode`, do `/plan`/`/build` e do `init`). */
   | { type: "modeChanged"; mode: PermissionMode }
   | { type: "modelChanged"; modelID: string }
-  /** Mensagem do utilizador, mostrada logo ao enviar. */
+  /** Mensagem do utilizador, mostrada logo ao enviar. `id` é provisório (UUID) nas enviadas ao vivo, ou o real (`msg_…`) quando vem do histórico. */
   | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }
+  /**
+   * O servidor já deu id real à mensagem enviada ao vivo (T17): o webview
+   * troca o id do bloco (`data-message-id`) de `tempID` para `messageID`,
+   * para o botão "Voltar a este ponto" usar o id do servidor. Sem bloco
+   * com esse provisório (a vista foi reposta entretanto), é ignorada.
+   */
+  | { type: "userMessageID"; tempID: string; messageID: string }
   /** Cria ou substitui uma part (identificada por part.id). */
   | { type: "partUpdate"; part: UiPart }
   /** Acrescenta texto a uma part text/reasoning em streaming. */

@@ -30,11 +30,14 @@
  *      commands da bridge, com os mesmos argumentos de `src/opencodeClient.ts`
  *      e a conversão de `src/core/slash.ts`, numa sessão nova com
  *      `gateway/muse-ember`: a) `GET /command` sem erro; b) dois prompts
- *      ("Responde só: um"/"dois"), cada um até `session.idle`; c) `/undo`
- *      (`session.revert` da última mensagem do utilizador; `session.get`
+ *      ("Responde só: um"/"dois"), cada um até `session.idle`, verificando
+ *      (T17) que o `message.updated` com `role === "user"` chega DEPOIS do
+ *      prompt já com o id real (`msg_…`) — é esse id, capturado ao vivo e
+ *      não lido do histórico, que os passos c)/d) usam); c) `/undo`
+ *      (`session.revert` desse id capturado ao vivo; `session.get`
  *      mostra `revert.messageID` e o histórico cortado com `sliceBeforeRevert`
  *      tem 1 só mensagem do utilizador); d) `/redo` (`session.unrevert`; o
- *      revert desaparece); e) `/compact` (`session.summarize` com o modelo
+ *      revert desaparece e a mensagem volta ao histórico cortado); e) `/compact` (`session.summarize` com o modelo
  *      em uso, até idle, sem erro); f) `/init` (`session.init` com
  *      `messageID = toServerMessageID(randomUUID())`, como o chatView —
  *      um UUID puro é rejeitado pelo servidor; cria o `AGENTS.md`);
@@ -349,6 +352,11 @@ async function runScenario(scenario) {
   let subagentSnapshot // snapshot final do tracker, para a verificação e o resumo
   let subagentChildrenCount = 0 // nº de filhas que `session.children` devolveu
   const roles = new Map() // messageID -> role, para descartar parts do utilizador (como na bridge)
+  // Checkpoint ao vivo (T17): ids reais das mensagens do utilizador desta
+  // sessão, na ordem em que o `message.updated` (role "user") os anuncia —
+  // a mesma primeira-vez-por-id que a bridge emite como `userMessage`.
+  const liveUserMessages = []
+  const seenLiveUserMessages = new Set()
   const toolParts = new Map() // partID -> nome da tool (UiPart.type === "tool")
   const replied = new Set() // permissionIDs já respondidos, para não responder duas vezes
   const permissionAsked = new Set() // IDs com permission.updated/permission.asked nesta sessão
@@ -522,6 +530,17 @@ async function runScenario(scenario) {
           case "message.updated": {
             const info = ev.properties.info
             roles.set(info.id, info.role)
+            // (T17) Só a primeira vez por id e só desta sessão: é o id real
+            // `msg_…` que a extensão associa ao provisório da bolha ao vivo.
+            if (
+              info.role === "user" &&
+              info.sessionID === sessionID &&
+              !seenLiveUserMessages.has(info.id)
+            ) {
+              seenLiveUserMessages.add(info.id)
+              liveUserMessages.push(info.id)
+              log(`message.updated do utilizador (ao vivo): ${info.id}`)
+            }
             if (info.role === "assistant" && info.error) {
               eventError ??= errText(info.error)
               log(`erro na mensagem do assistente: ${eventError}`)
@@ -690,11 +709,43 @@ async function runScenario(scenario) {
     results.beforeUndo = { total: before.length, user: userCount(before) }
     log(`slash b) histórico: ${before.length} mensagens (${results.beforeUndo.user} do utilizador)`)
 
-    // c) /undo: session.revert da última mensagem do utilizador (bridge.revertSession);
+    // b2) Checkpoint ao vivo (T17): depois de cada prompt, o servidor tem de
+    //     ter anunciado a mensagem do utilizador em `message.updated` já com
+    //     o id real `msg_…` — é esse id (capturado ao vivo, como a bridge
+    //     emite em `userMessage`) que os passos c)/d) passam ao revert, em
+    //     vez do id lido do histórico. Tem de coincidir com a última mensagem
+    //     do utilizador do histórico e estar lá contida.
+    const historyUserIDs = before.filter((m) => m.info.role === "user").map((m) => m.info.id)
+    const historyTargetID = lastUserMessageID(asHistory(before))
+    if (!historyTargetID) throw new Error("slash b2) nenhuma mensagem do utilizador no histórico.")
+    if (liveUserMessages.length === 0) {
+      throw new Error(
+        "slash b2) nenhum message.updated com role=user chegou depois dos prompts: sem id ao vivo não há checkpoint para a bolha enviada ao vivo.",
+      )
+    }
+    for (const id of liveUserMessages) {
+      if (!/^msg_/.test(id)) {
+        throw new Error(`slash b2) o message.updated do utilizador devia trazer um id msg_…, trouxe ${id}.`)
+      }
+      if (!historyUserIDs.includes(id)) {
+        throw new Error(`slash b2) o id ao vivo ${id} não está no histórico do utilizador (${historyUserIDs.join(", ")}).`)
+      }
+    }
+    const liveTargetID = liveUserMessages[liveUserMessages.length - 1]
+    if (liveTargetID !== historyTargetID) {
+      throw new Error(
+        `slash b2) a última mensagem ao vivo devia ser a última do utilizador do histórico (${historyTargetID}), é ${liveTargetID}.`,
+      )
+    }
+    results.checkpoint = { liveUserMessageIDs: [...liveUserMessages], targetID: liveTargetID }
+    log(
+      `slash b2) checkpoint ao vivo: message.updated role=user trouxe ${liveUserMessages.join(", ")} (último = ${liveTargetID}, o mesmo do histórico)`,
+    )
+
+    // c) /undo: session.revert do id capturado AO VIVO em b2 (bridge.revertSession);
     //    session.get mostra revert.messageID e o corte (sliceBeforeRevert, como
     //    bridge.history) deixa 1 só mensagem do utilizador.
-    const targetID = lastUserMessageID(asHistory(before))
-    if (!targetID) throw new Error("slash c) nenhuma mensagem do utilizador no histórico para reverter.")
+    const targetID = liveTargetID
     const rev = await client.session.revert({
       path: { id: sessionID },
       query,
@@ -737,6 +788,17 @@ async function runScenario(scenario) {
     log(
       `slash d) unrevert ok, revert desaparecido; histórico ${rawRestored.length} mensagens (${results.redo.user} do utilizador)`,
     )
+    // (T17) O unrevert repõe a mensagem revertida a partir do id ao vivo:
+    // sem revert na sessão, o histórico visível volta a ter as 2 mensagens
+    // do utilizador de antes do undo, incluindo esse id.
+    const restoredUserIDs = rawRestored.filter((m) => m.info.role === "user").map((m) => m.info.id)
+    if (results.redo.user !== results.beforeUndo.user || !restoredUserIDs.includes(targetID)) {
+      throw new Error(
+        `slash d) o unrevert devia repor ${results.beforeUndo.user} mensagens do utilizador incluindo ${targetID}; histórico tem ${results.redo.user} (${restoredUserIDs.join(", ")}).`,
+      )
+    }
+    results.redo.checkpointRestored = true
+    log(`slash d) checkpoint reposto: ${targetID} voltou ao histórico (${restoredUserIDs.join(", ")})`)
 
     // e) /compact: session.summarize com o modelo em uso (bridge.summarizeSession) até idle.
     const compactIdle = armIdle()
@@ -937,9 +999,12 @@ async function runScenario(scenario) {
     )
     log(`slash b) prompts feitos; histórico com ${r.beforeUndo?.total} mensagens (${r.beforeUndo?.user} do utilizador)`)
     log(
+      `slash b2) checkpoint ao vivo (T17): message.updated role=user com ${r.checkpoint?.liveUserMessageIDs?.join(", ") ?? "?"}; revert com o id ao vivo ${r.checkpoint?.targetID ?? "?"} (o mesmo do histórico)`,
+    )
+    log(
       `slash c) undo de ${r.undo?.targetID}: cruas ${r.undo?.rawTotal} (${r.undo?.rawUser} do utilizador) -> cortado ${r.undo?.visibleTotal} (${r.undo?.visibleUser} do utilizador)`,
     )
-    log(`slash d) redo: revert desaparecido; histórico com ${r.redo?.total} mensagens (${r.redo?.user} do utilizador)`)
+    log(`slash d) redo: revert desaparecido, checkpoint ${r.redo?.checkpointRestored ? "reposto" : "?"}; histórico com ${r.redo?.total} mensagens (${r.redo?.user} do utilizador)`)
     log(
       `slash e/f) /compact e /init sem erro (messageID do /init: ${r.initMessageID}); AGENTS.md criado em ${workDir}`,
     )

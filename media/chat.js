@@ -25,6 +25,10 @@
     // e cada arranque começa em "ask" (vem no `init`).
     mode: "",
     busy: false,
+    // Barra "Refazer" (T17): a extensão é quem sabe se a sessão está revertida
+    // (`redoAvailable`); um `sessionReset` apaga-a, um `redoAvailable` a seguir
+    // pode voltar a mostrá-la.
+    canRedo: false,
     slashCommands: BUILTIN_SLASH_COMMANDS.map((c) => ({ ...c })),
     slashIndex: 0,
     slashDismissedFor: null,
@@ -36,6 +40,10 @@
     mentionPendingQuery: null,
     parts: new Map(), // partID -> { part, el }
     blocks: new Map(), // messageID -> elemento do bloco
+    // Bolhas do utilizador por id corrente -> { box, ref }: o id começa
+    // provisório nas enviadas ao vivo e passa ao real do servidor quando
+    // chega `userMessageID` (T17); o botão lê sempre o `ref` actual.
+    userBlocks: new Map(),
     permissions: new Map(), // permissionID -> elemento
     todos: [],
     todosOpen: true,
@@ -341,6 +349,18 @@
 
   const list = h("div", "messages")
   list.setAttribute("role", "log")
+  // Barra do checkpoint revertido (T17): aparece depois de um revert/undo e
+  // o "Refazer" pede `redoRevert` (a extensão confirma antes do unrevert).
+  const redoWrap = h("div", "redo-bar hidden")
+  const redoText = h("span", "redo-text", "Sessão revertida: há mensagens para refazer.")
+  const redoBtn = h("button", "btn secondary redo-btn", "Refazer")
+  redoBtn.type = "button"
+  redoBtn.title = "Refazer as mensagens revertidas (pede confirmação)"
+  redoBtn.addEventListener("click", () => {
+    if (!S.canRedo || S.busy) return
+    post({ type: "redoRevert" })
+  })
+  redoWrap.append(redoText, redoBtn)
   const chipsRow = h("div", "chips hidden")
   // Lista de tarefas do agente, colapsável, por cima do input (acima do rodapé).
   const todosWrap = h("div", "todos hidden")
@@ -358,7 +378,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, usageWrap, list, chipsRow, todosWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, redoWrap, chipsRow, todosWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -702,6 +722,16 @@
     statusText.textContent = state === "error" ? message || "Erro" : labels[state] || state
     S.busy = state === "busy"
     updateSend()
+    renderRedo()
+  }
+
+  // ---------- checkpoint revertido (T17) ----------
+  // A disponibilidade vem da extensão (`redoAvailable`, alimentado pelo
+  // `Session.revert` do servidor); aqui só se mostra/esconde a barra e se
+  // desliga o botão enquanto o agente trabalha (a extensão recusa na mesma).
+  function renderRedo() {
+    redoWrap.classList.toggle("hidden", !S.canRedo)
+    redoBtn.disabled = !S.canRedo || S.busy
   }
 
   // ---------- contexto e custo (T15) ----------
@@ -797,6 +827,25 @@
         renderChips(m.chips, row)
         box.append(row)
       }
+      // Checkpoint (T17): voltar a este ponto repõe conversa e ficheiros a
+      // partir desta mensagem; quem confirma (modal) e valida o id é a
+      // extensão. O id vive no bloco (`data-message-id`) e no `ref` partilhado
+      // com o mapa de bolhas: nas mensagens enviadas ao vivo começa
+      // provisório e o `userMessageID` troca-o pelo real do servidor, por
+      // isso o clique lê o valor actual e não um id fechado na criação.
+      const ref = { id: typeof m.id === "string" ? m.id : "" }
+      if (ref.id) box.dataset.messageId = ref.id
+      const actions = h("div", "msg-actions")
+      const revertBtn = h("button", "btn secondary revert-btn", "Voltar a este ponto")
+      revertBtn.type = "button"
+      revertBtn.title = "Repor a conversa e os ficheiros antes desta mensagem (pede confirmação)"
+      revertBtn.addEventListener("click", () => {
+        const messageID = box.dataset.messageId || ref.id
+        if (messageID) post({ type: "revertToMessage", messageID })
+      })
+      actions.append(revertBtn)
+      box.append(actions)
+      if (ref.id) S.userBlocks.set(ref.id, { box, ref })
       list.append(box)
     })
   }
@@ -1103,13 +1152,22 @@
         list.textContent = ""
         S.parts.clear()
         S.blocks.clear()
+        S.userBlocks.clear()
         S.permissions.clear()
         S.todos = []
         renderTodos()
         renderUsage(null)
+        // O reset apaga a barra do "Refazer"; o `redoAvailable` que a
+        // extensão manda a seguir a um revert volta a mostrá-la.
+        S.canRedo = false
+        renderRedo()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
+        break
+      case "redoAvailable":
+        S.canRedo = !!m.available
+        renderRedo()
         break
       case "slashCommands":
         if (Array.isArray(m.commands) && m.commands.length) {
@@ -1132,6 +1190,19 @@
       case "userMessage":
         userMessage(m)
         break
+      case "userMessageID": {
+        // O servidor já deu o id real à bolha enviada ao vivo (T17): troca-se
+        // o id do bloco (data-*) e a chave do mapa, para o botão passar a
+        // usar o id `msg_…`. Sem bloco com esse provisório (a vista foi
+        // reposta/reset entretanto), ignora-se calado.
+        const entry = S.userBlocks.get(m.tempID)
+        if (!entry || typeof m.messageID !== "string" || !m.messageID) break
+        S.userBlocks.delete(m.tempID)
+        entry.ref.id = m.messageID
+        entry.box.dataset.messageId = m.messageID
+        S.userBlocks.set(m.messageID, entry)
+        break
+      }
       case "partUpdate":
         upsertPart(m.part)
         break
