@@ -49,6 +49,40 @@ export class PendingPermissions {
   }
 }
 
+/**
+ * Validação de uma resposta manual a uma permissão vinda do webview (T33):
+ * devolve a mensagem de erro em português de Portugal quando a resposta
+ * não pode ser enviada, ou `undefined` quando pode. Sem isto, responder
+ * sem ligação (`bridge` undefined) ou para outra sessão que não a activa
+ * terminava em silêncio — o webview já tinha desactivado os botões do
+ * cartão do pedido e ele ficava desactivado e pendente sem explicação.
+ * Em falha, quem chama avisa o webview (`permissionFailed`) para voltar
+ * a activar o cartão e mostrar o erro.
+ */
+export function validatePermissionReply(input: {
+  activeSessionID: string | undefined
+  hasBridge: boolean
+  sessionID: unknown
+  permissionID: unknown
+}): string | undefined {
+  const { activeSessionID, hasBridge, sessionID, permissionID } = input ?? {}
+  if (
+    typeof sessionID !== "string" ||
+    sessionID.trim() === "" ||
+    typeof permissionID !== "string" ||
+    permissionID.trim() === ""
+  ) {
+    return "Pedido de permissão inválido: não foi possível responder."
+  }
+  if (!hasBridge) {
+    return "Não há ligação ao servidor: não foi possível responder ao pedido de permissão."
+  }
+  if (!activeSessionID || sessionID !== activeSessionID) {
+    return "Este pedido de permissão é de outra sessão: não foi possível responder-lhe."
+  }
+  return undefined
+}
+
 // ---------- Modos de permissão (T14) ----------
 
 /** Modos pela ordem do ciclo do `Shift+Tab` (a mesma do seletor no cabeçalho). */

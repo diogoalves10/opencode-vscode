@@ -1,11 +1,16 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  buildWorkspaceMentionExcludeGlob,
+  EMPTY_MENTION_EXCLUDE_DIRS,
+  EMPTY_MENTION_MAX_FILES,
+  isEmptyMentionQuery,
   MENTION_DEBOUNCE_MS,
   MENTION_MAX_RESULTS,
   mentionAtCursor,
   removeMentionFragment,
   toMentionResults,
+  workspaceMentionResults,
 } from "../../src/core/mentions.ts"
 
 // ---------- mentionAtCursor ----------
@@ -95,4 +100,115 @@ test("toMentionResults: limita a 20 por defeito e respeita um limite menor", () 
 
 test("constantes do menu: debounce de 150 ms", () => {
   assert.equal(MENTION_DEBOUNCE_MS, 150)
+})
+
+// ---------- query vazia: lista do workspace (T33) ----------
+
+test("isEmptyMentionQuery: vazia resolve pelo workspace, com texto pelo servidor", () => {
+  assert.equal(EMPTY_MENTION_MAX_FILES, 50)
+  assert.equal(isEmptyMentionQuery(""), true)
+  assert.equal(isEmptyMentionQuery("   "), true)
+  assert.equal(isEmptyMentionQuery(undefined), true)
+  assert.equal(isEmptyMentionQuery("src"), false)
+  assert.equal(isEmptyMentionQuery(" src/a.ts"), false)
+})
+
+test("workspaceMentionResults (win32): absolutos viram relativos à pasta, sem caixa", () => {
+  const out = workspaceMentionResults(
+    ["C:\\Users\\u\\Proj\\src\\a.ts", "c:/users/u/proj/README.md", "C:\\Users\\u\\other\\b.ts"],
+    ["C:\\Users\\u\\Proj"],
+    undefined,
+    "win32",
+  )
+  // Ordenado por profundidade: o ficheiro da raiz vem antes do aninhado.
+  assert.deepEqual(out, ["README.md", "src/a.ts"])
+})
+
+test("workspaceMentionResults (posix): dentro de qualquer pasta, fora cai", () => {
+  const out = workspaceMentionResults(
+    ["/home/u/proj/src/a.ts", "/work/b/x.ts", "/etc/passwd", "/home/u/proj2/f.ts"],
+    ["/home/u/proj", "/work/b"],
+    undefined,
+    "linux",
+  )
+  // Ordenado por profundidade: `x.ts` (raiz da segunda pasta) antes de `src/a.ts`.
+  assert.deepEqual(out, ["x.ts", "src/a.ts"])
+})
+
+test("workspaceMentionResults: limpa repetidos, vazios e .., já relativos ficam como estão", () => {
+  const out = workspaceMentionResults(
+    ["/p/src/a.ts", "/p/src/a.ts", "", 42, "/p/../fora.ts", "src/b.ts", "./src/c.ts"],
+    ["/p"],
+    undefined,
+    "linux",
+  )
+  // "/p/../fora.ts" começa por "/p" na forma normalizada por cadeias, mas o
+  // segmento `..` fá-lo cair, tal como no toMentionResults.
+  assert.deepEqual(out, ["src/a.ts", "src/b.ts", "src/c.ts"])
+})
+
+test("workspaceMentionResults: corta a 50 por omissão e respeita um limite menor", () => {
+  const many = Array.from({ length: 60 }, (_, i) => `/p/f${String(i).padStart(2, "0")}.ts`)
+  assert.equal(workspaceMentionResults(many, ["/p"], undefined, "linux").length, 50)
+  assert.deepEqual(workspaceMentionResults(many, ["/p"], 3, "linux"), ["f00.ts", "f01.ts", "f02.ts"])
+  assert.deepEqual(workspaceMentionResults(many, ["/p"], 0, "linux"), [])
+})
+
+test("buildWorkspaceMentionExcludeGlob: sem search.exclude vale a base explícita", () => {
+  assert.deepEqual(EMPTY_MENTION_EXCLUDE_DIRS, [
+    "node_modules",
+    ".git",
+    "dist",
+    "out",
+    "build",
+    ".vscode-test",
+    "coverage",
+  ])
+  // Grupo plano único, um item por pasta — sem extras também é plano
+  // (o glob do VS Code não suporta grupos `{}` aninhados).
+  const base =
+    "{**/node_modules/**,**/.git/**,**/dist/**,**/out/**,**/build/**,**/.vscode-test/**,**/coverage/**}"
+  assert.equal(buildWorkspaceMentionExcludeGlob(undefined), base)
+  assert.equal(buildWorkspaceMentionExcludeGlob(null), base)
+  assert.equal(buildWorkspaceMentionExcludeGlob("**/*.log"), base)
+  assert.equal(buildWorkspaceMentionExcludeGlob({ "**/*.log": false }), base)
+})
+
+test("buildWorkspaceMentionExcludeGlob: junta ao glob só as chaves de search.exclude a true", () => {
+  const glob = buildWorkspaceMentionExcludeGlob({
+    "**/*.log": true,
+    "**/temp/**": true,
+    " ligado ": true,
+    naoLigado: false,
+    numero: 1,
+    texto: "true",
+    "": true,
+    // Com `{` ou `}` não dá para achatar sem aninhar grupos: caem.
+    "**/{a,b}/**": true,
+    "**/x}": true,
+    "{**/y": true,
+  })
+  assert.equal(
+    glob,
+    "{**/node_modules/**,**/.git/**,**/dist/**,**/out/**,**/build/**,**/.vscode-test/**,**/coverage/**,**/*.log,**/temp/**,ligado}",
+  )
+  // Um único grupo plano: nenhuma chaveta dentro do grupo exterior.
+  assert.equal(glob.slice(1, -1).includes("{"), false)
+  assert.equal(glob.slice(1, -1).includes("}"), false)
+})
+
+test("workspaceMentionResults: ordena por profundidade e depois alfabeticamente, antes do corte", () => {
+  const out = workspaceMentionResults(
+    ["/p/src/deep/x.ts", "/p/src/z.ts", "/p/b.ts", "/p/src/a.ts", "/p/a.ts"],
+    ["/p"],
+    undefined,
+    "linux",
+  )
+  assert.deepEqual(out, ["a.ts", "b.ts", "src/a.ts", "src/z.ts", "src/deep/x.ts"])
+  // O corte vem depois da ordenação: com limite 2 ficam os da raiz, mesmo
+  // chegando os aninhados primeiro na lista.
+  assert.deepEqual(workspaceMentionResults(["/p/src/a.ts", "/p/src/deep/x.ts", "/p/root.ts"], ["/p"], 2, "linux"), [
+    "root.ts",
+    "src/a.ts",
+  ])
 })

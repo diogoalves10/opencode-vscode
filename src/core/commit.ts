@@ -14,6 +14,41 @@
  * convencional) saem, porque o modelo nem sempre obedece à primeira.
  */
 
+/**
+ * Escolha do repositório git para a mensagem de commit (T33): entre as
+ * raízes dos repositórios que a API `vscode.git` conhece, o que cobre
+ * `cwd` (a raiz à volta de `cwd`, ou `cwd` à volta da raiz — repositório
+ * aninhado na pasta do workspace). Sem correspondência, `roots[0]` só
+ * vale quando há exactamente um repositório; com zero ou vários sem
+ * correspondência, lançar erro em português de Portugal em vez de
+ * escrever a mensagem na caixa de input do repositório errado.
+ * `platform === "win32"` compara sem caixa e com `/` ou `\`; devolve a
+ * raiz tal como foi dada em `roots`.
+ */
+export function selectGitRepositoryRoot(
+  roots: readonly string[],
+  cwd: string,
+  platform: string,
+): string {
+  const fold = platform === "win32"
+  const norm = (p: string): string => {
+    const slashed = (typeof p === "string" ? p : "").replace(/\\/g, "/").replace(/\/+$/, "")
+    return fold ? slashed.toLowerCase() : slashed
+  }
+  const list = (Array.isArray(roots) ? roots : []).filter((r): r is string => typeof r === "string" && r !== "")
+  const target = norm(cwd)
+  const match = list.find((root) => {
+    const normalized = norm(root)
+    if (normalized === "" || target === "") return false
+    return target === normalized || target.startsWith(`${normalized}/`) || normalized.startsWith(`${target}/`)
+  })
+  if (match !== undefined) return match
+  if (list.length === 1) return list[0]
+  throw new Error(
+    "Não foi possível identificar o repositório git desta pasta. Abre o repositório no Source Control e tenta outra vez.",
+  )
+}
+
 /** Caracteres máximos do diff dentro do prompt da mensagem de commit (T25). */
 export const COMMIT_DIFF_MAX_CHARS = 30_000
 

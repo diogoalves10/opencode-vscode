@@ -8,6 +8,7 @@ import {
   PERMISSION_MODES,
   permissionModeLabel,
   PendingPermissions,
+  validatePermissionReply,
 } from "../../src/core/permissions.ts"
 import type { PermissionMode, PermissionRequest } from "../../src/protocol.ts"
 
@@ -157,6 +158,52 @@ test("PendingPermissions: repor devolve uma cópia (mexer na lista não mexe no 
     pending.forSession("s1").map((r) => r.id),
     ["p1", "p2"],
   )
+})
+
+// ---------- validatePermissionReply (T33) ----------
+
+test("validatePermissionReply: ligação e sessão activa batem — pode responder", () => {
+  assert.equal(
+    validatePermissionReply({ activeSessionID: "s1", hasBridge: true, sessionID: "s1", permissionID: "p1" }),
+    undefined,
+  )
+})
+
+test("validatePermissionReply: sem bridge falha com mensagem (o cartão deve reactivar)", () => {
+  const msg = validatePermissionReply({
+    activeSessionID: "s1",
+    hasBridge: false,
+    sessionID: "s1",
+    permissionID: "p1",
+  })
+  assert.match(msg ?? "", /Não há ligação ao servidor/)
+})
+
+test("validatePermissionReply: sessão diferente da activa (ou nenhuma) falha", () => {
+  assert.match(
+    validatePermissionReply({ activeSessionID: "s2", hasBridge: true, sessionID: "s1", permissionID: "p1" }) ?? "",
+    /outra sessão/,
+  )
+  assert.match(
+    validatePermissionReply({ activeSessionID: undefined, hasBridge: true, sessionID: "s1", permissionID: "p1" }) ??
+      "",
+    /outra sessão/,
+  )
+})
+
+test("validatePermissionReply: ids vazios ou não-texto são inválidos", () => {
+  for (const bad of [
+    { sessionID: "", permissionID: "p1" },
+    { sessionID: "s1", permissionID: "" },
+    { sessionID: "  ", permissionID: "p1" },
+    { sessionID: undefined, permissionID: "p1" },
+    { sessionID: "s1", permissionID: 42 },
+  ]) {
+    assert.match(
+      validatePermissionReply({ activeSessionID: "s1", hasBridge: true, ...bad }) ?? "",
+      /inválido/,
+    )
+  }
 })
 
 // ---------- autoReply (T14) ----------

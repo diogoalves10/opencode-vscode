@@ -4,11 +4,56 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { test } from "node:test"
 import {
+  hasDirtyDocument,
+  isFileNotFoundError,
   isInsideFolders,
   parseFileRef,
   resolveRealPath,
   type RealPathResolver,
 } from "../../src/core/paths.ts"
+
+// ---------- isFileNotFoundError (T33) ----------
+
+test("isFileNotFoundError: só FileNotFound/ENOENT contam como inexistente", () => {
+  assert.equal(isFileNotFoundError(Object.assign(new Error("x"), { code: "FileNotFound" })), true)
+  assert.equal(isFileNotFoundError(Object.assign(new Error("x"), { code: "ENOENT" })), true)
+  assert.equal(isFileNotFoundError({ code: "FileNotFound" }), true)
+  // Outros erros (permissões, indisponível, sem code) NÃO são inexistente:
+  // é a distinção que o fileSnapshot passa a fazer.
+  assert.equal(isFileNotFoundError(Object.assign(new Error("x"), { code: "NoPermissions" })), false)
+  assert.equal(isFileNotFoundError(Object.assign(new Error("x"), { code: "Unavailable" })), false)
+  assert.equal(isFileNotFoundError(new Error("FileNotFound: /p/a.ts")), false)
+  assert.equal(isFileNotFoundError(undefined), false)
+  assert.equal(isFileNotFoundError(null), false)
+  assert.equal(isFileNotFoundError("FileNotFound"), false)
+  assert.equal(isFileNotFoundError({ code: 42 }), false)
+})
+
+// ---------- hasDirtyDocument (T33) ----------
+
+function doc(fsPath: string, isDirty: boolean, scheme = "file") {
+  return { uri: { scheme, fsPath }, isDirty }
+}
+
+test("hasDirtyDocument: documento sujo do próprio ficheiro conta", () => {
+  assert.equal(hasDirtyDocument([doc("/proj/src/a.ts", true)], "/proj/src/a.ts", "linux"), true)
+  assert.equal(hasDirtyDocument([doc("/proj/src/a.ts", false)], "/proj/src/a.ts", "linux"), false)
+  assert.equal(hasDirtyDocument([], "/proj/src/a.ts", "linux"), false)
+  assert.equal(hasDirtyDocument([doc("/proj/src/b.ts", true)], "/proj/src/a.ts", "linux"), false)
+})
+
+test("hasDirtyDocument: só esquema file conta (untitled não é o ficheiro em disco)", () => {
+  assert.equal(hasDirtyDocument([doc("/proj/src/a.ts", true, "untitled")], "/proj/src/a.ts", "linux"), false)
+  assert.equal(
+    hasDirtyDocument([doc("/proj/src/a.ts", true, "untitled"), doc("/proj/src/a.ts", true)], "/proj/src/a.ts", "linux"),
+    true,
+  )
+})
+
+test("hasDirtyDocument (win32): sem caixa e com barras trocadas; (posix) com caixa", () => {
+  assert.equal(hasDirtyDocument([doc("C:\\Proj\\Src\\A.ts", true)], "c:/proj/src/a.ts", "win32"), true)
+  assert.equal(hasDirtyDocument([doc("/Proj/Src/A.ts", true)], "/proj/src/a.ts", "linux"), false)
+})
 
 // ---------- parseFileRef ----------
 

@@ -233,7 +233,12 @@ export type FromWebview =
    * estiver anexado).
    */
   | { type: "activateImplicitContext" }
-  /** Fragmento escrito depois de `@` no input (sem o `@`); a extensão responde com `mentionResults` para esta query. */
+  /**
+   * Fragmento escrito depois de `@` no input (sem o `@`); a extensão responde com `mentionResults` para esta query.
+   * Com a query vazia (logo após o `@`), a extensão lista ficheiros do workspace com `vscode.workspace.findFiles`
+   * (até 50, com exclusão explícita das pastas pesadas e das chaves de `search.exclude` a `true`, ordenados por
+   * profundidade e depois alfabeticamente) em vez de chamar o servidor (T33).
+   */
   | { type: "mentionQuery"; query: string }
   /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
   | { type: "addFileChip"; path: string }
@@ -351,6 +356,14 @@ export type ToWebview =
   | { type: "partDelta"; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { type: "permission"; request: PermissionRequest }
   | { type: "permissionResolved"; permissionID: string }
+  /**
+   * Falha ao responder a um pedido de permissão (T33): a extensão não
+   * conseguiu enviar a resposta (sem ligação, sessão diferente da activa ou
+   * erro do servidor). O webview volta a activar os botões do cartão do
+   * `permissionID` (desactivados no clique) para se poder tentar outra vez,
+   * e mostra `message` como aviso de erro; o pedido continua pendente.
+   */
+  | { type: "permissionFailed"; permissionID: string; message: string }
   /** Lista completa de tarefas da sessão activa (substitui a anterior); vazia esconde a secção. */
   | { type: "todos"; todos: UiTodo[] }
   /**
@@ -377,6 +390,9 @@ export type ToWebview =
    * `opencodeChat.implicitContext` desligada).
    */
   | { type: "implicitContext"; suggestion: ImplicitContextSuggestion | null }
-  /** Sugestões do menu `@` para a query pedida (no máximo 20 caminhos relativos); o webview ignora respostas obsoletas. */
+  /**
+   * Sugestões do menu `@` para a query pedida (caminhos relativos; o servidor dá no máximo 20 e a lista do
+   * workspace para a query vazia até 50, dos quais o webview mostra os primeiros 20); o webview ignora respostas obsoletas.
+   */
   | { type: "mentionResults"; query: string; files: string[] }
   | { type: "error"; message: string }

@@ -7,7 +7,47 @@ import {
   COMMIT_DIFF_MAX_CHARS,
   pickCommitDiff,
   prepareCommitDiff,
+  selectGitRepositoryRoot,
 } from "../../src/core/commit.ts"
+
+// ---------- selectGitRepositoryRoot (T33) ----------
+
+test("selectGitRepositoryRoot: a raiz que cobre cwd ganha entre vários", () => {
+  assert.equal(
+    selectGitRepositoryRoot(["/outra", "/home/u/proj", "/home/u/mais"], "/home/u/proj/src", "linux"),
+    "/home/u/proj",
+  )
+  assert.equal(selectGitRepositoryRoot(["/home/u/proj"], "/home/u/proj", "linux"), "/home/u/proj")
+})
+
+test("selectGitRepositoryRoot: repositório aninhado dentro de cwd também cobre", () => {
+  assert.equal(
+    selectGitRepositoryRoot(["/fora", "/home/u/proj/repo"], "/home/u/proj", "linux"),
+    "/home/u/proj/repo",
+  )
+})
+
+test("selectGitRepositoryRoot: sem correspondência, o único repositório vale", () => {
+  assert.equal(selectGitRepositoryRoot(["/sozinho"], "/home/u/proj", "linux"), "/sozinho")
+})
+
+test("selectGitRepositoryRoot: vários sem correspondência lançam erro em pt-PT", () => {
+  assert.throws(
+    () => selectGitRepositoryRoot(["/a", "/b"], "/home/u/proj", "linux"),
+    /Não foi possível identificar o repositório git desta pasta/,
+  )
+})
+
+test("selectGitRepositoryRoot: zero repositórios lançam o mesmo erro", () => {
+  assert.throws(() => selectGitRepositoryRoot([], "/home/u/proj", "linux"), /repositório git/)
+})
+
+test("selectGitRepositoryRoot (win32): sem caixa e com barras trocadas, devolve a raiz como dada", () => {
+  assert.equal(
+    selectGitRepositoryRoot(["D:\\fora", "C:\\Users\\U\\Proj"], "c:/users/u/proj/src", "win32"),
+    "C:\\Users\\U\\Proj",
+  )
+})
 
 // ---------- pickCommitDiff ----------
 

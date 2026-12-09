@@ -3,6 +3,53 @@
  */
 import * as path from "node:path"
 
+/**
+ * Erro de "não encontrado" de um sistema de ficheiros: é o `code` do
+ * `FileSystemError.FileNotFound` do VS Code (`"FileNotFound"`) ou o
+ * `ENOENT` do `fs` do Node, as duas formas do mesmo caso. Qualquer outro
+ * erro (permissões, indisponibilidade, …) não é isto — quem lê um ficheiro
+ * tem de abortar nesses casos em vez de o tratar como inexistente (T33,
+ * `fileSnapshot` em `chatView.ts`).
+ */
+export function isFileNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false
+  const code = (err as { code?: unknown }).code
+  return code === "FileNotFound" || code === "ENOENT"
+}
+
+/** Forma mínima de um documento aberto para a guarda de documento sujo (T33). */
+export interface OpenDocumentLike {
+  uri: { scheme: string; fsPath: string }
+  isDirty: boolean
+}
+
+/**
+ * Há um documento aberto sujo (alterações não guardadas) do ficheiro
+ * `targetFsPath`? Só documentos `file:` contam — `untitled:` e outros
+ * esquemas nunca são o ficheiro em disco. A comparação de caminhos é
+ * normalizada pela plataforma (no Windows `\` e `/` são equivalentes e a
+ * caixa é ignorada), como no `isInsideFolders` abaixo. É a guarda
+ * do "Aplicar ao ficheiro" (T24) extraída para o "Desfazer" a repetir
+ * antes e depois da confirmação modal (T33): escrever por cima do disco
+ * com o buffer sujo faria um guardar posterior repor o conteúdo errado.
+ */
+export function hasDirtyDocument(
+  documents: readonly OpenDocumentLike[],
+  targetFsPath: string,
+  platform: string,
+): boolean {
+  if (!Array.isArray(documents) || typeof targetFsPath !== "string" || targetFsPath === "") return false
+  const p = platform === "win32" ? path.win32 : path.posix
+  const norm = (s: string): string => {
+    const normalized = p.normalize(s)
+    return platform === "win32" ? normalized.toLowerCase() : normalized
+  }
+  const target = norm(targetFsPath)
+  return documents.some(
+    (doc) => !!doc && doc.uri?.scheme === "file" && doc.isDirty === true && norm(doc.uri.fsPath) === target,
+  )
+}
+
 /** Referência a um ficheiro, já sem o `@` inicial e com as linhas do sufixo `#L..`. */
 export interface FileRef {
   path: string

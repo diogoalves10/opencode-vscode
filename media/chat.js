@@ -1583,6 +1583,17 @@
         S.permissions.delete(m.permissionID)
         break
       }
+      case "permissionFailed": {
+        // A resposta não chegou ao servidor (T33): o clique tinha
+        // desactivado os botões do cartão; volta a activá-los para nova
+        // tentativa e mostra o erro da extensão. O pedido continua pendente.
+        const c = S.permissions.get(m.permissionID)
+        if (c) {
+          for (const x of c.querySelectorAll("button")) x.disabled = false
+        }
+        if (typeof m.message === "string" && m.message) notice("error-notice", m.message)
+        break
+      }
       case "todos":
         S.todos = Array.isArray(m.todos) ? m.todos : []
         renderTodos()

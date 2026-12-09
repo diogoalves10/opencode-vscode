@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import * as vscode from "vscode"
 import { ChatViewProvider } from "./chatView"
-import { buildCommitPrompt, pickCommitDiff } from "./core/commit"
+import { buildCommitPrompt, pickCommitDiff, selectGitRepositoryRoot } from "./core/commit"
 import { fileToPart, rangeToPart, relativePath, selectionToPart } from "./context"
 import {
   agentForCodeAction,
@@ -358,26 +358,29 @@ interface GitApiLike {
 
 /**
  * O repositório git que cobre `cwd` (a primeira pasta do workspace), pela
- * API `vscode.git`: o que tiver a raiz à volta de `cwd`, ou simplesmente o
- * primeiro — no caso normal há um só. Sem extensão git, devolve
- * `undefined` e quem chama usa `cwd` para o `git diff` e outra saída para
- * a mensagem. A API não está nos tipos de `@types/vscode`, por isso os
- * tipos estruturais locais.
+ * API `vscode.git`: o que tiver a raiz à volta de `cwd`
+ * (`selectGitRepositoryRoot` em `core/commit.ts`). O primeiro repositório
+ * da lista só vale como reserva quando há exactamente um (T33); com vários
+ * sem correspondência (ou nenhum), lança erro em português de Portugal em
+ * vez de escrever a mensagem na caixa do repositório errado — quem chama
+ * mostra esse erro e não gera nada. Sem extensão git (ou sem a sua API),
+ * devolve `undefined` e quem chama usa `cwd` para o `git diff` e outra
+ * saída para a mensagem. A API não está nos tipos de `@types/vscode`, por
+ * isso os tipos estruturais locais.
  */
 async function gitRepositoryFor(cwd: string): Promise<GitRepositoryLike | undefined> {
   const ext = vscode.extensions.getExtension<{ getAPI(version: number): GitApiLike }>("vscode.git")
   if (!ext) return undefined
   const api = ext.exports ?? (await ext.activate())
-  const repositories = api.getAPI(1)?.repositories ?? []
-  const normalize = (p: string): string =>
-    (process.platform === "win32" ? p.toLowerCase() : p).replace(/\\/g, "/").replace(/\/+$/, "")
-  const target = normalize(cwd)
-  return (
-    repositories.find((r) => {
-      const root = normalize(r.rootUri.fsPath)
-      return target === root || target.startsWith(`${root}/`) || root.startsWith(`${target}/`)
-    }) ?? repositories[0]
+  const gitApi = api.getAPI(1)
+  if (!gitApi) return undefined
+  const repositories = gitApi.repositories ?? []
+  const root = selectGitRepositoryRoot(
+    repositories.map((r) => r.rootUri.fsPath),
+    cwd,
+    process.platform,
   )
+  return repositories.find((r) => r.rootUri.fsPath === root)
 }
 
 /** Corre `git -C cwd …` e devolve o stdout; buffer grande porque um diff pode passar o limite por omissão. */
@@ -402,9 +405,10 @@ function gitOutput(cwd: string, args: string[]): Promise<string> {
  * `opencodeChat.commitModel` (predefinido `gateway/muse-ember`), via
  * `ChatViewProvider.generateCommitMessage`, que apaga a sessão no fim.
  * O resultado limpo vai para a caixa de input do repositório
- * (`vscode.git`); sem repositório acessível por essa API, vai para o
- * clipboard com um aviso, para não se perder. Sem alterações, avisa e
- * não gasta um pedido.
+ * (`vscode.git`); sem extensão git acessível por essa API, vai para o
+ * clipboard com um aviso, para não se perder (com a API presente mas
+ * repositório ambíguo, erro em pt-PT e nada é gerado — T33). Sem
+ * alterações, avisa e não gasta um pedido.
  */
 async function generateCommitMessageCommand(provider: ChatViewProvider): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0]
@@ -412,7 +416,15 @@ async function generateCommitMessageCommand(provider: ChatViewProvider): Promise
     void vscode.window.showInformationMessage("Abre uma pasta primeiro.")
     return
   }
-  const repository = await gitRepositoryFor(folder.uri.fsPath)
+  let repository: GitRepositoryLike | undefined
+  try {
+    repository = await gitRepositoryFor(folder.uri.fsPath)
+  } catch (err) {
+    // Repositório ambíguo/ausente pela API git (T33): erro em pt-PT e nada
+    // de mensagem gerada para a caixa de outro repositório.
+    void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err))
+    return
+  }
   const cwd = repository?.rootUri.fsPath ?? folder.uri.fsPath
   let diff: string
   try {

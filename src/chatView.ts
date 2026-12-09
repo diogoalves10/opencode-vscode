@@ -35,8 +35,19 @@ import {
   slashCommandOptions,
   toServerMessageID,
 } from "./core/slash"
-import { isInsideFolders, parseFileRef } from "./core/paths"
-import { autoReply, isPermissionMode, PendingPermissions } from "./core/permissions"
+import {
+  buildWorkspaceMentionExcludeGlob,
+  EMPTY_MENTION_MAX_FILES,
+  isEmptyMentionQuery,
+  workspaceMentionResults,
+} from "./core/mentions"
+import { hasDirtyDocument, isFileNotFoundError, isInsideFolders, parseFileRef } from "./core/paths"
+import {
+  autoReply,
+  isPermissionMode,
+  PendingPermissions,
+  validatePermissionReply,
+} from "./core/permissions"
 import {
   MessageQueue,
   shouldPauseQueueOnError,
@@ -937,8 +948,7 @@ export class ChatViewProvider
       case "addFileChip":
         return this.addFileChip(msg.path)
       case "permissionReply":
-        await this.bridge?.replyPermission(msg.sessionID, msg.permissionID, msg.response)
-        return
+        return this.permissionReply(msg.sessionID, msg.permissionID, msg.response)
       case "revertToMessage":
         return this.revertToMessage(msg.messageID)
       case "redoRevert":
@@ -1125,10 +1135,40 @@ export class ChatViewProvider
 
   /**
    * Sugestões do menu `@` (`mentionQuery`): o debounce de 150 ms é do webview,
-   * por isso aqui só se responde à query pedida. Sem ligação (ou se a procura
-   * falhar) responde com a lista vazia — nunca um erro visível por tecla.
+   * por isso aqui só se responde à query pedida. Com a query vazia (logo
+   * após o `@`) lista até `EMPTY_MENTION_MAX_FILES` ficheiros do workspace
+   * com `vscode.workspace.findFiles`, em vez de chamar o servidor, cujo
+   * `find.files` com query vazia devolve `[]` e deixava o menu vazio (T33).
+   * A exclusão é explícita (`buildWorkspaceMentionExcludeGlob`): sem ela a
+   * API só aplicaria `files.exclude`, que por omissão não cobre
+   * `node_modules`, `.git`, `dist`, `out` ou `.vscode-test`, e essas pastas
+   * enchiam o menu; as chaves de `search.exclude` a `true` juntam-se ao
+   * glob. Os resultados vêm ordenados por profundidade e depois
+   * alfabeticamente (`workspaceMentionResults`). Nesse ramo nem é preciso
+   * ligação. Com texto, quem procura é o servidor (`find.files`). Sem
+   * ligação (ou se a procura falhar) responde com a lista vazia — nunca um
+   * erro visível por tecla.
    */
   private async mentionQuery(query: string): Promise<void> {
+    if (isEmptyMentionQuery(query)) {
+      try {
+        const folders = vscode.workspace.workspaceFolders ?? []
+        const searchExclude = vscode.workspace.getConfiguration("search").get("exclude")
+        const exclude = buildWorkspaceMentionExcludeGlob(searchExclude)
+        const uris = await vscode.workspace.findFiles("**/*", exclude, EMPTY_MENTION_MAX_FILES)
+        const files = workspaceMentionResults(
+          uris.map((u) => u.fsPath),
+          folders.map((f) => f.uri.fsPath),
+          EMPTY_MENTION_MAX_FILES,
+          process.platform,
+        )
+        this.post({ type: "mentionResults", query, files })
+      } catch (err) {
+        this.output.appendLine(`[chat] listar ficheiros do workspace falhou: ${errorMessage(err)}`)
+        this.post({ type: "mentionResults", query, files: [] })
+      }
+      return
+    }
     const bridge = this.bridge
     if (!bridge) {
       this.post({ type: "mentionResults", query, files: [] })
@@ -1142,6 +1182,47 @@ export class ChatViewProvider
       this.output.appendLine(`[chat] procurar ficheiros falhou: ${errorMessage(err)}`)
       if (this.bridge === bridge) this.post({ type: "mentionResults", query, files: [] })
     }
+  }
+
+  /**
+   * Resposta manual a uma permissão (`permissionReply`, T33): valida a
+   * ligação e que a sessão respondida é a activa (`validatePermissionReply`
+   * em `core/permissions.ts`). Em qualquer falha — sem ligação, outra
+   * sessão ou erro ao enviar ao servidor — avisa o webview com
+   * `permissionFailed`, que volta a activar os botões do cartão (o clique
+   * desactivou-os e a remoção do cartão depende do `permission.replied`,
+   * que em falha nunca chega) e mostra o erro; o pedido fica pendente para
+   * nova tentativa. Em sucesso nada se resolve aqui: o cartão sai pelo
+   * evento `permissionResolved`, como antes.
+   */
+  private async permissionReply(
+    sessionID: string,
+    permissionID: string,
+    response: "once" | "always" | "reject",
+  ): Promise<void> {
+    const bridge = this.bridge
+    const invalid = validatePermissionReply({
+      activeSessionID: this.sessionID,
+      hasBridge: bridge !== undefined,
+      sessionID,
+      permissionID,
+    })
+    if (invalid) {
+      this.failPermissionReply(permissionID, invalid)
+      return
+    }
+    try {
+      await bridge?.replyPermission(sessionID, permissionID, response)
+    } catch (err) {
+      const message = `Não foi possível responder ao pedido de permissão: ${errorMessage(err)}`
+      this.output.appendLine(`[chat] responder à permissão ${permissionID} falhou: ${errorMessage(err)}`)
+      this.failPermissionReply(permissionID, message)
+    }
+  }
+
+  /** Avisa o webview de que responder a uma permissão falhou: reactivar o cartão e mostrar o erro (T33). */
+  private failPermissionReply(permissionID: string, message: string): void {
+    this.post({ type: "permissionFailed", permissionID, message })
   }
 
   /**
@@ -2226,6 +2307,11 @@ export class ChatViewProvider
     if (this.changes.keep(file)) this.postFileChanges()
   }
 
+  /** Há alterações não guardadas no editor para este ficheiro? (guarda partilhada do "Desfazer"/"Aplicar", T33). */
+  private hasDirtyTarget(target: vscode.Uri): boolean {
+    return hasDirtyDocument(vscode.workspace.textDocuments, target.fsPath, process.platform)
+  }
+
   /**
    * "Desfazer" (T20): repõe o conteúdo de antes só neste ficheiro — o antes
    * reconstruído pelo `reverseApply` do patch do servidor contra o ficheiro
@@ -2235,8 +2321,12 @@ export class ChatViewProvider
    * de ficar vazio (ver `undoActionFor`). Se o patch já não bater no
    * ficheiro actual, não se escreve nada: o ficheiro mudou depois do agente
    * e escrever o "antes" perderia essas mudanças. A verificação repete-se
-   * depois da confirmação, com o modal aberto entretanto. Com o agente
-   * ocupado recusa à partida, pelas mesmas razões.
+   * depois da confirmação, com o modal aberto entretanto. Um documento sujo
+   * (alterações não guardadas) do ficheiro alvo também trava a acção — antes
+   * do modal e outra vez depois dele, como no "Aplicar ao ficheiro" (T33):
+   * escrever no disco com o buffer por guardar faria um guardar posterior
+   * repor o conteúdo errado. Com o agente ocupado recusa à partida, pelas
+   * mesmas razões.
    */
   private async undoFileChange(file: string): Promise<void> {
     const change = this.changes.get(file)
@@ -2250,6 +2340,15 @@ export class ChatViewProvider
     }
     const target = this.resolveChangeUri(change.file)
     if (!target) return
+    // Antes do modal (T33): com o buffer sujo, repor no disco faria um
+    // guardar posterior escrever por cima com o conteúdo do editor.
+    if (this.hasDirtyTarget(target)) {
+      this.post({
+        type: "error",
+        message: `Há alterações não guardadas em "${change.file}": guarda o ficheiro primeiro.`,
+      })
+      return
+    }
     const before = await this.resolveBefore(change)
     if (before === undefined) {
       this.postFileChanges()
@@ -2274,6 +2373,15 @@ export class ChatViewProvider
     if (this.sessionID !== sid || !this.changes.isVisible(file)) return
     const fresh = this.changes.get(file)
     if (!fresh) return
+    // Depois do modal (T33): o documento pode ter ficado sujo com a
+    // confirmação aberta — nesse caso também nada se escreve.
+    if (this.hasDirtyTarget(target)) {
+      this.post({
+        type: "error",
+        message: `Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.`,
+      })
+      return
+    }
     const freshBefore = await this.resolveBefore(fresh)
     if (freshBefore === undefined) {
       this.postFileChanges()
@@ -2303,14 +2411,25 @@ export class ChatViewProvider
 
   // ---------- Blocos de código (T24) ----------
 
-  /** Fotografia de um ficheiro para o "Aplicar": existe/não existe e o texto; `undefined` se existir mas não der para ler. */
+  /**
+   * Fotografia de um ficheiro para o "Aplicar": existe/não existe e o texto;
+   * `undefined` se existir mas não der para ler. Só um erro de não
+   * encontrado (`FileNotFound`, ver `isFileNotFoundError`) conta como
+   * inexistente: qualquer outro erro de `stat` (permissões, transitório
+   * sobre um ficheiro que existe) devolve `undefined` e quem chama aborta
+   * sem escrever, com a mensagem em português de Portugal "Não foi possível
+   * ler …" — tratar esse erro como criação mostraria um diff contra vazio
+   * e a escrita seguinte podia sobrescrever o conteúdo real (T33).
+   */
   private async fileSnapshot(
     target: vscode.Uri,
   ): Promise<{ exists: boolean; text: string } | undefined> {
     try {
       await vscode.workspace.fs.stat(target)
-    } catch {
-      return { exists: false, text: "" }
+    } catch (err) {
+      if (isFileNotFoundError(err)) return { exists: false, text: "" }
+      this.output.appendLine(`[chat] stat de "${target.fsPath}" falhou: ${errorMessage(err)}`)
+      return undefined
     }
     try {
       return { exists: true, text: new TextDecoder().decode(await vscode.workspace.fs.readFile(target)) }
@@ -2380,8 +2499,9 @@ export class ChatViewProvider
    * código proposto (o mesmo padrão do `opencode-before:` do T20), e a
    * confirmação é modal, com o diff já aberto por baixo. Cancelar não
    * escreve nada. Um documento com alterações por guardar do mesmo
-   * ficheiro trava a acção à partida (o diff é contra o disco e a
-   * escrita perderia o que está no editor sem guardar), e se o
+   * ficheiro trava a acção à partida e outra vez depois da confirmação
+   * (T33; o diff é contra o disco e a escrita perderia o que está no
+   * editor sem guardar), e se o
    * ficheiro mudar entre o diff e a confirmação também não se escreve:
    * o utilizador confirmou um diff que já não é o do ficheiro. Com
    * tudo confirmado, a pasta do ficheiro é criada se faltar (um caminho
@@ -2403,12 +2523,7 @@ export class ChatViewProvider
       }
       const target = this.resolveChangeUri(hint)
       if (!target) return
-      const sameFsPath = (a: string, b: string): boolean =>
-        process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
-      const dirty = vscode.workspace.textDocuments.some(
-        (doc) => doc.uri.scheme === "file" && sameFsPath(doc.uri.fsPath, target.fsPath) && doc.isDirty,
-      )
-      if (dirty) {
+      if (this.hasDirtyTarget(target)) {
         this.post({
           type: "error",
           message: `Há alterações não guardadas em "${hint}": guarda o ficheiro primeiro.`,
@@ -2446,6 +2561,15 @@ export class ChatViewProvider
       // mudou desde o diff mostrado, nada se escreve.
       const freshTarget = this.resolveChangeUri(hint)
       if (!freshTarget || freshTarget.fsPath !== target.fsPath) return
+      // O documento pode ter ficado sujo com o diff/confirmação abertos:
+      // nesse caso também nada se escreve (a mesma guarda do "Desfazer", T33).
+      if (this.hasDirtyTarget(freshTarget)) {
+        this.post({
+          type: "error",
+          message: `Há alterações não guardadas em "${hint}": guarda o ficheiro primeiro.`,
+        })
+        return
+      }
       const fresh = await this.fileSnapshot(freshTarget)
       if (!fresh) {
         this.post({ type: "error", message: `Não foi possível ler "${hint}".` })
