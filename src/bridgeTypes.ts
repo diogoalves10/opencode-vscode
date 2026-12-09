@@ -3,6 +3,7 @@
  * e o controlador da vista (src/chatView.ts).
  */
 import type * as vscode from "vscode"
+import type { FileChange } from "./core/diff"
 import type {
   AgentName,
   PermissionRequest,
@@ -51,6 +52,13 @@ export type BridgeEvent =
   | { kind: "status"; sessionID: string; state: "busy" | "idle" }
   /** Lista completa de tarefas do agente (`todo.updated`), já convertida; substitui a anterior. */
   | { kind: "todos"; sessionID: string; todos: UiTodo[] }
+  /**
+   * Fotografia completa dos ficheiros alterados pela sessão (T20), já
+   * convertida — com `before`/`after` ou com os patches do servidor, ver
+   * `getDiff`. Substitui a anterior no working set; o webview só recebe
+   * caminho e contagens.
+   */
+  | { kind: "diff"; sessionID: string; files: FileChange[] }
   /**
    * Erro para mostrar no chat. `errorKind` é a classificação já feita na
    * bridge (`classifyRetry` em `core/events.ts`: quota esgotada, limite por
@@ -130,6 +138,13 @@ export interface IOpencodeBridge extends vscode.Disposable {
   pendingPermissions(sessionID: string): Promise<PermissionRequest[]>
   /** Lista de tarefas actual da sessão (`session.todo` do SDK v1), já convertida, para ressincronizar. */
   getTodos(sessionID: string): Promise<UiTodo[]>
+  /**
+   * Ficheiros alterados pela sessão, já convertidos e agregados por ficheiro
+   * (patches por ordem de aplicação), para ressincronizar a secção
+   * "Alterações" (T20). No binário 1.19.6 vêm dos resumos das mensagens do
+   * utilizador / de `session.diff?messageID=…`; ver a implementação.
+   */
+  getDiff(sessionID: string): Promise<FileChange[]>
   /**
    * Histórico da sessão já convertido para a UI, para repor o chat quando o
    * webview é recriado. Nas mensagens do assistente, `modelID` é o

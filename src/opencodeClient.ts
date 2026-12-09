@@ -11,6 +11,7 @@ import {
   toUiPart,
 } from "./core/events"
 import { toContextLimits } from "./core/contextUsage"
+import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMentionResults } from "./core/mentions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
@@ -49,6 +50,9 @@ export class OpencodeBridge implements IOpencodeBridge {
   private readonly taskParts = new Map<string, { sessionID: string; part: Extract<UiPart, { type: "tool" }> }>()
   /** Handler da subscrição SSE, para as actualizações assíncronas de subagente. */
   private handler: ((ev: BridgeEvent) => void) | undefined
+  /** Refreshes do working set (T20) em curso por sessão, para o evento vazio pedir a fotografia sem rajadas. */
+  private readonly diffRefreshes = new Map<string, Promise<void>>()
+  private readonly diffRefreshAgain = new Set<string>()
   /** Refreshes de subagentes em curso por sessão pai e sinal de outro pedido entretanto. */
   private readonly subagentRefreshes = new Map<string, Promise<void>>()
   private readonly subagentRefreshAgain = new Set<string>()
@@ -224,6 +228,56 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.session.todo({ path: { id: sessionID }, query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível ler as tarefas: ${errText(res.error)}`)
     return toUiTodos(res.data)
+  }
+
+  async getDiff(sessionID: string): Promise<FileChange[]> {
+    // Fotografia das alterações da sessão para a secção "Alterações" (T20).
+    //
+    // Forma real do servidor 1.19.6 (confirmada pelo cenário e2e "diff"):
+    // os tipos do SDK declaram FileDiff {file, before, after, additions,
+    // deletions}, mas o binário emite {file, patch, additions, deletions,
+    // status} — `patch` unificado, sem before/after — e o endpoint
+    // `session.diff` SEM `messageID` e o evento `session.diff` chegam
+    // vazios nestas sessões. Os diffs úteis estão, por turno, nos resumos
+    // das mensagens do utilizador (`summary.diffs` em `session.messages`),
+    // o mesmo conteúdo que `GET /session/{id}/diff?messageID=<id da
+    // mensagem do utilizador>` devolve para esse turno. Por isso, por ordem:
+    //   1. endpoint sem messageID — se um dia vier não-vazio (forma
+    //      declarada ou patch cumulativo), é a fotografia completa e usa-se
+    //      tal qual;
+    //   2. resumos das mensagens do utilizador, agregados por ficheiro com
+    //      `mergeFileChanges` (patches por ordem de aplicação) — o mesmo
+    //      conteúdo do endpoint por mensagem, sem uma chamada por turno;
+    //   3. recurso: `session.diff?messageID=…` por mensagem do utilizador,
+    //      agregado da mesma forma, para servidores onde os resumos não
+    //      tragam os diffs.
+    const semMsg = await this.client.session.diff({ path: { id: sessionID }, query: this.query })
+    if (!semMsg.error && semMsg.data) {
+      const direct = toFileChanges(semMsg.data)
+      if (direct.length > 0) return direct
+    }
+    const msgs = await this.client.session.messages({ path: { id: sessionID }, query: this.query })
+    if (msgs.error || !msgs.data) {
+      throw new Error(`Não foi possível ler as alterações da sessão: ${errText(msgs.error)}`)
+    }
+    const userIDs: string[] = []
+    const fromSummaries: FileChange[] = []
+    for (const m of msgs.data) {
+      const summary = (m.info as { summary?: { diffs?: unknown } }).summary
+      if (m.info.role === "user") userIDs.push(m.info.id)
+      if (Array.isArray(summary?.diffs)) fromSummaries.push(...toFileChanges(summary.diffs))
+    }
+    const merged = mergeFileChanges(fromSummaries)
+    if (merged.length > 0) return merged
+    const fromEndpoint: FileChange[] = []
+    for (const messageID of userIDs) {
+      const res = await this.client.session.diff({
+        path: { id: sessionID },
+        query: { ...this.query, messageID },
+      })
+      if (!res.error && res.data) fromEndpoint.push(...toFileChanges(res.data))
+    }
+    return mergeFileChanges(fromEndpoint)
   }
 
   async history(
@@ -469,6 +523,37 @@ export class OpencodeBridge implements IOpencodeBridge {
     void run.catch((e: unknown) => this.output.appendLine(`[subagentes] refresh falhou: ${errText(e)}`))
   }
 
+  /**
+   * Pede uma fotografia nova das alterações (T20) e emite-a quando estiver
+   * pronta. Necessário porque o evento `session.diff` do binário 1.19.6
+   * chega vazio (ver `getDiff`): quem o trata agenda esta leitura em vez de
+   * emitir uma lista vazia, que apagaria o working set. Pedidos seguidos
+   * para a mesma sessão juntam-se num só a seguir, como nos subagentes.
+   * Uma falha fica no canal de saída e mantém a última lista conhecida.
+   */
+  private scheduleDiffRefresh(sessionID: string): void {
+    if (!this.handler || !sessionID) return
+    if (this.diffRefreshes.has(sessionID)) {
+      this.diffRefreshAgain.add(sessionID)
+      return
+    }
+    const run = (async () => {
+      try {
+        do {
+          this.diffRefreshAgain.delete(sessionID)
+          const files = await this.getDiff(sessionID)
+          this.handler?.({ kind: "diff", sessionID, files })
+        } while (this.diffRefreshAgain.has(sessionID))
+      } catch (err) {
+        this.output.appendLine(`[alterações] ler session.diff falhou: ${errText(err)}`)
+      } finally {
+        this.diffRefreshes.delete(sessionID)
+      }
+    })()
+    this.diffRefreshes.set(sessionID, run)
+    void run.catch((e: unknown) => this.output.appendLine(`[alterações] refresh falhou: ${errText(e)}`))
+  }
+
   private mapEvent(ev: Event): BridgeEvent[] {
     switch (ev.type) {
       case "message.updated": {
@@ -563,6 +648,9 @@ export class OpencodeBridge implements IOpencodeBridge {
           if (parent) this.scheduleSubagentRefresh(parent)
           return partID ? this.emitTaskPart(partID) : []
         }
+        // Fim do turno: os resumos com os diffs ficaram prontos, por isso
+        // além do evento `session.diff` (vazio) pede-se a fotografia (T20).
+        this.scheduleDiffRefresh(sessionID)
         return [{ kind: "status", sessionID, state: "idle" }]
       }
       case "session.created":
@@ -579,6 +667,22 @@ export class OpencodeBridge implements IOpencodeBridge {
         if (!this.subagents.isChildSession(deletedID)) return []
         const partID = this.subagents.forgetChild(deletedID)
         return partID ? this.emitTaskPart(partID) : []
+      }
+      case "session.diff": {
+        // `session.diff` do SDK v1: {sessionID, diff: FileDiff[]}. Na forma
+        // declarada (before/after) ou com patch não-vazio, a lista do
+        // evento é a fotografia e emite-se já. No binário 1.19.6 o evento
+        // chega com a lista vazia (confirmado pelo cenário e2e "diff" do
+        // T20): emitir esse vazio apagaria o working set, por isso agenda-se
+        // a leitura agregada de `getDiff` (resumos/`session.diff?messageID`)
+        // e emite-se o resultado quando estiver pronto.
+        const props = ev.properties as { sessionID: string; diff?: unknown; files?: unknown }
+        const direct = toFileChanges(props.diff ?? props.files)
+        if (direct.length > 0) {
+          return [{ kind: "diff", sessionID: props.sessionID, files: direct }]
+        }
+        this.scheduleDiffRefresh(props.sessionID)
+        return []
       }
       case "todo.updated":
         return [

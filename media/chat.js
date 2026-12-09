@@ -53,6 +53,11 @@
     // volta com o "Retomar fila" (ou um envio à mão).
     queue: [],
     queuePaused: false,
+    // Ficheiros alterados pela sessão (T20): a lista vem da extensão
+    // (`fileChanges`, do `session.diff`) e substitui a anterior; só caminho
+    // e contagens chegam aqui — os conteúdos ficam na extensão.
+    changes: [],
+    changesOpen: true,
     // Última mensagem do utilizador (T18): o ↑ com o input vazio recupera-a.
     // Não se guarda no estado da vista; o histórico reposto volta a enchê-la.
     lastUserText: "",
@@ -371,6 +376,8 @@
   })
   redoWrap.append(redoText, redoBtn)
   const chipsRow = h("div", "chips hidden")
+  // Ficheiros alterados pela sessão, colapsável, por cima do input (T20).
+  const changesWrap = h("div", "changes hidden")
   // Lista de tarefas do agente, colapsável, por cima do input (acima do rodapé).
   const todosWrap = h("div", "todos hidden")
   // Mensagens em fila enquanto o agente está ocupado (T18), por cima do input.
@@ -390,7 +397,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, usageWrap, list, redoWrap, chipsRow, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, redoWrap, chipsRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -761,6 +768,7 @@
     S.busy = state === "busy"
     updateSend()
     renderRedo()
+    renderChanges()
   }
 
   // ---------- checkpoint revertido (T17) ----------
@@ -853,6 +861,64 @@
     details.append(ul)
     todosWrap.append(details)
     todosWrap.classList.remove("hidden")
+  }
+
+  // ---------- alterações da sessão (T20) ----------
+  // A lista vem da extensão (`fileChanges`, do `session.diff` do servidor):
+  // aqui só se pinta caminho e +/-, com as três acções. "Ver diff" abre o
+  // diff na extensão; "Manter" tira da lista; "Desfazer" repõe o conteúdo
+  // de antes só desse ficheiro (a extensão confirma antes de escrever).
+  function renderChanges() {
+    const items = (Array.isArray(S.changes) ? S.changes : []).filter(
+      (it) => it && typeof it.file === "string" && it.file,
+    )
+    if (!items.length) {
+      changesWrap.textContent = ""
+      changesWrap.classList.add("hidden")
+      return
+    }
+    changesWrap.textContent = ""
+    const details = h("details", "changes-details")
+    details.open = S.changesOpen
+    details.addEventListener("toggle", () => {
+      S.changesOpen = details.open
+    })
+    details.append(
+      h("summary", "changes-head", "Alterações · " + items.length + (items.length === 1 ? " ficheiro" : " ficheiros")),
+    )
+    const ul = h("ul", "change-list")
+    for (const it of items) {
+      const add = typeof it.additions === "number" && it.additions > 0 ? Math.floor(it.additions) : 0
+      const del = typeof it.deletions === "number" && it.deletions > 0 ? Math.floor(it.deletions) : 0
+      const li = h("li", "change-item")
+      const stats = h("span", "change-stats")
+      stats.append(h("span", "change-add", "+" + add), h("span", "change-del", "-" + del))
+      const actions = h("span", "change-actions")
+      const viewBtn = h("button", "btn secondary change-action", "Ver diff")
+      viewBtn.type = "button"
+      viewBtn.title = "Ver o antes e o depois deste ficheiro"
+      viewBtn.addEventListener("click", () => post({ type: "viewFileDiff", file: it.file }))
+      const keepBtn = h("button", "btn secondary change-action", "Manter")
+      keepBtn.type = "button"
+      keepBtn.title = "Tirar da lista, sem desfazer a alteração"
+      keepBtn.addEventListener("click", () => post({ type: "keepFileChange", file: it.file }))
+      const undoBtn = h("button", "btn danger change-action", "Desfazer")
+      undoBtn.type = "button"
+      // Undo desactivado quando o patch já não bate no ficheiro actual (a
+      // extensão marca-o com `undoDisabled`): o título traz a explicação.
+      const undoConflicts = it.undoDisabled === true
+      undoBtn.title = undoConflicts
+        ? "o ficheiro mudou depois do agente"
+        : "Repor o conteúdo anterior deste ficheiro (pede confirmação)"
+      undoBtn.disabled = S.busy || undoConflicts
+      undoBtn.addEventListener("click", () => post({ type: "undoFileChange", file: it.file }))
+      actions.append(viewBtn, keepBtn, undoBtn)
+      li.append(stats, h("span", "change-file", it.file), actions)
+      ul.append(li)
+    }
+    details.append(ul)
+    changesWrap.append(details)
+    changesWrap.classList.remove("hidden")
   }
 
   // ---------- fila de mensagens (T18) ----------
@@ -1254,6 +1320,8 @@
         S.permissions.clear()
         S.todos = []
         renderTodos()
+        S.changes = []
+        renderChanges()
         S.queue = []
         S.queuePaused = false
         renderQueue()
@@ -1323,6 +1391,10 @@
       case "todos":
         S.todos = Array.isArray(m.todos) ? m.todos : []
         renderTodos()
+        break
+      case "fileChanges":
+        S.changes = Array.isArray(m.files) ? m.files : []
+        renderChanges()
         break
       case "queueChanged":
         S.queue = Array.isArray(m.items) ? m.items : []

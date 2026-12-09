@@ -4,7 +4,7 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Cinco cenários sequenciais, cada um com servidor, sessão e pasta de
+ * Seis cenários sequenciais, cada um com servidor, sessão e pasta de
  * trabalho própria (o servidor de um cenário é parado antes do seguinte
  * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
  * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
@@ -47,10 +47,23 @@
  *      `session.children` e um snapshot do `SubagentTracker` da extensão
  *      (`src/core/subagents.ts`, alimentado como na bridge) com título,
  *      estado `completed` e >= 1 tool usada pela filha. Neste cenário
- *      aprovam-se também as permissões que a filha pedir.
- * Pára no primeiro cenário que falhar. Sem argumentos corre os cinco;
+ *      aprovam-se também as permissões que a filha pedir;
+ *   6. diff (T20) — prompt que cria `diff-novo.txt` e acrescenta uma linha
+ *      ao `README.md` da fixture. Confirma no servidor real a forma de
+ *      `session.diff` descoberta para a 1.19.6: evento e endpoint sem
+ *      `messageID` vazios; os dados úteis `{file, patch, additions,
+ *      deletions, status}` (patch unificado, sem `before`/`after`) vêm dos
+ *      resumos das mensagens do utilizador (`summary.diffs`, o mesmo que
+ *      `session.diff?messageID=…` devolve) — as mesmas fontes que a bridge
+ *      usa em `getDiff`. Valida que o agregado traz os dois ficheiros, que
+ *      `reverseApply(conteúdo atual, patch)` devolve exactamente o original
+ *      da fixture para o README editado e `""` para o criado, a conversão e
+ *      o `WorkingSet` de `src/core/diff.ts`, e simula o "Desfazer" da
+ *      extensão (repor o antes reconstruído / apagar o criado) — nunca
+ *      `session.revert`.
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os seis;
  * `--permissions` corre só o segundo, `--accept-edits` só o terceiro,
- * `--slash` só o quarto, `--subagents` só o quinto.
+ * `--slash` só o quarto, `--subagents` só o quinto, `--diff` só o sexto.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -97,6 +110,15 @@ import {
   toUiPart,
   truncate,
 } from "../../src/core/events.ts"
+import {
+  mergeFileChanges,
+  parseUnifiedPatch,
+  restoreBefore,
+  reverseApply,
+  toFileChanges,
+  undoActionFor,
+  WorkingSet,
+} from "../../src/core/diff.ts"
 import { parseModelID } from "../../src/core/model.ts"
 import { autoReply } from "../../src/core/permissions.ts"
 import {
@@ -121,6 +143,8 @@ const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
 const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
 const ACCEPT_EDITS_PROMPT = "Cria o ficheiro a.txt com o texto x e depois corre o comando: echo ok"
+const DIFF_PROMPT =
+  "Cria o ficheiro diff-novo.txt com o texto linha-nova e acrescenta a linha linha-editada ao fim do ficheiro README.md. Não alteres mais nada."
 const SUBAGENTS_PROMPT =
   "Usa obrigatoriamente a ferramenta task para delegar num subagente (subagent_type general) a tarefa de ler o ficheiro README.md da pasta atual com a ferramenta read e dizer o título que lá está escrito. Não cries nenhum ficheiro."
 const BINARY = process.env.OPENCODE_BIN || "opencode"
@@ -235,7 +259,7 @@ function assertNotInsideGitRepo(workDir) {
 function prepareWorkDir() {
   if (!fs.existsSync(fixtureDir)) throw new Error(`Fixture em falta: ${fixtureDir}`)
   // Um hello.txt/a.txt na fixture tornaria a verificação um falso positivo.
-  for (const name of ["hello.txt", "a.txt"]) {
+  for (const name of ["hello.txt", "a.txt", "diff-novo.txt"]) {
     if (fs.existsSync(path.join(fixtureDir, name))) {
       throw new Error(`A fixture não deve conter ${name}: é o agente que o tem de criar.`)
     }
@@ -336,6 +360,23 @@ let currentAbort
 async function runScenario(scenario) {
   log(`=== cenário ${scenario.name} ===`)
   const workDir = prepareWorkDir()
+  if (scenario.diff) {
+    // A pasta de trabalho está fora de qualquer repositório (T06c), mas o
+    // snapshot/diff do OpenCode só existe para projectos com raiz git: fora
+    // de um repo o projecto é "global" e o session.diff vem sempre vazio
+    // (confirmado na 1.ª corrida deste cenário: evento e endpoint a []). Um
+    // `git init` novo nesta pasta temporária (já fora do repo real e
+    // verificada por prepareWorkDir) dá-lhe projecto próprio, como a pasta
+    // aberta no VS Code do utilizador.
+    execFileSync("git", ["init"], { cwd: workDir, windowsHide: true, stdio: "ignore" })
+    execFileSync("git", ["add", "-A"], { cwd: workDir, windowsHide: true, stdio: "ignore" })
+    execFileSync(
+      "git",
+      ["-c", "user.email=e2e@opencode-vscode.local", "-c", "user.name=e2e", "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+      { cwd: workDir, windowsHide: true, stdio: "ignore" },
+    )
+    log(`diff: repositório git criado na pasta temporária (${workDir}) para o snapshot existir`)
+  }
   const { proc, baseUrl, auth } = await startServer(workDir, scenario.configContent)
   currentProc = proc
 
@@ -345,6 +386,11 @@ async function runScenario(scenario) {
   // Estado visto nos eventos já convertidos por src/core/events.ts.
   let sessionID
   let slashResults // resultados do cenário slash (T11), para a verificação e o resumo
+  // Cenário diff (T20): entradas cruas dos eventos session.diff desta
+  // sessão, por ordem, e o resultado validado no fim do prompt.
+  const diffEvents = []
+  const diffEventProps = []
+  let diffResults
   // Cenário subagentes (T16): o tracker da extensão, alimentado como na bridge.
   const subagents = new SubagentTracker()
   let taskPartID // part tool `task` da sessão pai, quando aparece
@@ -618,6 +664,30 @@ async function runScenario(scenario) {
             }
             break
           }
+          case "session.diff": {
+            // Forma do servidor real (T20): {sessionID, diff: [...]}, mas no
+            // binário 1.19.6 a lista chega vazia — os diffs úteis vêm dos
+            // resumos das mensagens do utilizador / de
+            // `session.diff?messageID=…`. Guardar as entradas cruas para a
+            // verificação as comparar com a mesma conversão da extensão
+            // (toFileChanges de src/core/diff.ts).
+            const p = ev.properties
+            const arr = p.diff ?? p.files
+            diffEvents.push(Array.isArray(arr) ? arr : [])
+            diffEventProps.push(p)
+            if (p.sessionID === sessionID) {
+              const converted = toFileChanges(arr)
+              log(
+                `session.diff: ${converted.length} ficheiro(s): ${converted
+                  .map((f) => `${f.file} (+${f.additions}/-${f.deletions}, patches ${f.patches.length}, status ${f.status ?? "-"})`)
+                  .join("; ")}`,
+              )
+              if (converted[0]) {
+                log(`session.diff: primeira entrada convertida (truncada): ${truncate(safeJson(converted[0]), 500)}`)
+              }
+            }
+            break
+          }
           case "session.idle":
             if (ev.properties.sessionID === sessionID) {
               log("session.idle recebido")
@@ -841,11 +911,13 @@ async function runScenario(scenario) {
     if (scenario.slash) {
       slashResults = await runSlashSteps(providerID, modelID)
     } else {
-      const promptText = scenario.subagents
-        ? SUBAGENTS_PROMPT
-        : scenario.acceptEdits
-          ? ACCEPT_EDITS_PROMPT
-          : PROMPT
+      const promptText = scenario.diff
+        ? DIFF_PROMPT
+        : scenario.subagents
+          ? SUBAGENTS_PROMPT
+          : scenario.acceptEdits
+            ? ACCEPT_EDITS_PROMPT
+            : PROMPT
       log(`a enviar prompt com ${providerID}/${modelID} (agente ${AGENT}): ${promptText}`)
       const idleP = armIdle()
       const sent = await client.session.promptAsync({
@@ -897,6 +969,162 @@ async function runScenario(scenario) {
           `subagentes: snapshot do tracker = ${truncate(safeJson(subagentSnapshot ?? null), 500)}`,
         )
       }
+
+      if (scenario.diff) {
+        // Forma real do session.diff (T20, descoberta no binário 1.19.6):
+        // o evento `session.diff` e o endpoint sem `messageID` chegam
+        // vazios; os diffs úteis `{file, patch, additions, deletions,
+        // status}` estão nos resumos das mensagens do utilizador
+        // (`summary.diffs`, histórico), o mesmo conteúdo que
+        // `session.diff?messageID=<msg do utilizador>` devolve. É esta a
+        // cadeia que a bridge usa em `getDiff` (src/opencodeClient.ts):
+        // endpoint sem messageID, senão resumos agregados, senão endpoint
+        // por messageID. Aqui lêem-se as três fontes com o cliente cru, nas
+        // mesmas chamadas, e valida-se o agregado com o núcleo da extensão.
+        const eventDeadline = Date.now() + 5000
+        while (diffEvents.length === 0 && Date.now() < eventDeadline) await sleep(250)
+        const lastEventRaw = diffEvents[diffEvents.length - 1] ?? []
+        const eventFiles = toFileChanges(lastEventRaw)
+        log(
+          `diff: evento session.diff x${diffEvents.length}; última lista com ${lastEventRaw.length} entrada(s)`,
+        )
+        if (diffEventProps[0]) {
+          log(`diff: properties cruas do 1.º evento session.diff: ${truncate(safeJson(diffEventProps[0]), 300)}`)
+        }
+        const res = await client.session.diff({ path: { id: sessionID }, query })
+        const rawEndpoint = !res.error && res.data ? res.data : []
+        log(
+          `diff: endpoint session.diff sem messageID: ${res.error ? "erro " + errText(res.error) : `${rawEndpoint.length} entrada(s)`}; campos da primeira: ${rawEndpoint[0] ? Object.keys(rawEndpoint[0]).join(", ") : "(nenhuma)"}`,
+        )
+        if (rawEndpoint[0]) {
+          log(`diff: primeira entrada crua do endpoint (truncada): ${truncate(safeJson(rawEndpoint[0]), 500)}`)
+        }
+        const firstUserID = liveUserMessages[0]
+        let rawWithMsg = []
+        if (firstUserID) {
+          const comMsg = await client.session.diff({
+            path: { id: sessionID },
+            query: { ...query, messageID: firstUserID },
+          })
+          rawWithMsg = !comMsg.error && comMsg.data ? comMsg.data : []
+          log(
+            `diff: endpoint com messageID=${firstUserID}: ${comMsg.error ? "erro " + errText(comMsg.error) : `${rawWithMsg.length} entrada(s); primeira: ${truncate(safeJson(rawWithMsg[0] ?? null), 500)}`}`,
+          )
+        }
+        const rawSummaries = []
+        const msgsRes = await client.session.messages({ path: { id: sessionID }, query })
+        if (!msgsRes.error && msgsRes.data) {
+          for (const m of msgsRes.data) {
+            const diffs = m.info.summary?.diffs
+            if (Array.isArray(diffs)) rawSummaries.push(...diffs)
+          }
+        }
+        log(`diff: summary.diffs do histórico com ${rawSummaries.length} entrada(s)`)
+        let files = toFileChanges(rawEndpoint)
+        let diffSource = "endpoint session.diff sem messageID"
+        if (files.length === 0) {
+          files = mergeFileChanges(toFileChanges(rawSummaries))
+          diffSource = "summary.diffs das mensagens do utilizador"
+        }
+        if (files.length === 0) {
+          files = mergeFileChanges(toFileChanges(rawWithMsg))
+          diffSource = "endpoint session.diff?messageID=…"
+        }
+        log(
+          `diff: agregado (${diffSource}) com ${files.length} ficheiro(s): ${files.map((f) => `${f.file} +${f.additions}/-${f.deletions} patches=${f.patches.length} status=${f.status ?? "-"}`).join("; ")}`,
+        )
+        const ws = new WorkingSet()
+        const ui = ws.replace(sessionID, files)
+        const byBasename = (name) =>
+          files.find((f) => {
+            const normalized = f.file.replace(/\\/g, "/").toLowerCase()
+            return normalized === name || normalized.endsWith("/" + name)
+          })
+        const readme = byBasename("readme.md")
+        const novo = byBasename("diff-novo.txt")
+        // Reconstrução do "antes" contra o conteúdo actual em disco, antes
+        // de qualquer simulação mexer nos ficheiros: reverseApply do patch
+        // tem de devolver exactamente o original da fixture no README
+        // editado e "" no ficheiro criado.
+        const originalReadme = fs.readFileSync(path.join(fixtureDir, "README.md"), "utf8")
+        const readmePath = path.join(workDir, "README.md")
+        const novoPath = path.join(workDir, "diff-novo.txt")
+        const currentReadme = fs.existsSync(readmePath) ? fs.readFileSync(readmePath, "utf8") : undefined
+        const currentNovo = fs.existsSync(novoPath) ? fs.readFileSync(novoPath, "utf8") : undefined
+        const readmeBefore =
+          readme && currentReadme !== undefined ? restoreBefore(readme, currentReadme) : undefined
+        const novoBefore = novo && currentNovo !== undefined ? restoreBefore(novo, currentNovo) : undefined
+        const readmeReverseExact =
+          !!readme &&
+          currentReadme !== undefined &&
+          (readme.patches.length === 1
+            ? reverseApply(currentReadme, readme.patches[0]) === originalReadme
+            : readmeBefore === originalReadme)
+        const novoReverseEmpty =
+          !!novo &&
+          currentNovo !== undefined &&
+          (novo.patches.length === 1 ? reverseApply(currentNovo, novo.patches[0]) === "" : novoBefore === "")
+        const patchParses = (c) =>
+          !!c && c.patches.length > 0 && c.patches.every((p) => parseUnifiedPatch(p) !== undefined)
+        // Simulação do "Desfazer" da extensão, depois das verificações:
+        // repor o antes reconstruído do README no disco (nunca
+        // session.revert) e apagar o ficheiro criado (com a confirmação que
+        // a extensão pede ao utilizador, aqui é só o gesto mecânico).
+        let undoRestoredReadme = false
+        if (readme && readmeBefore !== undefined && undoActionFor(readme) === "write-before") {
+          fs.writeFileSync(readmePath, readmeBefore, "utf8")
+          undoRestoredReadme = fs.readFileSync(readmePath, "utf8") === originalReadme
+        }
+        let undoDeletedNovo = false
+        if (novo && novoBefore === "" && currentNovo !== undefined && undoActionFor(novo) === "delete-file") {
+          fs.unlinkSync(novoPath)
+          undoDeletedNovo = !fs.existsSync(novoPath)
+        }
+        diffResults = {
+          source: diffSource,
+          eventCount: diffEvents.length,
+          eventFiles: eventFiles.map((f) => f.file),
+          counts: {
+            endpointSemMsg: rawEndpoint.length,
+            endpointComMsg: rawWithMsg.length,
+            summaries: rawSummaries.length,
+          },
+          ui,
+          files: files.map((f) => ({
+            file: f.file,
+            additions: f.additions,
+            deletions: f.deletions,
+            status: f.status ?? null,
+            patchCount: f.patches.length,
+          })),
+          readme: readme
+            ? {
+                file: readme.file,
+                status: readme.status ?? null,
+                additions: readme.additions,
+                patchParses: patchParses(readme),
+                reverseExact: readmeReverseExact,
+                currentHasMarker: currentReadme !== undefined && currentReadme.includes("linha-editada"),
+              }
+            : null,
+          novo: novo
+            ? {
+                file: novo.file,
+                status: novo.status ?? null,
+                additions: novo.additions,
+                patchParses: patchParses(novo),
+                reverseEmpty: novoReverseEmpty,
+                currentHasText: currentNovo !== undefined && currentNovo.includes("linha-nova"),
+                undoAction: undoActionFor(novo),
+              }
+            : null,
+          undoRestoredReadme,
+          undoDeletedNovo,
+        }
+        log(
+          `diff: WorkingSet da extensão = ${truncate(safeJson(ui), 500)}; reverseApply README exacto: ${readmeReverseExact}; reverseApply criado vazio: ${novoReverseEmpty}; undo simulado README: ${undoRestoredReadme}; undo simulado apaga criado: ${undoDeletedNovo}`,
+        )
+      }
     }
   } finally {
     abortCtl.abort()
@@ -943,7 +1171,7 @@ async function runScenario(scenario) {
     for (const id of bashNotAutoApproved) {
       if (editAlwaysAnswered.has(id)) problems.push(`pedido bash ${id} foi auto-aprovado pela regra`)
     }
-  } else if (!scenario.subagents) {
+  } else if (!scenario.subagents && !scenario.diff) {
     const helloPath = path.join(workDir, "hello.txt")
     if (!fs.existsSync(helloPath)) {
       problems.push(`hello.txt não existe em ${workDir}`)
@@ -971,6 +1199,63 @@ async function runScenario(scenario) {
       if (!subagentSnapshot.title) problems.push("snapshot do subagente sem título")
       if (subagentSnapshot.tools.length === 0) {
         problems.push("a filha não usou nenhuma tool (o prompt pedia ler o README.md com read)")
+      }
+    }
+  }
+  if (scenario.diff) {
+    if (!diffResults) {
+      problems.push("diff: sem resultados (o passo do session.diff não correu)")
+    } else {
+      if (!diffResults.readme) {
+        problems.push(
+          `diff: sem entrada para o README.md editado no agregado session.diff (fonte: ${diffResults.source}; contagens ${JSON.stringify(diffResults.counts)})`,
+        )
+      } else {
+        if (!diffResults.readme.patchParses) {
+          problems.push("diff: a entrada do README.md editado não traz um patch unificado analisável")
+        }
+        if (!diffResults.readme.reverseExact) {
+          problems.push(
+            "diff: reverseApply(conteúdo atual do README.md, patch) não devolve exactamente o texto original da fixture",
+          )
+        }
+        if (!diffResults.readme.currentHasMarker) {
+          problems.push("diff: o README.md atual não contém a linha acrescentada pelo agente")
+        }
+        if (!(diffResults.readme.additions > 0)) {
+          problems.push("diff: a entrada do README.md editado não tem additions > 0")
+        }
+      }
+      if (!diffResults.novo) {
+        problems.push(
+          `diff: sem entrada para o diff-novo.txt criado no agregado session.diff (fonte: ${diffResults.source}; contagens ${JSON.stringify(diffResults.counts)})`,
+        )
+      } else {
+        if (!diffResults.novo.patchParses) {
+          problems.push("diff: a entrada do diff-novo.txt criado não traz um patch unificado analisável")
+        }
+        if (!diffResults.novo.reverseEmpty) {
+          problems.push('diff: reverseApply(conteúdo atual do diff-novo.txt, patch) não devolve ""')
+        }
+        if (!diffResults.novo.currentHasText) {
+          problems.push("diff: o diff-novo.txt atual não contém o texto criado pelo agente")
+        }
+        if (diffResults.novo.undoAction !== "delete-file") {
+          problems.push(
+            `diff: o Desfazer do diff-novo.txt devia apagar o ficheiro criado, decidia "${diffResults.novo.undoAction}"`,
+          )
+        }
+      }
+      if (diffResults.ui.length < 2) {
+        problems.push(
+          `diff: o WorkingSet da extensão devia listar os 2 ficheiros, lista ${diffResults.ui.length}`,
+        )
+      }
+      if (!diffResults.undoRestoredReadme) {
+        problems.push("diff: repor o antes reconstruído do README.md no disco não o devolveu ao texto da fixture")
+      }
+      if (!diffResults.undoDeletedNovo) {
+        problems.push("diff: apagar o diff-novo.txt criado (Desfazer simulado) não o removeu do disco")
       }
     }
   }
@@ -1021,6 +1306,17 @@ async function runScenario(scenario) {
         `${bashNotAutoApproved.size} pedido(s) bash NÃO auto-aprovado(s) pela regra, respondido(s) com "reject" pelo e2e (${[...bashNotAutoApproved].join(", ") || "nenhum bash chegou"}); ` +
         `${permissionReplied.size} permission.replied (${[...permissionReplied.entries()].map(([id, r]) => `${id}=${r}`).join(", ")})`,
     )
+  } else if (scenario.diff) {
+    const r = diffResults ?? {}
+    log(
+      `diff: evento session.diff x${r.eventCount}; fontes — endpoint sem messageID: ${r.counts?.endpointSemMsg}, endpoint com messageID: ${r.counts?.endpointComMsg}, summary.diffs: ${r.counts?.summaries}; agregado usado: ${r.source}`,
+    )
+    log(
+      `diff: README.md (${r.readme?.file}, status ${r.readme?.status}, +${r.readme?.additions}) patch analisável: ${r.readme?.patchParses}, reverseApply exacto para o original: ${r.readme?.reverseExact}; diff-novo.txt (${r.novo?.file}, status ${r.novo?.status}, +${r.novo?.additions}) patch analisável: ${r.novo?.patchParses}, reverseApply para "": ${r.novo?.reverseEmpty}`,
+    )
+    log(
+      `diff: WorkingSet lista ${r.ui?.length} ficheiro(s) (${(r.ui ?? []).map((f) => `${f.file} +${f.additions}/-${f.deletions}`).join(", ")}); "Desfazer" simulado repôs o README da fixture: ${r.undoRestoredReadme}, apagou o criado: ${r.undoDeletedNovo}`,
+    )
   } else {
     log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
     log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
@@ -1067,30 +1363,34 @@ const SCENARIOS = [
   },
   { name: "slash (T11)", title: "e2e slash (T11)", slash: true },
   { name: "subagentes (T16)", title: "e2e subagents (T16)", subagents: true },
+  { name: "diff (T20)", title: "e2e diff (T20)", diff: true },
 ]
 
 try {
   const args = process.argv.slice(2)
   const unknown = args.filter(
-    (a) => a !== "--permissions" && a !== "--slash" && a !== "--accept-edits" && a !== "--subagents",
+    (a) =>
+      a !== "--permissions" && a !== "--slash" && a !== "--accept-edits" && a !== "--subagents" && a !== "--diff",
   )
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
   const onlyAcceptEdits = args.includes("--accept-edits")
   const onlySlash = args.includes("--slash")
   const onlySubagents = args.includes("--subagents")
+  const onlyDiff = args.includes("--diff")
   const scenarios =
-    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents
+    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents || onlyDiff
       ? SCENARIOS.filter(
           (s) =>
             (onlyPermissions && s.requirePermission) ||
             (onlyAcceptEdits && s.acceptEdits) ||
             (onlySlash && s.slash) ||
-            (onlySubagents && s.subagents),
+            (onlySubagents && s.subagents) ||
+            (onlyDiff && s.diff),
         )
       : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)

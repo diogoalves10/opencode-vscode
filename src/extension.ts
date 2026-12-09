@@ -23,6 +23,12 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
+    // Conteúdo de antes dos ficheiros alterados pela sessão (T20): o lado
+    // esquerdo do "Ver diff" (`opencode-before:`) lê o antes reconstruído do
+    // patch que o ChatViewProvider guarda no working set, e `opencode-patch:`
+    // serve o patch cru quando o ficheiro já mudou depois do agente.
+    vscode.workspace.registerTextDocumentContentProvider("opencode-before", provider),
+    vscode.workspace.registerTextDocumentContentProvider("opencode-patch", provider),
     vscode.commands.registerCommand("opencodeChat.newSession", () => provider.newSession()),
     vscode.commands.registerCommand("opencodeChat.showSessions", () => provider.showSessions()),
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),

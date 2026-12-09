@@ -322,6 +322,23 @@ pre.err { color: var(--vscode-errorForeground); }
 }
 .queue-remove:hover { color: var(--vscode-foreground); }
 
+/* alterações da sessão (T20, acima do input) */
+.changes {
+  flex: none; max-height: 200px; overflow-y: auto;
+  border-top: 1px solid var(--vscode-panel-border);
+  padding: 4px 8px 6px; background: var(--vscode-editor-background);
+  font-size: 0.93em;
+}
+.changes-head { cursor: pointer; color: var(--vscode-descriptionForeground); padding: 2px 0; }
+.change-list { margin: 2px 0 0; padding-left: 0; list-style: none; }
+.change-item { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; }
+.change-stats { flex: none; font-family: var(--vscode-editor-font-family, monospace); font-size: 0.85em; }
+.change-add { color: var(--vscode-charts-green); }
+.change-del { color: var(--vscode-charts-red); margin-left: 4px; }
+.change-file { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--vscode-editor-font-family, monospace); }
+.change-actions { flex: none; display: flex; gap: 4px; }
+.change-action { font-size: 0.9em; padding: 1px 8px; }
+
 /* rodapé */
 .footer {
   position: sticky; bottom: 0; flex: none;

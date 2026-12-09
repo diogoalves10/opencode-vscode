@@ -153,6 +153,24 @@ export interface QueuedMessage {
   chips: ContextChip[]
 }
 
+/**
+ * Ficheiro alterado pela sessão activa para a secção "Alterações" (T20):
+ * caminho tal como o servidor o devolve e contagens `+`/`-`. Os conteúdos
+ * completos e os patches ficam na extensão — o webview nunca os recebe, nem
+ * precisa deles para mostrar a lista.
+ */
+export interface UiFileChange {
+  file: string
+  additions: number
+  deletions: number
+  /**
+   * `true` quando o patch da alteração já não bate no ficheiro actual (o
+   * ficheiro mudou depois do agente): o botão "Desfazer" fica desactivado
+   * com essa explicação. Omitido nos restantes casos.
+   */
+  undoDisabled?: boolean
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -201,6 +219,19 @@ export type FromWebview =
   | { type: "redoRevert" }
   /** Seletor de modo / `Shift+Tab` no input: a extensão guarda o modo só em memória (cada arranque começa em `ask`) e confirma com `modeChanged`. */
   | { type: "setMode"; mode: PermissionMode }
+  /** Botão "Ver diff" de um ficheiro da secção "Alterações" (T20): abre `vscode.diff` entre o documento virtual `opencode-before:` (conteúdo de antes reconstruído do patch) e o ficheiro actual; se o patch já não bater, mostra o patch cru (linguagem `diff`) em vez do diff. */
+  | { type: "viewFileDiff"; file: string }
+  /** Botão "Manter" de um ficheiro da secção "Alterações" (T20): tira-o da lista sem tocar no disco; a extensão confirma com `fileChanges`. */
+  | { type: "keepFileChange"; file: string }
+  /**
+   * Botão "Desfazer" de um ficheiro da secção "Alterações" (T20): a extensão
+   * repõe o conteúdo de antes — reconstruído aplicando o patch do servidor
+   * ao contrário ao ficheiro actual, ou o `before` na forma legada — só
+   * nesse ficheiro, com `vscode.workspace.fs` e confirmação, nunca
+   * `session.revert`, que mexe no projecto inteiro. Se o patch já não bater
+   * no ficheiro, a extensão não escreve nada. Confirma com `fileChanges`.
+   */
+  | { type: "undoFileChange"; file: string }
   /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
   /** Só `http:`/`https:` são abertos; a validação é feita na extensão (`safeExternalUrl`). */
@@ -249,6 +280,13 @@ export type ToWebview =
   | { type: "permissionResolved"; permissionID: string }
   /** Lista completa de tarefas da sessão activa (substitui a anterior); vazia esconde a secção. */
   | { type: "todos"; todos: UiTodo[] }
+  /**
+   * Lista completa de ficheiros alterados pela sessão activa (T20, secção
+   * "Alterações"); substitui a anterior, vazia esconde a secção. Vem do
+   * evento `session.diff`, do endpoint `session.diff` ao ressincronizar, e
+   * das acções "Manter"/"Desfazer" já aplicadas pela extensão.
+   */
+  | { type: "fileChanges"; files: UiFileChange[] }
   /**
    * Lista completa de mensagens em fila (T18); substitui a anterior, vazia
    * esconde a secção. `paused` (revisão T18) vem a `true` quando um erro de

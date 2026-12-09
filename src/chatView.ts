@@ -5,6 +5,7 @@ import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "
 import { fileToPart, type ChipWithPart } from "./context"
 import { PendingUserMessageIDs } from "./core/checkpoints"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
+import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
 import {
@@ -31,6 +32,7 @@ import type {
   PermissionMode,
   PermissionRequest,
   ToWebview,
+  UiFileChange,
   UiTodo,
 } from "./protocol"
 
@@ -45,7 +47,9 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+export class ChatViewProvider
+  implements vscode.WebviewViewProvider, vscode.TextDocumentContentProvider, vscode.Disposable
+{
   static readonly viewType = "opencodeChat.view"
 
   private view: vscode.WebviewView | undefined
@@ -101,6 +105,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * mostra só tokens e custo.
    */
   private usageModelID: string | undefined
+  /**
+   * Ficheiros alterados pela sessão activa (T20), com os patches do
+   * `session.diff`: é daqui que vêm o documento virtual `opencode-before:`
+   * do "Ver diff" e o conteúdo reposto pelo "Desfazer". Recomeça do zero ao
+   * mudar de sessão (`setSessionID`).
+   */
+  private readonly changes = new WorkingSet()
+  /**
+   * Conteúdo de antes já reconstruído por ficheiro (chave de `fileChangeKey`):
+   * o texto quando o patch bate no ficheiro actual, `undefined` quando já
+   * não bate (o ficheiro mudou depois do agente). A ausência na mapa quer
+   * dizer "ainda não calculado" — ver `resolveBefore`.
+   */
+  private readonly beforeByKey = new Map<string, string | undefined>()
+  /** Avisos de mudança dos documentos virtuais `opencode-before:`/`opencode-patch:` (T20). */
+  private readonly beforeEmitter = new vscode.EventEmitter<vscode.Uri>()
+  readonly onDidChange = this.beforeEmitter.event.bind(this.beforeEmitter)
   /** Limites de `config.providers` da ligação actual; `undefined` enquanto não forem lidos. */
   private contextLimits: Record<string, number> | undefined
   private contextLimitsPromise: Promise<Record<string, number>> | undefined
@@ -316,6 +337,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   dispose(): void {
     this.messageSub?.dispose()
     this.exitSub?.dispose()
+    this.beforeEmitter.dispose()
     this.disposeBridge()
   }
 
@@ -432,6 +454,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "setMode":
         if (isPermissionMode(msg.mode)) this.setPermissionMode(msg.mode)
         return
+      case "viewFileDiff":
+        return this.viewFileDiff(msg.file)
+      case "keepFileChange":
+        return this.keepFileChange(msg.file)
+      case "undoFileChange":
+        return this.undoFileChange(msg.file)
       case "openFile":
         return this.openFile(msg.path, msg.startLine, msg.endLine)
       case "openExternal":
@@ -453,6 +481,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.postChips()
       this.postPendingPermissions()
       this.postTodos()
+      this.postFileChanges()
       this.postQueue()
       void this.postSlashCommands()
       await this.resync()
@@ -604,6 +633,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
     }
     await this.resyncTodos(bridge, sid)
+    await this.resyncChanges(bridge, sid)
     await this.resyncRedo(bridge, sid)
     // O agente pode ter terminado enquanto estávamos desligados: idle repõe
     // a fila ao caminho (a próxima mensagem em fila é enviada, T18).
@@ -645,6 +675,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Volta a enviar ao webview a última lista de tarefas da sessão activa. */
   private postTodos(): void {
     this.post({ type: "todos", todos: this.todos })
+  }
+
+  /**
+   * Relê as alterações via `session.diff` (endpoint) e repõe a secção
+   * "Alterações" (T20): cobre a vista recriada, a reconexão e o rearranque,
+   * onde o evento `session.diff` ao vivo já passou. Os ficheiros mantidos
+   * continuam fora da lista (`WorkingSet.replace`). Falha só fica no canal
+   * de saída e mantém a última lista conhecida.
+   */
+  private async resyncChanges(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const files = await bridge.getDiff(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.changes.replace(sid, files)
+      for (const f of files) this.fireBeforeChange(f.file)
+      // Reconstrói os "antes" contra o disco e publica a lista já com os
+      // "Desfazer" desactivados onde o patch já não bate (T20).
+      await this.refreshResolvedBefores(sid)
+    } catch (err) {
+      this.output.appendLine(`[chat] ler alterações falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Volta a enviar ao webview a lista visível de alterações da sessão activa (T20). */
+  private postFileChanges(): void {
+    this.post({ type: "fileChanges", files: this.uiChanges() })
+  }
+
+  /** Lista para o webview: caminho/contagens e, onde o patch já não bate, `undoDisabled`. */
+  private uiChanges(): UiFileChange[] {
+    return this.changes
+      .visible()
+      .map((c) => toUiFileChange(c, this.beforeByKey.has(fileChangeKey(c.file)) && this.beforeByKey.get(fileChangeKey(c.file)) === undefined))
   }
 
   /** Volta a enviar ao webview a fila de mensagens actual (T18); substitui a anterior. */
@@ -809,6 +872,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // As auto-respostas em curso são da sessão anterior: esquece-as também.
     if (sid !== this.sessionID) {
       this.todos = []
+      // As alterações eram da sessão anterior (T20): caem com ela; a nova
+      // lista chega pelo evento `session.diff` ou pelo resync (`resyncChanges`).
+      this.changes.setSession(sid)
+      this.beforeByKey.clear()
+      this.postFileChanges()
       this.autoReplied.clear()
       // Os provisórios por associar são da sessão anterior: trocá-la (ou
       // perder a ligação) descarta a fila do checkpoint ao vivo (T17).
@@ -1286,6 +1354,251 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  // ---------- Alterações da sessão (T20) ----------
+
+  /** URI do documento virtual com o conteúdo de antes de um ficheiro. */
+  private beforeUriFor(file: string): vscode.Uri {
+    return vscode.Uri.parse(`opencode-before:///antes?file=${encodeURIComponent(file)}`)
+  }
+
+  /** URI do documento virtual com o patch cru de um ficheiro (só leitura). */
+  private patchUriFor(file: string): vscode.Uri {
+    return vscode.Uri.parse(`opencode-patch:///patch?file=${encodeURIComponent(file)}`)
+  }
+
+  /**
+   * Conteúdo dos documentos virtuais abertos: em `opencode-before:` o
+   * "antes" reconstruído (cache de `resolveBefore`, populada antes de abrir
+   * o diff) e em `opencode-patch:` o patch cru do servidor, para quando o
+   * ficheiro já mudou e não há "antes" fiável.
+   */
+  async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+    const file = new URLSearchParams(uri.query).get("file") ?? ""
+    if (uri.scheme === "opencode-before") {
+      const key = fileChangeKey(file)
+      const change = this.changes.get(file)
+      if (!change) return ""
+      if (this.beforeByKey.has(key)) {
+        // Em conflito não há antes fiável: um documento já aberto passa a
+        // mostrar o patch cru em vez de ficar vazio.
+        return this.beforeByKey.get(key) ?? change.patches.join("\n")
+      }
+      if (change.patches.length === 0) return change.before
+      const before = await this.resolveBefore(change)
+      return before ?? change.patches.join("\n")
+    }
+    if (uri.scheme === "opencode-patch") {
+      return this.changes.get(file)?.patches.join("\n") ?? ""
+    }
+    return ""
+  }
+
+  /** Avisa que o conteúdo de antes (ou o patch) de um ficheiro mudou. */
+  private fireBeforeChange(file: string): void {
+    this.beforeEmitter.fire(this.beforeUriFor(file))
+    this.beforeEmitter.fire(this.patchUriFor(file))
+  }
+
+  /**
+   * Reconstrói o conteúdo de antes de uma alteração contra o ficheiro actual
+   * (`restoreBefore` em `core/diff.ts`) e guarda o resultado na cache: texto
+   * quando todos os patches batem, `undefined` quando o ficheiro mudou depois
+   * do agente. É esta cache que desactiva o "Desfazer" na lista e alimenta o
+   * documento `opencode-before:`. Na forma com `before`/`after` devolve o
+   * `before` do servidor sem ler o disco.
+   */
+  private async resolveBefore(change: FileChange): Promise<string | undefined> {
+    const key = fileChangeKey(change.file)
+    if (change.patches.length === 0) {
+      this.beforeByKey.set(key, change.before)
+      return change.before
+    }
+    const target = this.resolveChangeUri(change.file, false)
+    if (!target) {
+      this.beforeByKey.set(key, undefined)
+      return undefined
+    }
+    let current: string | undefined
+    try {
+      current = new TextDecoder().decode(await vscode.workspace.fs.readFile(target))
+    } catch {
+      current = undefined
+    }
+    const before = restoreBefore(change, current)
+    this.beforeByKey.set(key, before)
+    return before
+  }
+
+  /**
+   * Recalcula os "antes" de todas as alterações visíveis contra o disco,
+   * refresca os documentos virtuais abertos e republica a lista (com os
+   * "Desfazer" desactivados onde o patch já não bate). Para se a sessão
+   * activa mudar a meio: nada do que for da sessão antiga se publica.
+   */
+  private async refreshResolvedBefores(sessionID: string): Promise<void> {
+    for (const change of this.changes.visible()) {
+      if (this.sessionID !== sessionID) return
+      await this.resolveBefore(change)
+      this.fireBeforeChange(change.file)
+    }
+    if (this.sessionID !== sessionID) return
+    this.postFileChanges()
+  }
+
+  /**
+   * Resolve o caminho de uma alteração do servidor para um URI do workspace,
+   * com a mesma guarda do `openFile`: só dentro de uma pasta do workspace.
+   * O servidor pode devolver caminho absoluto ou relativo ao projecto (a
+   * primeira pasta, que é a directoria do servidor); qualquer outro caso
+   * fica de fora com um aviso no chat. Devolve `undefined` sem seguir.
+   */
+  private resolveChangeUri(file: string, announce = true): vscode.Uri | undefined {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return undefined
+    const p = parseFileRef(file).path
+    if (p === "") return undefined
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+    )
+    if (!inside) {
+      // Em verificações em segundo plano (refresh da lista) não se publica o
+      // erro outra vez por cada ficheiro: quem pediu a acção anuncia-o.
+      if (announce) this.post({ type: "error", message: "Caminho fora do projeto." })
+      return undefined
+    }
+    return target
+  }
+
+  /**
+   * "Ver diff" (T20): `vscode.diff` entre o `before:` virtual (o antes
+   * reconstruído aplicando o patch ao contrário ao ficheiro actual) e o
+   * ficheiro. Se o patch já não bater — o ficheiro mudou depois do agente —
+   * não há antes fiável para pôr ao lado: mostra-se o patch cru num
+   * documento virtual só de leitura com linguagem `diff`, e o "Desfazer"
+   * desse ficheiro fica desactivado na lista.
+   */
+  private async viewFileDiff(file: string): Promise<void> {
+    const change = this.changes.get(file)
+    if (!change) {
+      this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
+      return
+    }
+    const target = this.resolveChangeUri(change.file)
+    if (!target) return
+    const before = await this.resolveBefore(change)
+    if (before === undefined) {
+      this.postFileChanges()
+      this.output.appendLine(
+        `[chat] ver diff ${change.file}: o ficheiro mudou depois do agente; a mostrar o patch cru`,
+      )
+      const doc = await vscode.workspace.openTextDocument(this.patchUriFor(change.file))
+      await vscode.languages.setTextDocumentLanguage(doc, "diff")
+      await vscode.window.showTextDocument(doc, { preview: true })
+      this.post({
+        type: "error",
+        message: "O ficheiro mudou depois do agente: a mostrar o patch em vez do diff e o Desfazer fica desactivado.",
+      })
+      return
+    }
+    this.fireBeforeChange(change.file)
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      // Apagado pela sessão: o lado direito do diff é o ficheiro que já não
+      // existe e o VS Code mostra-o vazio. Nos outros casos é mesmo um erro.
+      if (change.status !== "deleted") {
+        this.post({ type: "error", message: `Ficheiro não encontrado: ${change.file}` })
+        return
+      }
+    }
+    const label = `${path.basename(target.fsPath)} (antes)`
+    await vscode.commands.executeCommand("vscode.diff", this.beforeUriFor(change.file), target, label)
+  }
+
+  /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. */
+  private keepFileChange(file: string): void {
+    if (this.changes.keep(file)) this.postFileChanges()
+  }
+
+  /**
+   * "Desfazer" (T20): repõe o conteúdo de antes só neste ficheiro — o antes
+   * reconstruído pelo `reverseApply` do patch do servidor contra o ficheiro
+   * actual (ou o `before` na forma legada) — com `vscode.workspace.fs` e
+   * confirmação modal, nunca `session.revert`, que repõe o projecto inteiro
+   * a partir de snapshots. Um ficheiro criado pela sessão é apagado em vez
+   * de ficar vazio (ver `undoActionFor`). Se o patch já não bater no
+   * ficheiro actual, não se escreve nada: o ficheiro mudou depois do agente
+   * e escrever o "antes" perderia essas mudanças. A verificação repete-se
+   * depois da confirmação, com o modal aberto entretanto. Com o agente
+   * ocupado recusa à partida, pelas mesmas razões.
+   */
+  private async undoFileChange(file: string): Promise<void> {
+    const change = this.changes.get(file)
+    if (!change || !this.changes.isVisible(file)) {
+      this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
+      return
+    }
+    if (this.busy) {
+      this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+      return
+    }
+    const target = this.resolveChangeUri(change.file)
+    if (!target) return
+    const before = await this.resolveBefore(change)
+    if (before === undefined) {
+      this.postFileChanges()
+      this.post({
+        type: "error",
+        message: `Não dá para desfazer "${change.file}": o ficheiro mudou depois do agente.`,
+      })
+      return
+    }
+    const action = undoActionFor(change)
+    const sid = this.sessionID
+    const confirmed = await vscode.window.showWarningMessage(
+      action === "delete-file"
+        ? `Apagar o ficheiro "${change.file}" criado nesta sessão?`
+        : `Repor o conteúdo anterior de "${change.file}"? O conteúdo atual pode perder-se.`,
+      { modal: true },
+      action === "delete-file" ? "Apagar" : "Desfazer",
+    )
+    if (!confirmed) return
+    // A sessão pode ter mudado (ou o ficheiro pode ter mudado) com o modal
+    // aberto: nesse caso nada se escreve.
+    if (this.sessionID !== sid || !this.changes.isVisible(file)) return
+    const fresh = this.changes.get(file)
+    if (!fresh) return
+    const freshBefore = await this.resolveBefore(fresh)
+    if (freshBefore === undefined) {
+      this.postFileChanges()
+      this.post({
+        type: "error",
+        message: `Não dá para desfazer "${fresh.file}": o ficheiro mudou depois do agente.`,
+      })
+      return
+    }
+    if (undoActionFor(fresh) === "delete-file") {
+      await vscode.workspace.fs.delete(target)
+    } else {
+      // Um ficheiro apagado pela sessão volta a existir: a pasta pode ter
+      // desaparecido entretanto, por isso cria-se o caminho antes de escrever.
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(freshBefore))
+    }
+    this.beforeByKey.delete(fileChangeKey(fresh.file))
+    if (this.changes.forget(file)) this.postFileChanges()
+    this.fireBeforeChange(fresh.file)
+    this.output.appendLine(`[chat] alteração desfeita: ${fresh.file}`)
+  }
+
   private async openFile(raw: string, startLine?: number, endLine?: number): Promise<void> {
     const folders = vscode.workspace.workspaceFolders
     const folder = folders?.[0]
@@ -1411,6 +1724,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "todos":
         this.todos = ev.todos
         return this.post({ type: "todos", todos: ev.todos })
+      case "diff": {
+        // `session.diff` (T20): fotografia nova das alterações da sessão;
+        // substitui a lista (sem ressuscitar as mantidas sem mudança),
+        // refresca os documentos virtuais abertos e recalcula os "antes"
+        // contra o disco (o refresh republica a lista com os conflitos).
+        this.changes.replace(ev.sessionID, ev.files)
+        this.postFileChanges()
+        for (const f of ev.files) this.fireBeforeChange(f.file)
+        void this.refreshResolvedBefores(ev.sessionID)
+        return
+      }
       case "error":
         return this.post({ type: "error", message: ev.message })
     }
