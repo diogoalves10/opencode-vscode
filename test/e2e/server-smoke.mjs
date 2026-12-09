@@ -4,7 +4,7 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Quatro cenários sequenciais, cada um com servidor, sessão e pasta de
+ * Cinco cenários sequenciais, cada um com servidor, sessão e pasta de
  * trabalho própria (o servidor de um cenário é parado antes do seguinte
  * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
  * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
@@ -37,10 +37,17 @@
  *      revert desaparece); e) `/compact` (`session.summarize` com o modelo
  *      em uso, até idle, sem erro); f) `/init` (`session.init` com
  *      `messageID = toServerMessageID(randomUUID())`, como o chatView —
- *      um UUID puro é rejeitado pelo servidor; cria o `AGENTS.md`).
- * Pára no primeiro cenário que falhar. Sem argumentos corre os quatro;
+ *      um UUID puro é rejeitado pelo servidor; cria o `AGENTS.md`);
+ *   5. subagentes (T16) — prompt que manda usar obrigatoriamente a tool
+ *      `task` para delegar a leitura do `README.md` num subagente; no fim
+ *      exige uma part `task` na sessão pai, pelo menos uma sessão filha em
+ *      `session.children` e um snapshot do `SubagentTracker` da extensão
+ *      (`src/core/subagents.ts`, alimentado como na bridge) com título,
+ *      estado `completed` e >= 1 tool usada pela filha. Neste cenário
+ *      aprovam-se também as permissões que a filha pedir.
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os cinco;
  * `--permissions` corre só o segundo, `--accept-edits` só o terceiro,
- * `--slash` só o quarto.
+ * `--slash` só o quarto, `--subagents` só o quinto.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -90,6 +97,12 @@ import {
 import { parseModelID } from "../../src/core/model.ts"
 import { autoReply } from "../../src/core/permissions.ts"
 import {
+  isTaskTool,
+  SubagentTracker,
+  taskChildSessionID,
+  toUiSubagentTools,
+} from "../../src/core/subagents.ts"
+import {
   lastUserMessageID,
   sliceBeforeRevert,
   toProjectSlashCommands,
@@ -105,6 +118,8 @@ const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
 const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
 const ACCEPT_EDITS_PROMPT = "Cria o ficheiro a.txt com o texto x e depois corre o comando: echo ok"
+const SUBAGENTS_PROMPT =
+  "Usa obrigatoriamente a ferramenta task para delegar num subagente (subagent_type general) a tarefa de ler o ficheiro README.md da pasta atual com a ferramenta read e dizer o título que lá está escrito. Não cries nenhum ficheiro."
 const BINARY = process.env.OPENCODE_BIN || "opencode"
 // Confirmado no SDK 1.19.6: `OPENCODE_CONFIG_CONTENT` é a config em JSON que
 // `dist/server.js` passa por env ao `opencode serve`, e `permission.edit`/
@@ -327,6 +342,12 @@ async function runScenario(scenario) {
   // Estado visto nos eventos já convertidos por src/core/events.ts.
   let sessionID
   let slashResults // resultados do cenário slash (T11), para a verificação e o resumo
+  // Cenário subagentes (T16): o tracker da extensão, alimentado como na bridge.
+  const subagents = new SubagentTracker()
+  let taskPartID // part tool `task` da sessão pai, quando aparece
+  let taskMetaLogged = false // diagnóstico uma vez dos metadados/input da task
+  let subagentSnapshot // snapshot final do tracker, para a verificação e o resumo
+  let subagentChildrenCount = 0 // nº de filhas que `session.children` devolveu
   const roles = new Map() // messageID -> role, para descartar parts do utilizador (como na bridge)
   const toolParts = new Map() // partID -> nome da tool (UiPart.type === "tool")
   const replied = new Set() // permissionIDs já respondidos, para não responder duas vezes
@@ -514,13 +535,36 @@ async function runScenario(scenario) {
             if (ui && ui !== "delta" && ui.type === "tool") {
               if (!toolParts.has(ui.id)) log(`tool: ${ui.tool} (${ui.status})${ui.title ? ` — ${ui.title}` : ""}`)
               toolParts.set(ui.id, ui.tool)
+              // Subagentes (T16): a task da sessão pai entra no tracker da
+              // extensão (com a pista do input/metadados, como na bridge);
+              // as tools de uma filha conhecida juntam-se às tools dela.
+              if (scenario.subagents && isTaskTool(ui.tool) && part.sessionID === sessionID) {
+                taskPartID = ui.id
+                const hint = taskChildSessionID(part.state?.input, part.metadata)
+                if (!taskMetaLogged) {
+                  taskMetaLogged = true
+                  log(
+                    `task: pista da filha = ${hint ?? "(nenhuma)"}; metadata=${truncate(safeJson(part.metadata ?? null), 300)}; input=${truncate(safeJson(part.state?.input ?? null), 300)}`,
+                  )
+                }
+                subagents.observeTaskPart(ui, sessionID, hint)
+              } else if (scenario.subagents && subagents.isChildSession(part.sessionID)) {
+                subagents.observeChildPart(part.sessionID, ui)
+              }
             }
+            break
+          }
+          case "session.created":
+          case "session.updated": {
+            // Filha a nascer (T16): registar no tracker como na bridge.
+            if (scenario.subagents) subagents.observeSession(ev.properties.info)
             break
           }
           case "permission.updated": {
             // Aprovamos tudo o que chegar, mas só as permissões desta sessão.
             const request = toPermissionRequest(ev.properties)
-            const ours = !sessionID || ev.properties.sessionID === sessionID
+            // No cenário subagentes aprovam-se também as da filha: servidor e sessão dedicados.
+            const ours = scenario.subagents || !sessionID || ev.properties.sessionID === sessionID
             if (ours && sessionID) permissionAsked.add(request.id)
             if (ours) {
               log(`permission.updated: ${request.type} (${request.id}) — ${request.detail ?? request.title}`)
@@ -534,7 +578,7 @@ async function runScenario(scenario) {
             // A conversão é a da extensão (T07): toPermissionRequestAny produz o PermissionRequest.
             const p = ev.properties
             const request = toPermissionRequestAny(p)
-            const ours = !sessionID || request.sessionID === sessionID
+            const ours = scenario.subagents || !sessionID || request.sessionID === sessionID
             if (ours && sessionID) permissionAsked.add(request.id)
             if (ours) {
               log(`permission.asked: ${request.type} (${request.id}) — ${request.detail ?? request.title}`)
@@ -559,6 +603,8 @@ async function runScenario(scenario) {
             if (ev.properties.sessionID === sessionID) {
               log("session.idle recebido")
               settleIdle()
+            } else if (scenario.subagents && subagents.isChildSession(ev.properties.sessionID)) {
+              subagents.setChildStatus(ev.properties.sessionID, "idle")
             }
             break
           case "session.error": {
@@ -571,6 +617,9 @@ async function runScenario(scenario) {
           case "session.status": {
             const st = ev.properties.status
             if (st.type === "retry") log(`a repetir (tentativa ${st.attempt}): ${st.message}`)
+            if (scenario.subagents && subagents.isChildSession(ev.properties.sessionID)) {
+              subagents.setChildStatus(ev.properties.sessionID, st.type)
+            }
             break
           }
           default:
@@ -730,7 +779,11 @@ async function runScenario(scenario) {
     if (scenario.slash) {
       slashResults = await runSlashSteps(providerID, modelID)
     } else {
-      const promptText = scenario.acceptEdits ? ACCEPT_EDITS_PROMPT : PROMPT
+      const promptText = scenario.subagents
+        ? SUBAGENTS_PROMPT
+        : scenario.acceptEdits
+          ? ACCEPT_EDITS_PROMPT
+          : PROMPT
       log(`a enviar prompt com ${providerID}/${modelID} (agente ${AGENT}): ${promptText}`)
       const idleP = armIdle()
       const sent = await client.session.promptAsync({
@@ -746,6 +799,42 @@ async function runScenario(scenario) {
 
       log(`a aguardar session.idle (timeout ${TIMEOUT_MS / 1000}s)…`)
       await awaitIdle(idleP, "prompt principal")
+
+      if (scenario.subagents) {
+        // Fotografia final como na bridge (`loadSubagents`): filhas da
+        // sessão pai, estado de cada uma e tools usadas no histórico dela.
+        const children = await client.session.children({ path: { id: sessionID }, query })
+        if (children.error || !children.data) {
+          throw new Error(`subagentes: session.children falhou: ${errText(children.error)}`)
+        }
+        subagentChildrenCount = children.data.length
+        log(
+          `subagentes: session.children devolveu ${children.data.length} filha(s): ${children.data.map((c) => `${c.id} (${c.title})`).join(", ") || "(nenhuma)"}`,
+        )
+        subagents.setChildren(sessionID, children.data)
+        const statusRes = await client.session.status({ query })
+        for (const child of children.data) {
+          const rawStatus = !statusRes.error && statusRes.data ? statusRes.data[child.id]?.type : undefined
+          if (rawStatus !== undefined) subagents.setChildStatus(child.id, rawStatus)
+          const msgs = await client.session.messages({ path: { id: child.id }, query })
+          if (msgs.error || !msgs.data) {
+            throw new Error(`subagentes: mensagens da filha ${child.id} falharam: ${errText(msgs.error)}`)
+          }
+          const parts = []
+          for (const m of msgs.data) {
+            if (m.info.role !== "assistant") continue
+            for (const p of m.parts) {
+              const ui = toUiPart(p)
+              if (ui && ui !== "delta") parts.push(ui)
+            }
+          }
+          subagents.setChildTools(child.id, toUiSubagentTools(parts))
+        }
+        subagentSnapshot = taskPartID ? subagents.snapshotFor(taskPartID) : undefined
+        log(
+          `subagentes: snapshot do tracker = ${truncate(safeJson(subagentSnapshot ?? null), 500)}`,
+        )
+      }
     }
   } finally {
     abortCtl.abort()
@@ -792,7 +881,7 @@ async function runScenario(scenario) {
     for (const id of bashNotAutoApproved) {
       if (editAlwaysAnswered.has(id)) problems.push(`pedido bash ${id} foi auto-aprovado pela regra`)
     }
-  } else {
+  } else if (!scenario.subagents) {
     const helloPath = path.join(workDir, "hello.txt")
     if (!fs.existsSync(helloPath)) {
       problems.push(`hello.txt não existe em ${workDir}`)
@@ -803,6 +892,25 @@ async function runScenario(scenario) {
     }
 
     if (toolParts.size === 0) problems.push("nenhuma part tool observada nos eventos convertidos")
+  }
+  if (scenario.subagents) {
+    if (!taskPartID) {
+      problems.push("nenhuma part tool task observada na sessão pai: o prompt não fez o modelo usar a ferramenta task")
+    }
+    if (subagentChildrenCount === 0) {
+      problems.push("session.children não devolveu nenhuma sessão filha depois da task")
+    }
+    if (!subagentSnapshot) {
+      problems.push("o tracker não ligou nenhuma filha à tool task (snapshot undefined)")
+    } else {
+      if (subagentSnapshot.status !== "completed") {
+        problems.push(`snapshot do subagente não está concluído: estado ${subagentSnapshot.status}`)
+      }
+      if (!subagentSnapshot.title) problems.push("snapshot do subagente sem título")
+      if (subagentSnapshot.tools.length === 0) {
+        problems.push("a filha não usou nenhuma tool (o prompt pedia ler o README.md com read)")
+      }
+    }
   }
   if (!scenario.slash && scenario.requirePermission) {
     if (permissionAsked.size === 0) {
@@ -834,6 +942,11 @@ async function runScenario(scenario) {
     log(`slash d) redo: revert desaparecido; histórico com ${r.redo?.total} mensagens (${r.redo?.user} do utilizador)`)
     log(
       `slash e/f) /compact e /init sem erro (messageID do /init: ${r.initMessageID}); AGENTS.md criado em ${workDir}`,
+    )
+  } else if (scenario.subagents) {
+    log(
+      `subagente: filha ${subagentSnapshot.sessionID} (${JSON.stringify(subagentSnapshot.title)}), estado ${subagentSnapshot.status}, ` +
+        `tools usadas: ${subagentSnapshot.tools.map((t) => t.tool).join(", ") || "(nenhuma)"}`,
     )
   } else if (scenario.acceptEdits) {
     log(`a.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
@@ -888,26 +1001,31 @@ const SCENARIOS = [
     configContent: PERMISSIONS_CONFIG_CONTENT,
   },
   { name: "slash (T11)", title: "e2e slash (T11)", slash: true },
+  { name: "subagentes (T16)", title: "e2e subagents (T16)", subagents: true },
 ]
 
 try {
   const args = process.argv.slice(2)
-  const unknown = args.filter((a) => a !== "--permissions" && a !== "--slash" && a !== "--accept-edits")
+  const unknown = args.filter(
+    (a) => a !== "--permissions" && a !== "--slash" && a !== "--accept-edits" && a !== "--subagents",
+  )
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
   const onlyAcceptEdits = args.includes("--accept-edits")
   const onlySlash = args.includes("--slash")
+  const onlySubagents = args.includes("--subagents")
   const scenarios =
-    onlyPermissions || onlyAcceptEdits || onlySlash
+    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents
       ? SCENARIOS.filter(
           (s) =>
             (onlyPermissions && s.requirePermission) ||
             (onlyAcceptEdits && s.acceptEdits) ||
-            (onlySlash && s.slash),
+            (onlySlash && s.slash) ||
+            (onlySubagents && s.subagents),
         )
       : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)

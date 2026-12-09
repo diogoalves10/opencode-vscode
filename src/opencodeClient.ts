@@ -14,6 +14,12 @@ import { toContextLimits } from "./core/contextUsage"
 import { toMentionResults } from "./core/mentions"
 import { sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
+import {
+  isTaskTool,
+  SubagentTracker,
+  taskChildSessionID,
+  toUiSubagentTools,
+} from "./core/subagents"
 import { toUiTodos } from "./core/todos"
 import type { PermissionRequest, SessionSummary, SlashCommandOption, UiPart, UiTodo } from "./protocol"
 
@@ -32,6 +38,22 @@ export class OpencodeBridge implements IOpencodeBridge {
   private activeModelLabel: string | undefined
   /** Tipo de cada part (partID -> type), para classificar os deltas. */
   private readonly partTypes = new Map<string, string>()
+  /**
+   * Subagentes (T16): tools `task` ligadas às sessões filhas, com título,
+   * estado e tools usadas. As parts da filha não vão para a vista como parts
+   * da sessão pai: entram aqui e voltam como `partUpdate` enriquecido da
+   * própria tool `task`.
+   */
+  private readonly subagents = new SubagentTracker()
+  /** Última part `task` conhecida por id (base, sem subagente), para reemitir enriquecida. */
+  private readonly taskParts = new Map<string, { sessionID: string; part: Extract<UiPart, { type: "tool" }> }>()
+  /** Handler da subscrição SSE, para as actualizações assíncronas de subagente. */
+  private handler: ((ev: BridgeEvent) => void) | undefined
+  /** Refreshes de subagentes em curso por sessão pai e sinal de outro pedido entretanto. */
+  private readonly subagentRefreshes = new Map<string, Promise<void>>()
+  private readonly subagentRefreshAgain = new Set<string>()
+  /** JSON da última part `task` emitida por id, para não reemitir o mesmo snapshot. */
+  private readonly emittedTaskJson = new Map<string, string>()
 
   constructor(
     baseUrl: string,
@@ -242,12 +264,19 @@ export class OpencodeBridge implements IOpencodeBridge {
         out.push(modelID ? { role: "assistant", parts, modelID } : { role: "assistant", parts })
       }
     }
+    // Subagentes (T16): cada tool `task` do histórico ganha a sessão filha
+    // ligada (`session.children` + tools/status dela), para o bloco
+    // colapsável voltar a aparecer quando o histórico é reposto. Sem
+    // nenhuma task não há pedidos extra; uma falha aqui fica no canal de
+    // saída e o histórico sai sem o bloco, como antes.
+    await this.enrichTaskParts(sessionID, out)
     return out
   }
 
   subscribe(handler: (ev: BridgeEvent) => void): void {
     if (this.subscribed) return
     this.subscribed = true
+    this.handler = handler
     void this.loop(handler)
   }
 
@@ -288,6 +317,148 @@ export class OpencodeBridge implements IOpencodeBridge {
     }
   }
 
+  /** A part `task` com o snapshot actual da sessão filha (sem snapshot, a part como veio). */
+  private withSubagent(part: Extract<UiPart, { type: "tool" }>): Extract<UiPart, { type: "tool" }> {
+    const { subagent: _ignored, ...base } = part
+    const subagent = this.subagents.snapshotFor(part.id)
+    return subagent ? { ...base, subagent } : base
+  }
+
+  /**
+   * Reemite a part `task` enriquecida com a filha ligada. O mesmo snapshot
+   * duas vezes seguidas não volta a sair (evita `partUpdate` repetido a cada
+   * evento da filha que não muda nada visível).
+   */
+  private emitTaskPart(partID: string): BridgeEvent[] {
+    const entry = this.taskParts.get(partID)
+    if (!entry) return []
+    const part = this.withSubagent(entry.part)
+    const json = JSON.stringify(part)
+    if (this.emittedTaskJson.get(partID) === json) return []
+    this.emittedTaskJson.set(partID, json)
+    return [{ kind: "part", sessionID: entry.sessionID, part }]
+  }
+
+  /**
+   * Liga as tools `task` de um histórico já convertido às filhas e substitui
+   * essas parts pelas enriquecidas (T16). A pista da filha, quando existe,
+   * vem do `input` em JSON da part (os metadados crus perdem-se na
+   * conversão); sem pista, `loadSubagents` casa por ordem.
+   */
+  private async enrichTaskParts(
+    sessionID: string,
+    out: Array<
+      | { role: "user"; id: string; text: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+    >,
+  ): Promise<void> {
+    let hasTask = false
+    for (const h of out) {
+      if (h.role !== "assistant") continue
+      for (const part of h.parts) {
+        if (part.type !== "tool" || !isTaskTool(part.tool)) continue
+        hasTask = true
+        this.taskParts.set(part.id, { sessionID, part })
+        let hint: string | undefined
+        if (part.input) {
+          try {
+            hint = taskChildSessionID(JSON.parse(part.input))
+          } catch {
+            hint = undefined
+          }
+        }
+        this.subagents.observeTaskPart(part, sessionID, hint)
+      }
+    }
+    if (!hasTask) return
+    await this.loadSubagents(sessionID)
+    for (const h of out) {
+      if (h.role !== "assistant") continue
+      h.parts = h.parts.map((part) => {
+        if (part.type !== "tool" || !isTaskTool(part.tool)) return part
+        const enriched = this.withSubagent(part)
+        this.emittedTaskJson.set(part.id, JSON.stringify(enriched))
+        return enriched
+      })
+    }
+  }
+
+  /**
+   * Lê as filhas de uma sessão pai (`session.children`), o estado de cada
+   * uma (`session.status`, melhor esforço) e as tools que usaram
+   * (`session.messages` de cada filha, só as do assistente): é a fotografia
+   * completa do subagente, para completar o que a via ao vivo não apanhou
+   * (reconexão, histórico, fim da task). Falhas ficam no canal de saída e
+   * não apagam o que já se sabia ao vivo.
+   */
+  private async loadSubagents(parentSessionID: string): Promise<void> {
+    try {
+      const res = await this.client.session.children({ path: { id: parentSessionID }, query: this.query })
+      if (res.error || !res.data) {
+        this.output.appendLine(`[subagentes] session.children falhou: ${errText(res.error)}`)
+        return
+      }
+      this.subagents.setChildren(parentSessionID, res.data)
+      let statusByID: Record<string, { type?: unknown }> = {}
+      try {
+        const st = await this.client.session.status({ query: this.query })
+        if (!st.error && st.data) statusByID = st.data
+      } catch {
+        // sem mapa de estados: o estado resolve-se pela tool `task`
+      }
+      for (const child of res.data) {
+        const rawStatus = statusByID[child.id]?.type
+        if (rawStatus !== undefined) this.subagents.setChildStatus(child.id, rawStatus)
+        try {
+          const msgs = await this.client.session.messages({ path: { id: child.id }, query: this.query })
+          if (msgs.error || !msgs.data) continue
+          const parts: UiPart[] = []
+          for (const m of msgs.data) {
+            this.roles.set(m.info.id, m.info.role)
+            if (m.info.role !== "assistant") continue
+            for (const p of m.parts) {
+              const ui = toUiPart(p)
+              if (ui && ui !== "delta") parts.push(ui)
+            }
+          }
+          this.subagents.setChildTools(child.id, toUiSubagentTools(parts))
+        } catch (err) {
+          this.output.appendLine(`[subagentes] mensagens da filha ${child.id} falharam: ${errText(err)}`)
+        }
+      }
+    } catch (err) {
+      this.output.appendLine(`[subagentes] carregar filhas de ${parentSessionID} falhou: ${errText(err)}`)
+    }
+  }
+
+  /**
+   * Pede uma fotografia completa das filhas de uma sessão pai e reemite cada
+   * tool `task` enriquecida que mudar. Pedidos seguidos durante um refresh
+   * juntam-se num só a seguir (não correm em paralelo para a mesma sessão).
+   */
+  private scheduleSubagentRefresh(parentSessionID: string): void {
+    if (!this.handler) return
+    if (this.subagentRefreshes.has(parentSessionID)) {
+      this.subagentRefreshAgain.add(parentSessionID)
+      return
+    }
+    const run = (async () => {
+      try {
+        do {
+          this.subagentRefreshAgain.delete(parentSessionID)
+          await this.loadSubagents(parentSessionID)
+          for (const partID of this.subagents.taskIDsForSession(parentSessionID)) {
+            for (const ev of this.emitTaskPart(partID)) this.handler?.(ev)
+          }
+        } while (this.subagentRefreshAgain.has(parentSessionID))
+      } finally {
+        this.subagentRefreshes.delete(parentSessionID)
+      }
+    })()
+    this.subagentRefreshes.set(parentSessionID, run)
+    void run.catch((e: unknown) => this.output.appendLine(`[subagentes] refresh falhou: ${errText(e)}`))
+  }
+
   private mapEvent(ev: Event): BridgeEvent[] {
     switch (ev.type) {
       case "message.updated": {
@@ -297,11 +468,39 @@ export class OpencodeBridge implements IOpencodeBridge {
         const err = info.role === "assistant" ? (info as { error?: unknown }).error : undefined
         return err ? [{ kind: "error", sessionID: info.sessionID, message: errText(err) }] : []
       }
-      case "message.part.updated":
+      case "message.part.updated": {
         // parts de mensagens do utilizador voltam pelo SSE: descartar
         if (this.roles.get(ev.properties.part.messageID) === "user") return []
         this.partTypes.set(ev.properties.part.id, ev.properties.part.type)
-        return mapPart(ev.properties.part, ev.properties.delta)
+        const rawPart = ev.properties.part
+        if (rawPart.type === "tool") {
+          const ui = toUiPart(rawPart, ev.properties.delta)
+          if (ui && ui !== "delta" && ui.type === "tool") {
+            // Tool `task` (T16): guarda a part, liga a filha pela pista do
+            // input/metadados e pede a fotografia (`session.children`) para
+            // completar título/tools. A emissão é a da própria part, agora
+            // enriquecida quando a filha já é conhecida.
+            if (isTaskTool(rawPart.tool)) {
+              this.taskParts.set(ui.id, { sessionID: rawPart.sessionID, part: ui })
+              this.subagents.observeTaskPart(
+                ui,
+                rawPart.sessionID,
+                taskChildSessionID(rawPart.state.input, rawPart.metadata),
+              )
+              this.scheduleSubagentRefresh(rawPart.sessionID)
+              return this.emitTaskPart(ui.id)
+            }
+            // Part tool de uma sessão filha conhecida: não é uma part da
+            // sessão pai — junta-se às tools do subagente e reemite-se a
+            // tool `task` enriquecida.
+            if (this.subagents.isChildSession(rawPart.sessionID)) {
+              const partID = this.subagents.observeChildPart(rawPart.sessionID, ui)
+              return partID ? this.emitTaskPart(partID) : []
+            }
+          }
+        }
+        return mapPart(rawPart, ev.properties.delta)
+      }
       case "permission.updated":
         return [{ kind: "permission", request: toPermissionRequestAny(ev.properties) }]
       case "permission.replied": {
@@ -312,20 +511,60 @@ export class OpencodeBridge implements IOpencodeBridge {
       case "session.status": {
         const sessionID = ev.properties.sessionID
         const status = ev.properties.status as { type: string; attempt?: number; message?: string; action?: { reason?: string } }
+        // Filha conhecida (T16): o estado é o do subagente, não o da sessão
+        // activa — actualiza o bloco e não despoleta retries/aborts em nome dela.
+        if (this.subagents.isChildSession(sessionID)) {
+          const partID = this.subagents.setChildStatus(sessionID, status.type)
+          if (status.type === "idle") {
+            const parent = partID ? this.taskParts.get(partID)?.sessionID : undefined
+            if (parent) this.scheduleSubagentRefresh(parent)
+          }
+          return partID ? this.emitTaskPart(partID) : []
+        }
         if (status.type !== "retry") {
           this.retryNotified.delete(sessionID)
           return [{ kind: "status", sessionID, state: status.type === "idle" ? "idle" : "busy" }]
         }
         return this.onRetry(sessionID, status)
       }
-      case "session.idle":
-        return [{ kind: "status", sessionID: ev.properties.sessionID, state: "idle" }]
+      case "session.idle": {
+        const sessionID = ev.properties.sessionID
+        if (this.subagents.isChildSession(sessionID)) {
+          const partID = this.subagents.setChildStatus(sessionID, "idle")
+          const parent = partID ? this.taskParts.get(partID)?.sessionID : undefined
+          if (parent) this.scheduleSubagentRefresh(parent)
+          return partID ? this.emitTaskPart(partID) : []
+        }
+        return [{ kind: "status", sessionID, state: "idle" }]
+      }
+      case "session.created":
+      case "session.updated": {
+        // Filha a nascer/actualizar (T16): liga à task que a espera e reemite-a.
+        const partID = this.subagents.observeSession(ev.properties.info)
+        if (!partID) return []
+        const parent = this.taskParts.get(partID)?.sessionID
+        if (parent) this.scheduleSubagentRefresh(parent)
+        return this.emitTaskPart(partID)
+      }
+      case "session.deleted": {
+        const deletedID = ev.properties.info.id
+        if (!this.subagents.isChildSession(deletedID)) return []
+        const partID = this.subagents.forgetChild(deletedID)
+        return partID ? this.emitTaskPart(partID) : []
+      }
       case "todo.updated":
         return [
           { kind: "todos", sessionID: ev.properties.sessionID, todos: toUiTodos(ev.properties.todos) },
         ]
-      case "session.error":
+      case "session.error": {
+        // Erro de uma filha conhecida (T16): fica no bloco do subagente.
+        const errorSessionID = ev.properties.sessionID
+        if (errorSessionID && this.subagents.isChildSession(errorSessionID)) {
+          const partID = this.subagents.setChildStatus(errorSessionID, "error")
+          return partID ? this.emitTaskPart(partID) : []
+        }
         return [{ kind: "error", sessionID: ev.properties.sessionID, message: errText(ev.properties.error) }]
+      }
       default:
         return this.mapUntyped(ev as unknown as { type: string; properties?: Record<string, unknown> })
     }

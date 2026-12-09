@@ -19,6 +19,38 @@ export interface ContextChip {
   kind: "selection" | "file"
 }
 
+/**
+ * Resumo de uma tool usada pela sessão filha de um subagente (T16), para a
+ * lista dentro do bloco colapsável da tool `task`. É a part tool da filha
+ * reduzida ao nome/título/estado (sem input/output).
+ */
+export interface UiToolSummary {
+  id: string
+  tool: string
+  status: "pending" | "running" | "completed" | "error"
+  title?: string
+}
+
+/**
+ * Estado de uma sessão filha mostrada no bloco da tool `task` (T16): o
+ * estado da própria tool `task` manda no fim (`completed`/`error`); enquanto
+ * ela corre, vale o estado da sessão filha (`session.status`/`session.idle`:
+ * `idle` conta como `completed`).
+ */
+export type UiSubagentStatus = "pending" | "running" | "completed" | "error"
+
+/**
+ * Sessão filha (`session.children`) ligada a uma tool `task` da sessão pai
+ * (T16): título da filha, estado actual e tools que ela já usou. O webview
+ * mostra-a num bloco colapsável dentro da part da tool.
+ */
+export interface UiSubagent {
+  sessionID: string
+  title: string
+  status: UiSubagentStatus
+  tools: UiToolSummary[]
+}
+
 /** Vista simplificada de uma part do OpenCode, pronta a desenhar. */
 export type UiPart =
   | { id: string; messageID: string; type: "text"; text: string }
@@ -34,6 +66,12 @@ export type UiPart =
       input?: string
       /** Output ou erro, truncado a 4000 chars. */
       output?: string
+      /**
+       * Sessão filha quando a tool é `task` (T16), já ligada pela extensão;
+       * omitida enquanto a filha não é conhecida. As actualizações chegam
+       * como um `partUpdate` novo da mesma part.
+       */
+      subagent?: UiSubagent
     }
   | { id: string; messageID: string; type: "patch"; files: string[] }
   | {

@@ -156,6 +156,26 @@ pre.err { color: var(--vscode-errorForeground); }
 .tool-body { margin-top: 4px; }
 .tool-body summary { cursor: pointer; color: var(--vscode-descriptionForeground); }
 .tool-body pre { background: var(--vscode-textCodeBlock-background); border-radius: 3px; max-height: 220px; overflow: auto; }
+
+/* subagente da tool task (T16) */
+.subagent {
+  margin-top: 4px; padding-left: 8px;
+  border-left: 3px solid var(--vscode-panel-border);
+}
+.subagent summary { cursor: pointer; color: var(--vscode-descriptionForeground); }
+.subagent-head { font-weight: 600; color: var(--vscode-foreground); overflow-wrap: anywhere; }
+.subagent-body { padding: 2px 0 2px 8px; }
+.subagent-meta { color: var(--vscode-descriptionForeground); font-size: 0.85em; }
+.subagent-tools { margin: 2px 0 4px; padding-left: 18px; }
+.subagent-tool { display: flex; align-items: baseline; gap: 6px; padding: 1px 0; }
+.subagent-tool-name { flex: none; font-weight: 600; font-family: var(--vscode-editor-font-family, monospace); }
+.subagent-tool-title { min-width: 0; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
+.subagent-tool-status { flex: none; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
+.subagent-session {
+  font-family: var(--vscode-editor-font-family, monospace); font-size: 0.8em;
+  color: var(--vscode-descriptionForeground); overflow-wrap: anywhere;
+}
+.subagent-empty { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 4px; }
 .label { color: var(--vscode-descriptionForeground); font-size: 0.85em; margin: 4px 0 2px; }
 .spinner {
   width: 10px; height: 10px; border-radius: 50%; flex: none;

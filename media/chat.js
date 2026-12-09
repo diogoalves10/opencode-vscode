@@ -858,7 +858,10 @@
         break
       }
       case "tool": {
-        const open = el.querySelector("details")?.open
+        // Os abertos dos <details> sobrevivem ao re-render: o corpo da tool e
+        // o bloco do subagente (T16) guardam-se em separado.
+        const wasBodyOpen = el.querySelector(".tool-body")?.open
+        const wasSubagentOpen = el.querySelector(".subagent")?.open
         el.textContent = ""
         const head = h("div", "tool-head")
         if (p.status === "running" || p.status === "pending") head.append(h("span", "spinner"))
@@ -867,6 +870,15 @@
         if (p.title) head.append(f ? fileLink(f, p.title) : h("span", "tool-title", p.title))
         head.append(h("span", "badge " + p.status, statusPt(p.status)))
         el.append(head)
+        // Tool `task` (T16): bloco colapsável com a sessão filha — título e
+        // estado no resumo, tools usadas no corpo. Sem filha conhecida,
+        // só a nota a iniciar enquanto a tool corre.
+        if (isTaskToolName(p.tool)) {
+          if (p.subagent) el.append(subagentBlock(p.subagent, wasSubagentOpen))
+          else if (p.status === "running" || p.status === "pending") {
+            el.append(h("div", "subagent-empty", "Subagente a iniciar…"))
+          }
+        }
         if (p.input || p.output) {
           const d = h("details", "tool-body")
           d.append(h("summary", null, "Detalhes"))
@@ -876,7 +888,7 @@
           if (p.output) {
             d.append(h("div", "label", p.status === "error" ? "Erro" : "Saída"), h("pre", p.status === "error" ? "err" : null, p.output))
           }
-          if (open) d.open = true
+          if (wasBodyOpen) d.open = true
           el.append(d)
         }
         break
@@ -910,6 +922,50 @@
   }
   function statusPt(s) {
     return { pending: "pendente", running: "a correr", completed: "concluído", error: "erro" }[s] || s
+  }
+
+  // ---------- subagentes (T16) ----------
+  // A ligação tool `task` -> sessão filha vive na extensão
+  // (src/core/subagents.ts); aqui só se pinta o snapshot que vem na part:
+  // título/estado no resumo colapsável e as tools usadas no corpo.
+  // Rótulos duplicados de subagentStatusLabel (JS puro sem imports).
+  function isTaskToolName(tool) {
+    return typeof tool === "string" && tool.trim().toLowerCase() === "task"
+  }
+  function subagentStatusPt(s) {
+    return { pending: "pendente", running: "a correr", completed: "concluída", error: "erro" }[s] || s
+  }
+  function subagentBlock(sub, wasOpen) {
+    const title = typeof sub.title === "string" && sub.title ? sub.title : "Subagente"
+    const status = subagentStatusPt(sub.status)
+    const details = h("details", "subagent")
+    details.append(h("summary", "subagent-head", "Subagente: " + title + " · " + status))
+    const body = h("div", "subagent-body")
+    body.append(h("div", "subagent-meta", "Estado: " + status))
+    const tools = Array.isArray(sub.tools) ? sub.tools.filter((t) => t && typeof t.tool === "string") : []
+    if (tools.length) {
+      const ul = h("ul", "subagent-tools")
+      for (const t of tools) {
+        const li = h("li", "subagent-tool")
+        li.append(h("span", "subagent-tool-name", t.tool))
+        if (typeof t.title === "string" && t.title) li.append(h("span", "subagent-tool-title", t.title))
+        li.append(h("span", "subagent-tool-status", statusPt(t.status)))
+        ul.append(li)
+      }
+      body.append(h("div", "label", "Tools usadas:"))
+      body.append(ul)
+    } else {
+      body.append(h("div", "subagent-empty", "Sem tools registadas ainda."))
+    }
+    if (typeof sub.sessionID === "string" && sub.sessionID) {
+      body.append(h("div", "subagent-session", sub.sessionID))
+    }
+    details.append(body)
+    // Aberto enquanto corre (se ninguém o fechou ao re-renderizar); o estado
+    // que o utilizador escolheu ganha sempre que já tinha um bloco aberto/fechado.
+    if (wasOpen) details.open = true
+    else if (wasOpen === undefined && (sub.status === "running" || sub.status === "pending")) details.open = true
+    return details
   }
 
   function partClass(t) {
