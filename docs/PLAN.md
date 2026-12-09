@@ -76,6 +76,13 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 - Testes unitários com os payloads reais do log do e2e (`harness/runs/T06b-*.log` ou o relatório T06b), incluindo o `metadata.diff`, que tem de ser truncado.
 - **Aceite quando:** os testes e as gates passam, e o orquestrador confirma com o e2e de permissões que a conversão da extensão produz um `PermissionRequest` válido (o e2e usa `src/core/events.ts`).
 
+### T06c Isolar o e2e do repositório (crítico, incidente T11)
+- Incidente: o e2e corria em `test/e2e/.work/`, dentro do repositório git. O OpenCode usa a raiz do git como projeto, e o `session.unrevert` repôs um snapshot antigo do repositório inteiro, apagando trabalho por fazer commit (log do OpenCode: `unreverting` e depois `restore commit=…` às 20:43:01Z).
+- A pasta de trabalho passa a ser `os.tmpdir()/opencode-vscode-e2e/<timestamp>/`, fora de qualquer repositório.
+- Guarda no arranque: se `git rev-parse --show-toplevel` funcionar na pasta de trabalho, o e2e aborta com erro antes de arrancar o servidor.
+- Remove `test/e2e/.work/` do `.gitignore` e do código, e atualiza as mensagens e o relatório.
+- **Aceite quando:** o orquestrador corre `npm run test:e2e`, os cenários passam e `git status` fica igual antes e depois.
+
 ## Fase 2: paridade com o Claude Code
 
 ### T10 Sessões: lista, retomar, persistir
@@ -164,6 +171,6 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
