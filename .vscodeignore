@@ -1,7 +1,14 @@
 src/**
 node_modules/**
-**/*.map
+test/**
+harness/**
+docs/**
+.vscode-test/**
+tsconfig*.json
 esbuild.mjs
-tsconfig.json
+AGENTS.md
+CLAUDE.md
+**/*.map
+**/*.log
 *.vsix
 .gitignore

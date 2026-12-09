@@ -41,7 +41,9 @@
  * (com user-data, extensões e logs do VS Code de teste) e diz onde ficou
  * — `OPENCODE_INT_KEEP=1` deixa-a sempre. Variáveis opcionais:
  * OPENCODE_INT_TIMEOUT_MS (900000 — guarda global do runner; a descarga
- * do VS Code na primeira corrida é a parte lenta), OPENCODE_INT_KEEP.
+ * do VS Code na primeira corrida é a parte lenta), OPENCODE_INT_KEEP,
+ * OPENCODE_INT_VSCODE (versão do VS Code de teste, fixada em 1.150.0 por
+ * omissão — T34).
  */
 import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
@@ -173,7 +175,8 @@ try {
 
   await runTests({
     cachePath,
-    version: "stable",
+    // Versão do VS Code fixada (T34): OPENCODE_INT_VSCODE ou 1.150.0 por omissão.
+    version: process.env.OPENCODE_INT_VSCODE || "1.150.0",
     reuseMachineInstall: false,
     extensionDevelopmentPath: repoRoot,
     extensionTestsPath: suitePath,
