@@ -3,7 +3,14 @@
  * e o controlador da vista (src/chatView.ts).
  */
 import type * as vscode from "vscode"
-import type { AgentName, PermissionRequest, SessionSummary, SlashCommandOption, UiPart } from "./protocol"
+import type {
+  AgentName,
+  PermissionRequest,
+  SessionSummary,
+  SlashCommandOption,
+  UiPart,
+  UiTodo,
+} from "./protocol"
 
 /** Parts aceites no prompt (subconjunto de TextPartInput / FilePartInput do SDK v1). */
 export type PromptPart =
@@ -34,6 +41,8 @@ export type BridgeEvent =
   /** `sessionID` pode vir ausente na forma atual de `permission.replied` ({requestID, reply}). */
   | { kind: "permissionResolved"; sessionID?: string; permissionID: string }
   | { kind: "status"; sessionID: string; state: "busy" | "idle" }
+  /** Lista completa de tarefas do agente (`todo.updated`), já convertida; substitui a anterior. */
+  | { kind: "todos"; sessionID: string; todos: UiTodo[] }
   | { kind: "error"; sessionID?: string; message: string }
   | { kind: "disconnected" }
   /** Primeiro evento recebido depois de uma (re)ligação: o controlador deve ressincronizar. */
@@ -86,6 +95,8 @@ export interface IOpencodeBridge extends vscode.Disposable {
   getStatus(sessionID: string): Promise<"busy" | "idle">
   /** Pedidos de permissão ainda pendentes da sessão. [] se o SDK v1 não expuser a lista. */
   pendingPermissions(sessionID: string): Promise<PermissionRequest[]>
+  /** Lista de tarefas actual da sessão (`session.todo` do SDK v1), já convertida, para ressincronizar. */
+  getTodos(sessionID: string): Promise<UiTodo[]>
   /** Histórico da sessão já convertido para a UI, para repor o chat quando o webview é recriado. */
   history(sessionID: string): Promise<Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }>>
 }

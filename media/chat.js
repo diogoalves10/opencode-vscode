@@ -34,6 +34,8 @@
     parts: new Map(), // partID -> { part, el }
     blocks: new Map(), // messageID -> elemento do bloco
     permissions: new Map(), // permissionID -> elemento
+    todos: [],
+    todosOpen: true,
     dirty: new Set(),
     raf: 0,
   }
@@ -290,6 +292,8 @@
   const list = h("div", "messages")
   list.setAttribute("role", "log")
   const chipsRow = h("div", "chips hidden")
+  // Lista de tarefas do agente, colapsável, por cima do input (acima do rodapé).
+  const todosWrap = h("div", "todos hidden")
   const slashMenu = h("div", "slash-menu hidden")
   slashMenu.setAttribute("role", "listbox")
   slashMenu.setAttribute("aria-label", "Slash commands")
@@ -304,7 +308,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, list, chipsRow, slashMenu, mentionMenu, footer)
+  app.append(header, list, chipsRow, todosWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -661,6 +665,41 @@
     }
   }
 
+  // ---------- lista de tarefas ----------
+  // Rótulos e filtro duplicados de src/core/todos.ts (JS puro sem imports):
+  // as `cancelled` não se mostram; o cabeçalho conta concluídas/total visível.
+  const TODO_LABELS = { pending: "Pendente", in_progress: "Em curso", completed: "Concluída", cancelled: "Cancelada" }
+  const TODO_ICONS = { pending: "○", in_progress: "◐", completed: "✓", cancelled: "×" }
+  function renderTodos() {
+    const todos = (S.todos || []).filter((t) => t && typeof t.content === "string" && t.status !== "cancelled")
+    if (!todos.length) {
+      todosWrap.textContent = ""
+      todosWrap.classList.add("hidden")
+      return
+    }
+    const done = todos.filter((t) => t.status === "completed").length
+    todosWrap.textContent = ""
+    const details = h("details", "todos-details")
+    details.open = S.todosOpen
+    details.addEventListener("toggle", () => {
+      S.todosOpen = details.open
+    })
+    details.append(h("summary", "todos-head", "Tarefas · " + done + "/" + todos.length + " concluídas"))
+    const ul = h("ul", "todo-list")
+    for (const t of todos) {
+      const status = TODO_LABELS[t.status] ? t.status : "pending"
+      const li = h("li", "todo-item " + status)
+      li.append(h("span", "todo-icon", TODO_ICONS[status]))
+      li.append(h("span", "todo-content", t.content))
+      if (t.priority === "high") li.append(h("span", "todo-priority", "alta"))
+      li.append(h("span", "todo-status-label", TODO_LABELS[status]))
+      ul.append(li)
+    }
+    details.append(ul)
+    todosWrap.append(details)
+    todosWrap.classList.remove("hidden")
+  }
+
   // ---------- mensagens ----------
   function userMessage(m) {
     withScroll(() => {
@@ -914,6 +953,8 @@
         S.parts.clear()
         S.blocks.clear()
         S.permissions.clear()
+        S.todos = []
+        renderTodos()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -951,6 +992,10 @@
         S.permissions.delete(m.permissionID)
         break
       }
+      case "todos":
+        S.todos = Array.isArray(m.todos) ? m.todos : []
+        renderTodos()
+        break
       case "chips":
         renderChips(m.chips || [], chipsRow)
         chipsRow.classList.toggle("hidden", !(m.chips && m.chips.length))

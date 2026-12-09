@@ -226,6 +226,27 @@ pre.err { color: var(--vscode-errorForeground); }
 }
 .mention-empty { color: var(--vscode-descriptionForeground); padding: 3px 6px; }
 
+/* lista de tarefas (acima do input) */
+.todos {
+  flex: none; max-height: 180px; overflow-y: auto;
+  border-top: 1px solid var(--vscode-panel-border);
+  padding: 4px 8px 6px; background: var(--vscode-editor-background);
+  font-size: 0.93em;
+}
+.todos-head { cursor: pointer; color: var(--vscode-descriptionForeground); padding: 2px 0; }
+.todo-list { margin: 2px 0 0; padding-left: 18px; }
+.todo-item { display: flex; align-items: baseline; gap: 6px; padding: 1px 0; }
+.todo-icon { flex: none; width: 1em; text-align: center; color: var(--vscode-descriptionForeground); }
+.todo-item.in_progress .todo-icon { color: var(--vscode-charts-yellow); }
+.todo-item.completed .todo-icon { color: var(--vscode-charts-green); }
+.todo-content { min-width: 0; overflow-wrap: anywhere; }
+.todo-item.completed .todo-content { color: var(--vscode-descriptionForeground); text-decoration: line-through; }
+.todo-priority {
+  flex: none; font-size: 0.8em; padding: 0 5px; border-radius: 8px;
+  background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
+}
+.todo-status-label { flex: none; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
+
 /* rodapé */
 .footer {
   position: sticky; bottom: 0; flex: none;

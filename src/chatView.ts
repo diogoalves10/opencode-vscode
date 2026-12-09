@@ -15,7 +15,7 @@ import {
 import { isInsideFolders, parseFileRef } from "./core/paths"
 import { PendingPermissions } from "./core/permissions"
 import { sessionListItems } from "./core/sessions"
-import type { AgentName, FromWebview, ModelOption, ToWebview } from "./protocol"
+import type { AgentName, FromWebview, ModelOption, ToWebview, UiTodo } from "./protocol"
 
 type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
 
@@ -45,6 +45,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private busy = false
   /** Permissões pendentes da sessão activa, para repor no webview recriado (o SDK v1 não as lista). */
   private readonly pending = new PendingPermissions()
+  /** Última lista de tarefas da sessão activa (`todo.updated`/`session.todo`), para repor no webview recriado. */
+  private todos: UiTodo[] = []
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -359,6 +361,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       await this.replayHistory(this.bridge, this.sessionID)
       this.postChips()
       this.postPendingPermissions()
+      this.postTodos()
       void this.postSlashCommands()
       await this.resync()
       return
@@ -493,6 +496,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     } catch (err) {
       this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
     }
+    await this.resyncTodos(bridge, sid)
+  }
+
+  /**
+   * Relê as tarefas via `session.todo` e repõe a lista no webview (o
+   * `todo.updated` perdido numa reconexão não volta). Falha só fica no
+   * canal de saída e mantém a última lista conhecida.
+   */
+  private async resyncTodos(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const todos = await bridge.getTodos(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.todos = todos
+      this.postTodos()
+    } catch (err) {
+      this.output.appendLine(`[chat] ler tarefas falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Volta a enviar ao webview a última lista de tarefas da sessão activa. */
+  private postTodos(): void {
+    this.post({ type: "todos", todos: this.todos })
   }
 
   /**
@@ -587,6 +612,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * bridge) não apaga a guardada — só uma sessão nova a substitui.
    */
   private setSessionID(sid: string | undefined): void {
+    // Mudar de sessão (ou perder a ligação) descarta as tarefas da anterior;
+    // a nova lista chega por `todo.updated` ou pelo resync (`session.todo`).
+    if (sid !== this.sessionID) this.todos = []
     this.sessionID = sid
     this.pending.setSession(sid)
     if (sid !== undefined) void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sid)
@@ -874,6 +902,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return this.post({ type: "permissionResolved", permissionID: ev.permissionID })
       case "status":
         return this.post({ type: "status", state: ev.state })
+      case "todos":
+        this.todos = ev.todos
+        return this.post({ type: "todos", todos: ev.todos })
       case "error":
         return this.post({ type: "error", message: ev.message })
     }

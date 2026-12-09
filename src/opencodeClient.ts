@@ -13,7 +13,8 @@ import {
 import { toMentionResults } from "./core/mentions"
 import { sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
-import type { PermissionRequest, SessionSummary, SlashCommandOption, UiPart } from "./protocol"
+import { toUiTodos } from "./core/todos"
+import type { PermissionRequest, SessionSummary, SlashCommandOption, UiPart, UiTodo } from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
 
@@ -175,6 +176,14 @@ export class OpencodeBridge implements IOpencodeBridge {
     return []
   }
 
+  async getTodos(sessionID: string): Promise<UiTodo[]> {
+    // `session.todo` do SDK v1 (GET /session/{id}/todo): a lista actual,
+    // para ressincronizar sem depender do último `todo.updated` recebido.
+    const res = await this.client.session.todo({ path: { id: sessionID }, query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível ler as tarefas: ${errText(res.error)}`)
+    return toUiTodos(res.data)
+  }
+
   async history(
     sessionID: string,
   ): Promise<Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }>> {
@@ -286,6 +295,10 @@ export class OpencodeBridge implements IOpencodeBridge {
       }
       case "session.idle":
         return [{ kind: "status", sessionID: ev.properties.sessionID, state: "idle" }]
+      case "todo.updated":
+        return [
+          { kind: "todos", sessionID: ev.properties.sessionID, todos: toUiTodos(ev.properties.todos) },
+        ]
       case "session.error":
         return [{ kind: "error", sessionID: ev.properties.sessionID, message: errText(ev.properties.error) }]
       default:

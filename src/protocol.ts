@@ -59,6 +59,21 @@ export interface SessionSummary {
   updatedAt: number
 }
 
+/**
+ * Item da lista de tarefas do agente (`Todo` do SDK v1, já convertido): uma
+ * linha acima do input. `cancelled` fica na lista convertida mas não é
+ * mostrado (ver `visibleTodos` em `src/core/todos.ts`).
+ */
+export type UiTodoStatus = "pending" | "in_progress" | "completed" | "cancelled"
+
+export interface UiTodo {
+  id: string
+  content: string
+  status: UiTodoStatus
+  /** Prioridade quando o servidor a traz reconhecível; omitida nos outros casos. */
+  priority?: "high" | "medium" | "low"
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -113,6 +128,8 @@ export type ToWebview =
   | { type: "partDelta"; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { type: "permission"; request: PermissionRequest }
   | { type: "permissionResolved"; permissionID: string }
+  /** Lista completa de tarefas da sessão activa (substitui a anterior); vazia esconde a secção. */
+  | { type: "todos"; todos: UiTodo[] }
   | { type: "chips"; chips: ContextChip[] }
   /** Sugestões do menu `@` para a query pedida (no máximo 20 caminhos relativos); o webview ignora respostas obsoletas. */
   | { type: "mentionResults"; query: string; files: string[] }
