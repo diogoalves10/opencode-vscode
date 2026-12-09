@@ -37,17 +37,99 @@
   }
 
   // ---------- markdown seguro ----------
+  // Referência a ficheiro no texto: caminho com / ou \ e extensão (src/a.ts,
+  // C:\proj\a.ts, /abs/a.ts), nome solto com extensão (a.ts), @ inicial
+  // opcional e sufixo :42, :10-20, :42:5 (coluna), #L10 ou #L10-20. O carácter anterior não
+  // pode fazer parte de outra palavra, caminho ou email.
+  // A regex só apanha candidatas; quem decide se é mesmo ficheiro é
+  // isFileReference: com separador continua como antes, mas um nome solto
+  // (Node.js, opencode.ai, e.g.ts, um package.json no meio da frase) só
+  // conta com extensão desta lista E sufixo de linha OU dentro de crases.
+  // Esta regra está duplicada de src/core/links.ts (JS puro sem imports).
+  const FILE_EXTENSIONS = new Set([
+    "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "md", "css", "scss", "html",
+    "py", "ps1", "sh", "yaml", "yml", "toml", "txt", "go", "rs", "java", "cs", "c", "cpp",
+    "h", "sql", "xml", "env", "lock",
+  ])
+  function isFileReference(ref, inBackticks) {
+    let code = !!inBackticks
+    let trimmed = String(ref || "").trim()
+    if (trimmed.length >= 2 && trimmed[0] === "`" && trimmed[trimmed.length - 1] === "`") {
+      trimmed = trimmed.slice(1, -1).trim()
+      code = true
+    }
+    trimmed = trimmed.replace(/^@/, "")
+    if (!trimmed || trimmed.includes("://")) return false
+    const m = /^(.*?)(#L\d+(?:-\d+)?|:\d+(?:-\d+)?(?::\d+)?)?$/.exec(trimmed)
+    const bare = m ? m[1] : trimmed
+    const hasLineSuffix = !!m && m[2] !== undefined
+    if (!bare) return false
+    const sep = Math.max(bare.lastIndexOf("/"), bare.lastIndexOf("\\"))
+    if (sep >= 0) {
+      const base = bare.slice(sep + 1)
+      return base !== "" && /\.[A-Za-z]\w{0,9}$/.test(base)
+    }
+    const dot = bare.lastIndexOf(".")
+    if (dot < 0) return false
+    if (!FILE_EXTENSIONS.has(bare.slice(dot + 1).toLowerCase())) return false
+    return hasLineSuffix || code
+  }
+  const FILE_REF_RE =
+    /(^|[^\w@\/\\.\-~])((?:@?(?:[A-Za-z]:)?[\/\\]?(?:[\w.~\-\/\\]+[\/\\])+[\w.~\-\/\\]+\.[A-Za-z]\w{0,9}|@?(?:\.[\w~\-]+(?:\.[\w~\-]+)*|[\w~\-]+(?:\.[\w~\-]+)*\.[A-Za-z]\w{0,9}))(?::\d+(?:-\d+)?(?::\d+)?|#L\d+(?:-\d+)?)?)/g
   function inline(raw) {
     let s = esc(raw)
     const codes = []
+    const links = []
     s = s.replace(/`([^`\n]+)`/g, (_, c) => {
       codes.push(c)
       return "\u0000" + (codes.length - 1) + "\u0000"
     })
+    // URLs e ficheiros ficam guardados como placeholders até ao fim, para
+    // as regexes seguintes não mexerem no HTML já gerado nem nos atributos.
+    s = s.replace(/https?:\/\/[^\s<]+/g, (u) => {
+      let url = u
+      let suffix = ""
+      while (url) {
+        const last = url[url.length - 1]
+        if (".,;:!?".includes(last)) {
+          suffix = last + suffix
+          url = url.slice(0, -1)
+          continue
+        }
+        // Fecha-parênteses a mais (ex.: "(ver https://…)") não é do URL;
+        // balanceados, como em foo_(bar), ficam.
+        if (last === ")" && url.split(")").length > url.split("(").length) {
+          suffix = last + suffix
+          url = url.slice(0, -1)
+          continue
+        }
+        break
+      }
+      if (url === "http://" || url === "https://") return u
+      links.push('<button type="button" class="link external-link" data-url="' + url + '">' + url + "</button>")
+      return "\u0001" + (links.length - 1) + "\u0001" + suffix
+    })
+    s = s.replace(FILE_REF_RE, (_, pre, ref) => {
+      if (!isFileReference(ref, false)) return pre + ref
+      links.push('<button type="button" class="file-link file-ref" data-path="' + ref + '">' + ref + "</button>")
+      return pre + "\u0001" + (links.length - 1) + "\u0001"
+    })
     s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>")
-    s = s.replace(/https?:\/\/[^\s<]+/g, (u) => '<span class="link">' + u + "</span>")
-    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + codes[+i] + "</code>")
+    s = s.replace(/\u0001(\d+)\u0001/g, (_, i) => links[+i])
+    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => {
+      const c = codes[+i]
+      // Código que é só uma referência a ficheiro (ex.: `src/a.ts:42`) também
+      // fica clicável, sem sair do <code>. As regexes com /g guardam estado em
+      // lastIndex, por isso é reposto a 0 à volta do exec.
+      FILE_REF_RE.lastIndex = 0
+      const m = FILE_REF_RE.exec(" " + c + " ")
+      FILE_REF_RE.lastIndex = 0
+      if (m && m[2] === c.trim() && isFileReference(c.trim(), true)) {
+        return '<code><button type="button" class="file-link file-ref" data-path="' + c.trim() + '">' + c.trim() + "</button></code>"
+      }
+      return "<code>" + c + "</code>"
+    })
     return s
   }
 
@@ -266,17 +348,29 @@
     return b
   }
 
-  const FILE_RE = /[\w@.~\-]*[\/\\][\w@.~\-\/\\]*\.\w{1,8}|[\w@.\-]+\.\w{1,8}/
+  const FILE_RE =
+    /(?:[\w@.~\-]*[\/\\][\w@.~\-\/\\]*\.\w{1,8}|[\w@.\-]+\.\w{1,8})(?::\d+-\d+|:\d+|#L\d+-\d+|#L\d+)?/
   function fileFrom(s) {
     if (!s) return null
     const m = FILE_RE.exec(s)
     return m ? m[0] : null
   }
+  // Envia openFile com as linhas explícitas quando a ref as traz (:42, #L10-20);
+  // sem sufixo, a extensão usa só o caminho (e volta a analisar a ref com parseFileRef).
+  function postOpenFile(ref) {
+    const msg = { type: "openFile", path: ref }
+    const m = /(?::|#L)(\d+)(?:-(\d+))?(?::\d+)?$/.exec(ref.trim())
+    if (m) {
+      msg.startLine = Number(m[1])
+      if (m[2] !== undefined) msg.endLine = Number(m[2])
+    }
+    post(msg)
+  }
   function fileLink(path, label) {
     const a = h("button", "file-link", label || path)
     a.type = "button"
     a.title = "Abrir " + path
-    a.addEventListener("click", () => post({ type: "openFile", path }))
+    a.addEventListener("click", () => postOpenFile(path))
     return a
   }
 
@@ -430,9 +524,20 @@
     withScroll(() => list.append(h("div", cls, text)))
   }
 
-  // ---------- copiar código ----------
+  // ---------- copiar código e abrir ligações ----------
   list.addEventListener("click", (ev) => {
-    const btn = ev.target.closest && ev.target.closest("button.copy")
+    const closest = ev.target.closest ? (sel) => ev.target.closest(sel) : () => null
+    const ext = closest("button.external-link")
+    if (ext && ext.dataset.url) {
+      post({ type: "openExternal", url: ext.dataset.url })
+      return
+    }
+    const fileRef = closest("button.file-ref")
+    if (fileRef) {
+      postOpenFile(fileRef.dataset.path || fileRef.textContent || "")
+      return
+    }
+    const btn = closest("button.copy")
     if (!btn) return
     const code = btn.closest(".codeblock")?.querySelector("code")
     if (!code) return

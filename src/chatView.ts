@@ -3,6 +3,7 @@ import * as path from "node:path"
 import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
 import type { ChipWithPart } from "./context"
+import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
 import { isInsideFolders, parseFileRef } from "./core/paths"
 import { PendingPermissions } from "./core/permissions"
@@ -192,7 +193,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await this.bridge?.replyPermission(msg.sessionID, msg.permissionID, msg.response)
         return
       case "openFile":
-        return this.openFile(msg.path)
+        return this.openFile(msg.path, msg.startLine, msg.endLine)
+      case "openExternal":
+        return this.openExternal(msg.url)
     }
   }
 
@@ -365,12 +368,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
-  private async openFile(raw: string): Promise<void> {
+  private async openFile(raw: string, startLine?: number, endLine?: number): Promise<void> {
     const folders = vscode.workspace.workspaceFolders
     const folder = folders?.[0]
     if (!folders || !folder) return
-    // Remove "@" inicial e sufixo "#L..".
-    const p = parseFileRef(raw).path
+    // Remove "@" inicial e os sufixos "#L.." / ":42"; as linhas explícitas
+    // da mensagem ganham às do sufixo quando presentes.
+    const ref = parseFileRef(raw)
+    const p = ref.path
     if (p === "") return
     const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
     const inside = isInsideFolders(
@@ -382,8 +387,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: "error", message: "Caminho fora do projeto." })
       return
     }
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      this.post({ type: "error", message: `Ficheiro não encontrado: ${p}` })
+      return
+    }
     const doc = await vscode.workspace.openTextDocument(target)
-    await vscode.window.showTextDocument(doc)
+    const editor = await vscode.window.showTextDocument(doc)
+    const start = startLine ?? ref.startLine
+    if (start !== undefined && start >= 1 && doc.lineCount > 0) {
+      const last = doc.lineCount - 1
+      const firstLine = Math.min(start - 1, last)
+      const requestedEnd = endLine ?? ref.endLine
+      const endIdx =
+        requestedEnd !== undefined && requestedEnd >= start ? Math.min(requestedEnd - 1, last) : firstLine
+      const pos = new vscode.Position(firstLine, 0)
+      editor.selection = new vscode.Selection(pos, pos)
+      editor.revealRange(
+        new vscode.Range(pos, new vscode.Position(endIdx, 0)),
+        vscode.TextEditorRevealType.InCenterIfOutsideViewport,
+      )
+    }
+  }
+
+  private async openExternal(raw: string): Promise<void> {
+    const url = safeExternalUrl(raw)
+    if (url === undefined) {
+      this.post({ type: "error", message: "Ligação externa inválida (só http/https)." })
+      return
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(url))
   }
 
   // ---------- Eventos do servidor ----------

@@ -62,7 +62,10 @@ export type FromWebview =
   | { type: "newSession" }
   | { type: "removeChip"; id: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
-  | { type: "openFile"; path: string }
+  /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */
+  | { type: "openFile"; path: string; startLine?: number; endLine?: number }
+  /** Só `http:`/`https:` são abertos; a validação é feita na extensão (`safeExternalUrl`). */
+  | { type: "openExternal"; url: string }
 
 // ---------- Extensão -> Webview ----------
 export type ToWebview =

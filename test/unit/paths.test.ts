@@ -36,6 +36,26 @@ test("parseFileRef: caminho Windows com linhas", () => {
   assert.deepEqual(parseFileRef("@C:\\proj\\a.ts#L7"), { path: "C:\\proj\\a.ts", startLine: 7 })
 })
 
+test("parseFileRef: :42 dá só startLine", () => {
+  assert.deepEqual(parseFileRef("src/a.ts:42"), { path: "src/a.ts", startLine: 42 })
+  assert.deepEqual(parseFileRef("@src/a.ts:42"), { path: "src/a.ts", startLine: 42 })
+  assert.deepEqual(parseFileRef("a.ts:1"), { path: "a.ts", startLine: 1 })
+})
+
+test("parseFileRef: :10-20 dá startLine e endLine", () => {
+  assert.deepEqual(parseFileRef("src/a.ts:10-20"), { path: "src/a.ts", startLine: 10, endLine: 20 })
+})
+
+test("parseFileRef: :42:5 ignora a coluna", () => {
+  assert.deepEqual(parseFileRef("src/a.ts:42:5"), { path: "src/a.ts", startLine: 42 })
+})
+
+test("parseFileRef: o : da drive Windows não é a linha", () => {
+  assert.deepEqual(parseFileRef("C:\\proj\\a.ts"), { path: "C:\\proj\\a.ts" })
+  assert.deepEqual(parseFileRef("C:\\proj\\a.ts:7"), { path: "C:\\proj\\a.ts", startLine: 7 })
+  assert.deepEqual(parseFileRef("C:\\proj\\a.ts:7-9"), { path: "C:\\proj\\a.ts", startLine: 7, endLine: 9 })
+})
+
 // ---------- isInsideFolders ----------
 
 test("isInsideFolders (posix): dentro da pasta", () => {
@@ -71,5 +91,19 @@ test("isInsideFolders (win32): fora, outro disco e ..", () => {
   assert.equal(isInsideFolders("D:\\other\\a.ts", ["C:\\proj"], "win32"), false)
   assert.equal(isInsideFolders("C:\\proj\\..\\secret.ts", ["C:\\proj"], "win32"), false)
   assert.equal(isInsideFolders("C:\\other\\a.ts", ["C:\\proj"], "win32"), false)
+})
+
+test("isInsideFolders (posix): pasta ..foo está dentro; .. e ../… estão fora", () => {
+  assert.equal(isInsideFolders("/home/u/proj/..foo/a.ts", ["/home/u/proj"], "linux"), true)
+  assert.equal(isInsideFolders("/home/u/proj/..foo", ["/home/u/proj"], "linux"), true)
+  assert.equal(isInsideFolders("/home/u/proj/...foo/a.ts", ["/home/u/proj"], "linux"), true)
+  assert.equal(isInsideFolders("/home/u/secret.ts", ["/home/u/proj"], "linux"), false)
+  assert.equal(isInsideFolders("/home/u", ["/home/u/proj"], "linux"), false)
+})
+
+test("isInsideFolders (win32): pasta ..foo está dentro; ..\\… está fora", () => {
+  assert.equal(isInsideFolders("C:\\proj\\..foo\\a.ts", ["C:\\proj"], "win32"), true)
+  assert.equal(isInsideFolders("C:\\secret.ts", ["C:\\proj"], "win32"), false)
+  assert.equal(isInsideFolders("C:\\", ["C:\\proj"], "win32"), false)
 })
 

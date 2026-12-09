@@ -86,6 +86,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
   padding: 0 3px; border-radius: 3px; font-size: 0.95em;
 }
 .link { color: var(--vscode-textLink-foreground, var(--vscode-focusBorder)); text-decoration: underline; }
+button.link { background: none; border: 0; padding: 0; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
 .codeblock {
   margin: 4px 0 8px; border: 1px solid var(--vscode-panel-border);
   border-radius: 4px; background: var(--vscode-textCodeBlock-background); overflow: hidden;
