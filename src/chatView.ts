@@ -9,8 +9,10 @@ import type {
   ProviderCatalog,
 } from "./bridgeTypes"
 import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
+import { realPathResolver } from "./fsPaths"
 import { PendingUserMessageIDs } from "./core/checkpoints"
 import {
+  COMMAND_PREVIEW_MAX_LENGTH,
   commandPreview,
   isShellLanguage,
   prepareRunInTerminal,
@@ -181,6 +183,15 @@ export class ChatViewProvider
   private applyingCodeBlock = false
   /** Um "Correr no terminal" à espera de confirmação: outro clique não manda o texto outra vez para o terminal. */
   private confirmingTerminalRun = false
+  /**
+   * O terminal criado por esta extensão para o "Correr no terminal"
+   * (T32): só esta instância é reutilizada — nunca um terminal com o
+   * mesmo nome criado pelo utilizador. Limpa no `onDidCloseTerminal`
+   * dessa instância; o próximo "Correr" cria outro novo.
+   */
+  private codeTerminal: vscode.Terminal | undefined
+  /** Subscrição do fecho do terminal da extensão (limpa `codeTerminal`). */
+  private readonly terminalCloseSub: vscode.Disposable
   /** Avisos de mudança dos documentos virtuais `opencode-before:`/`opencode-patch:` (T20). */
   private readonly beforeEmitter = new vscode.EventEmitter<vscode.Uri>()
   readonly onDidChange = this.beforeEmitter.event.bind(this.beforeEmitter)
@@ -239,6 +250,12 @@ export class ChatViewProvider
         state: "error",
         message: "O servidor OpenCode terminou. Usa 'OpenCode: Reiniciar servidor'.",
       })
+    })
+    // Terminal do "Correr no terminal" (T32): quando a instância criada
+    // pela extensão fecha, a referência cai — fechar outro terminal com
+    // o mesmo nome não toca em nada.
+    this.terminalCloseSub = vscode.window.onDidCloseTerminal((terminal) => {
+      if (terminal === this.codeTerminal) this.codeTerminal = undefined
     })
     // Contexto implícito (T21): trocar de editor ou de selecção recalcula a
     // sugestão (a selecção substitui o ficheiro) e mudar a definição
@@ -426,8 +443,8 @@ export class ChatViewProvider
    * for preciso) e diz se ele ficou de pé, com a sessão activa. Sem ligação
    * o `connect` engole o erro e só o posta — aqui lança-se, para o teste
    * falhar com a causa visível em vez de passar à frente sem servidor.
-   * Só é chamado pelo comando interno `opencodeChat._test.ensureServer`,
-   * que só existe com `OPENCODE_CHAT_TEST=1` (ver `src/extension.ts`).
+   * Só é chamado pelo comando interno de teste do arranque do servidor,
+   * que só existe no bundle de integração (`__OPENCODE_TEST__` + `OPENCODE_CHAT_TEST=1`, ver `src/extension.ts`).
    */
   async testEnsureConnected(): Promise<TestServerResult> {
     await this.ensureConnected()
@@ -448,8 +465,8 @@ export class ChatViewProvider
    * texto das parts `text`. Timeout de 180 s; sessão que acaba ocupada e
    * volta sem texto (ou 15 s sem sinal de ocupada, com três leituras
    * vazias) falha já, sem esperar o timeout todo. Só é chamado pelo
-   * comando interno `opencodeChat._test.sendPrompt`, que só existe com
-   * `OPENCODE_CHAT_TEST=1` (ver `src/extension.ts`).
+   * comando interno de teste do envio de prompt, que só existe no
+   * bundle de integração (`__OPENCODE_TEST__` + `OPENCODE_CHAT_TEST=1`, ver `src/extension.ts`).
    */
   async testSendPrompt(
     text: string,
@@ -737,6 +754,7 @@ export class ChatViewProvider
   dispose(): void {
     this.messageSub?.dispose()
     this.exitSub?.dispose()
+    this.terminalCloseSub.dispose()
     for (const sub of this.implicitSubs) sub.dispose()
     this.beforeEmitter.dispose()
     this.disposeBridge()
@@ -815,6 +833,7 @@ export class ChatViewProvider
         editor.document.uri.fsPath,
         folders.map((f) => f.uri.fsPath),
         process.platform,
+        realPathResolver,
       )
     const usable =
       enabled && editor && editor.document.uri.scheme === "file" && inside ? editor : undefined
@@ -1142,6 +1161,7 @@ export class ChatViewProvider
       target.fsPath,
       folders.map((f) => f.uri.fsPath),
       process.platform,
+      realPathResolver,
     )
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })
@@ -2144,6 +2164,7 @@ export class ChatViewProvider
       target.fsPath,
       folders.map((f) => f.uri.fsPath),
       process.platform,
+      realPathResolver,
     )
     if (!inside) {
       // Em verificações em segundo plano (refresh da lista) não se publica o
@@ -2303,9 +2324,11 @@ export class ChatViewProvider
    * desenhado, a substituir a seleção (ou a entrar no cursor) do editor
    * activo, com um único `edit` — um desfazer no editor tira-o todo.
    * Sem editor activo, ou com o bloco vazio, avisa no chat e não toca
-   * em nada. Não há guarda de caminho: é o editor que já está aberto e
-   * o utilizador pediu o texto ali, seja num ficheiro ou num documento
-   * novo.
+   * em nada. Guarda de caminho (T32, a mesma do `openFile`): o editor
+   * tem de ser um documento `untitled` (sem título, ainda sem ficheiro)
+   * ou um ficheiro `file:` dentro do workspace pelo caminho real;
+   * qualquer outro esquema, ou um ficheiro de fora do projeto, é
+   * recusado com erro no chat.
    */
   private async insertCodeBlock(text: string): Promise<void> {
     const code = usableCodeText(text)
@@ -2316,6 +2339,27 @@ export class ChatViewProvider
     const editor = vscode.window.activeTextEditor
     if (!editor) {
       this.post({ type: "error", message: "Abre um ficheiro no editor para inserir o código." })
+      return
+    }
+    const uri = editor.document.uri
+    const folders = vscode.workspace.workspaceFolders
+    const allowed =
+      uri.scheme === "untitled" ||
+      (uri.scheme === "file" &&
+        !!folders &&
+        folders.length > 0 &&
+        isInsideFolders(
+          uri.fsPath,
+          folders.map((f) => f.uri.fsPath),
+          process.platform,
+          realPathResolver,
+        ))
+    if (!allowed) {
+      this.post({
+        type: "error",
+        message:
+          "Só dá para inserir código num ficheiro dentro do projeto ou num documento novo sem título.",
+      })
       return
     }
     const inserted = await editor.edit((builder) => {
@@ -2428,18 +2472,20 @@ export class ChatViewProvider
   }
 
   /**
-   * Terminal do "Correr no terminal" (T24): o que já existir com o nome
-   * "OpenCode", ou um novo com esse nome na primeira pasta do workspace.
-   * Nunca um terminal alheio do utilizador, para o comando não cair
-   * num sítio inesperado.
+   * Terminal do "Correr no terminal" (T24/T32): a instância criada por
+   * esta extensão, reutilizada enquanto viver; um terminal novo (com o
+   * nome "OpenCode", na primeira pasta do workspace) só quando ainda
+   * não há nenhum guardado. Nunca um terminal com o mesmo nome criado
+   * pelo utilizador, para o comando não cair num sítio inesperado — a
+   * referência limpa-se no `onDidCloseTerminal` do construtor.
    */
   private openCodeTerminal(): vscode.Terminal {
-    const existing = vscode.window.terminals.find((t) => t.name === TERMINAL_NAME)
-    if (existing) return existing
+    if (this.codeTerminal) return this.codeTerminal
     const folder = vscode.workspace.workspaceFolders?.[0]
-    return folder
+    this.codeTerminal = folder
       ? vscode.window.createTerminal({ name: TERMINAL_NAME, cwd: folder.uri })
       : vscode.window.createTerminal({ name: TERMINAL_NAME })
+    return this.codeTerminal
   }
 
   /**
@@ -2454,7 +2500,10 @@ export class ChatViewProvider
    * antes de qualquer envio: os newlines internos executariam as
    * linhas do meio assim que o texto fosse enviado, e cancelar não
    * envia nada. Nada disto corre automaticamente: sem clique e sem
-   * confirmação, não há execução nenhuma.
+   * confirmação, não há execução nenhuma. Bloco acima do limite da
+   * prévia (T32): recusa-se à partida, antes de qualquer envio, com a
+   * indicação para o copiar à mão — a confirmação nunca mostra um
+   * comando truncado em silêncio.
    */
   private async runCodeBlock(language: string, text: string): Promise<void> {
     if (this.confirmingTerminalRun) return
@@ -2470,16 +2519,30 @@ export class ChatViewProvider
       })
       return
     }
+    // Acima do limite da prévia não há confirmação possível (T32): a
+    // modal teria de truncar o comando em silêncio. Recusa-se antes de
+    // marcar a confirmação e antes de qualquer `sendText`, indicando
+    // onde ver o texto completo.
+    const preview = commandPreview(code)
+    if (preview === undefined) {
+      this.post({
+        type: "error",
+        message:
+          `Este comando é demasiado longo para a confirmação (mais de ${COMMAND_PREVIEW_MAX_LENGTH} caracteres). ` +
+          "Copia o bloco e cola-o no terminal manualmente.",
+      })
+      return
+    }
     this.confirmingTerminalRun = true
     try {
       // Confirmação modal que mostra o comando: o único sítio onde a
       // execução é autorizada. Nos dois caminhos abaixo, o `sendText`
       // com nova linha (o que executa) só vem depois dela devolver
-      // "Correr".
+      // "Correr". A prévia é a calculada acima, inteira.
       const confirmRun = async (): Promise<boolean> =>
         (await vscode.window.showWarningMessage(
           `Correr este comando no terminal "${TERMINAL_NAME}"?`,
-          { modal: true, detail: commandPreview(code) },
+          { modal: true, detail: preview },
           "Correr",
         )) === "Correr"
       if (code.includes("\n")) {
@@ -2529,6 +2592,7 @@ export class ChatViewProvider
       target.fsPath,
       folders.map((f) => f.uri.fsPath),
       process.platform,
+      realPathResolver,
     )
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })

@@ -44,6 +44,49 @@ export function parseFileRef(raw: string): FileRef {
 }
 
 /**
+ * Resolvedor de caminho real (symlinks/junctions), injetado pela extensão:
+ * devolve o caminho real de `candidate` quando ele existe, ou `undefined`
+ * quando não dá para resolver (ficheiro novo, erro de leitura…). A lógica
+ * pura não toca no disco — quem injeta é `src/fsPaths.ts`, com
+ * `fs.realpathSync`; nos testes injeta-se um mapa ou o `fs` real.
+ */
+export type RealPathResolver = (candidate: string) => string | undefined
+
+/**
+ * Caminho real de `candidate`, à mão: normaliza-o (`..` lexical fora) e,
+ * com resolvedor, sobe do candidato até à raiz até um ancestral resolver;
+ * a esse junta-se o resto do caminho (para ficheiros ainda não criados o
+ * ancestral existente mais próximo é quem manda — um symlink na pasta
+ * intermédia continua a ser seguido). Sem resolvedor, ou sem ancestral
+ * que resolva, fica a forma normalizada, para a comparação lexical de
+ * `isInsideFolders` decidir como antes.
+ *
+ * `platform` é `process.platform` na extensão; nos testes permite
+ * exercitar as regras do Windows (`"win32"`) em qualquer sistema operativo.
+ */
+export function resolveRealPath(
+  candidate: string,
+  platform: string,
+  resolver?: RealPathResolver,
+): string {
+  const p = platform === "win32" ? path.win32 : path.posix
+  const normalized = p.normalize(candidate)
+  if (!resolver) return normalized
+  let current = normalized
+  for (;;) {
+    const real = resolver(current)
+    if (real !== undefined) {
+      const resolved = p.normalize(real)
+      const rest = p.relative(current, normalized)
+      return rest === "" ? resolved : p.join(resolved, rest)
+    }
+    const parent = p.dirname(current)
+    if (parent === current) return normalized
+    current = parent
+  }
+}
+
+/**
  * Diz se `target` está dentro de alguma pasta de `folders` — a lógica que
  * estava em `openFile`: `path.relative` sem subir com `..` nem saltar de
  * disco (relativo absoluto = fora). Só `..` sozinho ou `../…` (ou `..\…` no
@@ -51,14 +94,27 @@ export function parseFileRef(raw: string): FileRef {
  * No Windows a comparação é case-insensitive, como antes (`norm` aplicava
  * `toLowerCase`).
  *
+ * Com `resolver` (T32), alvo e pastas são primeiro levados ao caminho
+ * real (`resolveRealPath`): um symlink/junction dentro do workspace a
+ * apontar para fora deixa de passar na guarda, e uma pasta do workspace
+ * ela própria ligada por junction continua a reconhecer os seus
+ * ficheiros. Sem resolvedor, a comparação é só lexical, como em T02.
+ *
  * `platform` é `process.platform` na extensão; nos testes permite exercitar
  * as regras do Windows (`"win32"`) em qualquer sistema operativo.
  */
-export function isInsideFolders(target: string, folders: readonly string[], platform: string): boolean {
+export function isInsideFolders(
+  target: string,
+  folders: readonly string[],
+  platform: string,
+  resolver?: RealPathResolver,
+): boolean {
   const p = platform === "win32" ? path.win32 : path.posix
   const norm = (s: string): string => (platform === "win32" ? s.toLowerCase() : s)
+  const resolvedTarget = norm(resolveRealPath(target, platform, resolver))
   return folders.some((folder) => {
-    const rel = p.relative(norm(folder), norm(target))
+    const resolvedFolder = norm(resolveRealPath(folder, platform, resolver))
+    const rel = p.relative(resolvedFolder, resolvedTarget)
     const escapes = rel === ".." || rel.startsWith(".." + p.sep)
     return !escapes && !p.isAbsolute(rel)
   })

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   codeBlockFilePath,
+  COMMAND_PREVIEW_MAX_LENGTH,
   commandPreview,
   filePathFromInfoString,
   filePathFromPrecedingLine,
@@ -147,11 +148,19 @@ test("prepareRunInTerminal: só shell com código", () => {
   assert.equal(prepareRunInTerminal("bash", undefined), undefined)
 })
 
-test("commandPreview: curto fica inteiro, longo é cortado com marca", () => {
+test("commandPreview: curto fica inteiro, até exactamente ao limite", () => {
   assert.equal(commandPreview("echo olá"), "echo olá")
   assert.equal(commandPreview("1234567890", 10), "1234567890")
-  const long = commandPreview("1234567890!", 10)
-  assert.equal(long, "123456789…")
-  assert.equal(long.length, 10)
-  assert.equal(commandPreview(undefined), "")
+  assert.equal(commandPreview("", 10), "")
+})
+
+test("commandPreview (T32): acima do limite recusa, sem truncar em silêncio", () => {
+  // Um carácter a mais já não devolve prévia nenhuma — nunca um corte com marca.
+  assert.equal(commandPreview("1234567890!", 10), undefined)
+  assert.equal(COMMAND_PREVIEW_MAX_LENGTH, 1000)
+  const atLimit = "x".repeat(COMMAND_PREVIEW_MAX_LENGTH)
+  assert.equal(commandPreview(atLimit), atLimit)
+  assert.equal(commandPreview(`${atLimit}x`), undefined)
+  assert.equal(commandPreview(undefined), undefined)
+  assert.equal(commandPreview(42), undefined)
 })

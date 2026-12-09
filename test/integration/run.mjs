@@ -15,10 +15,14 @@
  * - esta pasta do repositório como `extensionDevelopmentPath` e
  *   `test/integration/suite.js` como `extensionTestsPath` (a suite corre
  *   dentro do anfitrião de extensões do VS Code de teste);
- * - `OPENCODE_CHAT_TEST=1` só aqui, via `extensionTestsEnv`: é essa
- *   variável que faz a extensão registar os comandos internos
- *   `opencodeChat._test.*` (ver `src/extension.ts`). Fora deste runner a
- *   variável não existe e os comandos nem são registados;
+ * - o bundle é reconstruído com `--test-commands` antes de abrir o
+ *   VS Code de teste (T32: liga o `define` `__OPENCODE_TEST__` do
+ *   esbuild; o build normal tem-no `false` e os comandos internos nem
+ *   entram no bundle de produção) e `OPENCODE_CHAT_TEST=1` só aqui, via
+ *   `extensionTestsEnv` — as duas guardas juntas fazem a extensão
+ *   registar os comandos internos `opencodeChat._test.*` (ver
+ *   `src/extension.ts`). No fim, em sucesso ou em falha, o bundle de
+ *   produção é reposto com um build normal;
  * - porta livre dedicada do servidor, escrita nas definições da fixture
  *   (`.vscode/settings.json` de `opencodeChat.port`), para o teste não
  *   colidir com um `opencode serve` que esteja a correr na 4096.
@@ -122,6 +126,28 @@ async function prepareFixture() {
   return port
 }
 
+/**
+ * (Re)constrói `dist/extension.js` com o esbuild da raiz (T32): com
+ * `testCommands` liga os comandos `_test.*` no bundle (só para esta
+ * corrida); sem ele repõe o bundle de produção. Falha com a saída do
+ * esbuild à vista, para o relatório mostrar a causa.
+ */
+function buildExtension(testCommands) {
+  const args = [path.join(repoRoot, "esbuild.mjs")]
+  if (testCommands) args.push("--test-commands")
+  log(`a construir o bundle ${testCommands ? "de integração (--test-commands)" : "de produção"}…`)
+  execFileSync(process.execPath, args, { cwd: repoRoot, stdio: "inherit", windowsHide: true })
+}
+
+/** Repõe o bundle de produção no fim; falhar aqui não mascara o resultado da corrida. */
+function restoreProductionBuild() {
+  try {
+    buildExtension(false)
+  } catch (err) {
+    log(`aviso: não consegui repor o bundle de produção: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 /** Apaga a pasta temporária sem falhar o teste se algo ficar bloqueado (Windows). */
 function removeBestEffort(dir) {
   try {
@@ -134,6 +160,9 @@ function removeBestEffort(dir) {
 let watchdog
 try {
   const port = await prepareFixture()
+  // Bundle de integração (T32): sem isto `__OPENCODE_TEST__` é `false`
+  // e os comandos `_test.*` nem são registados, com ou sem a variável.
+  buildExtension(true)
   log(`a arrancar o VS Code de teste (cachePath=${cachePath})…`)
   watchdog = setTimeout(() => {
     console.error(
@@ -161,6 +190,7 @@ try {
     ],
   })
   clearTimeout(watchdog)
+  restoreProductionBuild()
   log("PASS — testes de integração concluídos")
   if (process.env.OPENCODE_INT_KEEP === "1") {
     log(`pasta temporária mantida (OPENCODE_INT_KEEP=1): ${intRoot}`)
@@ -169,6 +199,10 @@ try {
   }
 } catch (err) {
   clearTimeout(watchdog)
+  // Também em falha se repõe o bundle de produção (T32) — um timeout do
+  // watchdog sai por `process.exit` e deixa o bundle de integração em
+  // disco; o próximo `npm run build` o repõe.
+  restoreProductionBuild()
   console.error(`[integration] FAIL: ${err instanceof Error ? err.message : String(err)}`)
   console.error(`[integration] pasta temporária mantida para diagnóstico: ${intRoot}`)
   process.exitCode = 1

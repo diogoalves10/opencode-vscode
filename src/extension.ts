@@ -17,8 +17,18 @@ import {
 import { prepareInlineChat } from "./core/inlineChat"
 import { statusBarText, statusBarTooltip } from "./core/statusBar"
 import { isInsideFolders } from "./core/paths"
+import { realPathResolver } from "./fsPaths"
 import { OpencodeBridge } from "./opencodeClient"
 import { OpencodeServer } from "./server"
+import { registerTestCommands } from "./testCommands"
+
+/**
+ * `true` só no bundle de integração: é substituído pelo `define` do
+ * esbuild (`esbuild.mjs`, `--test-commands`); no build de produção é
+ * `false` e o ramo dos comandos `_test.*` nem entra no bundle (T32).
+ * Declarado aqui para o `tsc`; em tempo de execução é constante do bundle.
+ */
+declare const __OPENCODE_TEST__: boolean
 
 let server: OpencodeServer | undefined
 
@@ -87,32 +97,23 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.showLogs", () => output.show()),
   )
 
-  // Comandos de teste (T30, `test:integration`): só existem quando a
-  // variável de ambiente OPENCODE_CHAT_TEST é exactamente "1" — que só o
-  // runner dos testes de integração define (em `extensionTestsEnv`, ver
-  // `test/integration/run.mjs`); o ambiente do utilizador nunca a define,
-  // por isso em uso normal nem são registados. Não estão no
-  // `package.json` (sem título na paleta): servem só para a suite dentro
-  // do VS Code de teste arrancar o servidor e enviar um prompt pela
-  // extensão, recebendo de volta a sessão e as parts do assistente.
-  if (process.env.OPENCODE_CHAT_TEST === "1") {
-    context.subscriptions.push(
-      vscode.commands.registerCommand("opencodeChat._test.ensureServer", () =>
-        provider.testEnsureConnected(),
-      ),
-      vscode.commands.registerCommand("opencodeChat._test.sendPrompt", (args?: unknown) => {
-        const input = (args ?? {}) as { text?: unknown; modelID?: unknown; agent?: unknown }
-        const text = typeof input.text === "string" ? input.text : ""
-        const modelID = typeof input.modelID === "string" ? input.modelID : ""
-        if (!text.trim() || !modelID.trim()) {
-          throw new Error(
-            'opencodeChat._test.sendPrompt quer {text, modelID} não vazios (ex.: {text: "Responde só: ok", modelID: "gateway/muse-ember"}).',
-          )
-        }
-        const agent = input.agent === "plan" ? "plan" : "build"
-        return provider.testSendPrompt(text, modelID, agent)
-      }),
-    )
+  // Comandos de teste (T30, `test:integration`): dupla guarda (T32).
+  // `__OPENCODE_TEST__` é um `define` do esbuild (`esbuild.mjs`): falso
+  // no build de produção e só verdadeiro no build com
+  // `--test-commands`, que só o runner de integração faz. O registo
+  // vive em `src/testCommands.ts`, referenciado só através deste
+  // `define` — em produção a condição dobra para `undefined` e o
+  // tree-shaking deixa o módulo (e os registos) fora do bundle. E
+  // dentro do build de integração, a variável de ambiente
+  // OPENCODE_CHAT_TEST ainda tem de ser exactamente "1" — que só o
+  // runner define (em `extensionTestsEnv`, ver
+  // `test/integration/run.mjs`). Não estão no `package.json` (sem
+  // título na paleta): servem só para a suite dentro do VS Code de
+  // teste arrancar o servidor e enviar um prompt pela extensão,
+  // recebendo de volta a sessão e as parts do assistente.
+  const testRegistrar = __OPENCODE_TEST__ ? registerTestCommands : undefined
+  if (testRegistrar && process.env.OPENCODE_CHAT_TEST === "1") {
+    testRegistrar(provider, context)
   }
 }
 
@@ -122,6 +123,15 @@ async function addSelection(provider: ChatViewProvider): Promise<void> {
     void vscode.window.showInformationMessage("Seleciona algum texto no editor primeiro.")
     return
   }
+  // Guarda T32: só ficheiros do workspace (esquema `file:` e caminho
+  // real dentro das pastas abertas) — documentos sem título ou de
+  // outros esquemas não entram como chip.
+  if (editor.document.uri.scheme !== "file" || !isInWorkspace(editor.document.uri)) {
+    void vscode.window.showErrorMessage(
+      "Só dá para adicionar a seleção de um ficheiro dentro do projeto.",
+    )
+    return
+  }
   await provider.addChip(selectionToPart(editor))
 }
 
@@ -129,6 +139,13 @@ async function addFile(provider: ChatViewProvider, uri?: vscode.Uri): Promise<vo
   const target = uri ?? vscode.window.activeTextEditor?.document.uri
   if (!target) {
     void vscode.window.showInformationMessage("Abre um ficheiro primeiro.")
+    return
+  }
+  // Guarda T32: a mesma de `addSelection` — `file:` dentro do workspace
+  // pelo caminho real; o URI do menu de contexto pode ser de outro
+  // esquema ou de fora das pastas abertas.
+  if (target.scheme !== "file" || !isInWorkspace(target)) {
+    void vscode.window.showErrorMessage("Só dá para adicionar ficheiros dentro do projeto.")
     return
   }
   await provider.addChip(fileToPart(target))
@@ -157,6 +174,7 @@ async function inlineChat(provider: ChatViewProvider): Promise<void> {
       editor.document.uri.fsPath,
       folders.map((f) => f.uri.fsPath),
       process.platform,
+      realPathResolver,
     )
   ) {
     void vscode.window.showInformationMessage("Este ficheiro está fora do projeto.")
@@ -173,7 +191,7 @@ async function inlineChat(provider: ChatViewProvider): Promise<void> {
   await provider.sendInlineChat(item, instruction, [item.chip.label, editor.document.uri.fsPath])
 }
 
-/** O URI está dentro de alguma pasta do workspace? (a guarda de T21/T22). */
+/** O URI está dentro de alguma pasta do workspace pelo caminho real? (a guarda de T21/T22, com symlinks resolvidos desde a T32). */
 function isInWorkspace(uri: vscode.Uri): boolean {
   const folders = vscode.workspace.workspaceFolders
   return (
@@ -183,6 +201,7 @@ function isInWorkspace(uri: vscode.Uri): boolean {
       uri.fsPath,
       folders.map((f) => f.uri.fsPath),
       process.platform,
+      realPathResolver,
     )
   )
 }

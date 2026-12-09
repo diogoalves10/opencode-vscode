@@ -1,6 +1,14 @@
 import assert from "node:assert/strict"
+import * as fs from "node:fs"
+import * as os from "node:os"
+import * as path from "node:path"
 import { test } from "node:test"
-import { isInsideFolders, parseFileRef } from "../../src/core/paths.ts"
+import {
+  isInsideFolders,
+  parseFileRef,
+  resolveRealPath,
+  type RealPathResolver,
+} from "../../src/core/paths.ts"
 
 // ---------- parseFileRef ----------
 
@@ -105,5 +113,90 @@ test("isInsideFolders (win32): pasta ..foo está dentro; ..\\… está fora", ()
   assert.equal(isInsideFolders("C:\\proj\\..foo\\a.ts", ["C:\\proj"], "win32"), true)
   assert.equal(isInsideFolders("C:\\secret.ts", ["C:\\proj"], "win32"), false)
   assert.equal(isInsideFolders("C:\\", ["C:\\proj"], "win32"), false)
+})
+
+// ---------- caminho real (T32): resolvedor injetado ----------
+
+/** Resolvedor de mapa: só resolve os caminhos das chaves, como um disco falso. */
+function mapResolver(map: Record<string, string>): RealPathResolver {
+  return (candidate) => map[candidate]
+}
+
+test("resolveRealPath: sem resolvedor é só a normalização lexical", () => {
+  assert.equal(resolveRealPath("/home/u/proj/../secret.ts", "linux"), "/home/u/secret.ts")
+  assert.equal(resolveRealPath("/home/u/proj/src/a.ts", "linux"), "/home/u/proj/src/a.ts")
+})
+
+test("resolveRealPath: segue o ancestral existente mais próximo (ficheiro novo)", () => {
+  const resolver = mapResolver({ "/proj/link": "/fora", "/proj": "/proj" })
+  assert.equal(resolveRealPath("/proj/link/novo/profundo.ts", "linux", resolver), "/fora/novo/profundo.ts")
+  assert.equal(resolveRealPath("/proj/link", "linux", resolver), "/fora")
+  assert.equal(resolveRealPath("/proj/src/a.ts", "linux", resolver), "/proj/src/a.ts")
+})
+
+test("resolveRealPath (win32): junction resolvida com separadores do Windows", () => {
+  const resolver = mapResolver({ "C:\\proj\\link": "D:\\fora" })
+  assert.equal(resolveRealPath("C:\\proj\\link\\novo.ts", "win32", resolver), "D:\\fora\\novo.ts")
+})
+
+test("resolveRealPath: nenhum ancestral resolve cai na forma lexical", () => {
+  assert.equal(resolveRealPath("/nada/aqui.ts", "linux", () => undefined), "/nada/aqui.ts")
+})
+
+test("isInsideFolders com resolvedor: symlink para fora falha, mesmo com ficheiro novo", () => {
+  const resolver = mapResolver({ "/proj/link": "/fora", "/proj": "/proj" })
+  // Lexicalmente está dentro; pelo caminho real está fora.
+  assert.equal(isInsideFolders("/proj/link/segredo.ts", ["/proj"], "linux"), true)
+  assert.equal(isInsideFolders("/proj/link/segredo.ts", ["/proj"], "linux", resolver), false)
+  assert.equal(isInsideFolders("/proj/link/novo.ts", ["/proj"], "linux", resolver), false)
+  assert.equal(isInsideFolders("/proj/src/a.ts", ["/proj"], "linux", resolver), true)
+})
+
+test("isInsideFolders com resolvedor: pasta do workspace ligada por junction é reconhecida", () => {
+  const resolver = mapResolver({ "/link-proj": "/real/proj", "/real/proj": "/real/proj" })
+  assert.equal(isInsideFolders("/real/proj/a.ts", ["/link-proj"], "linux"), false)
+  assert.equal(isInsideFolders("/real/proj/a.ts", ["/link-proj"], "linux", resolver), true)
+  assert.equal(isInsideFolders("/link-proj/a.ts", ["/link-proj"], "linux", resolver), true)
+})
+
+// ---------- caminho real (T32): symlink/junction verdadeiro em os.tmpdir() ----------
+
+test("isInsideFolders com fs real: link dentro do workspace a apontar para fora é recusado", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-paths-t32-"))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const ws = path.join(root, "ws")
+  const outside = path.join(root, "outside")
+  const sub = path.join(ws, "sub")
+  fs.mkdirSync(sub, { recursive: true })
+  fs.mkdirSync(outside, { recursive: true })
+  fs.writeFileSync(path.join(sub, "dentro.ts"), "dentro")
+  fs.writeFileSync(path.join(outside, "segredo.ts"), "segredo")
+  // No Windows um junction de pasta dispensa privilégios de symlink; no POSIX usa-se symlink de pasta.
+  const linkType = process.platform === "win32" ? "junction" : "dir"
+  fs.symlinkSync(outside, path.join(ws, "link-out"), linkType)
+  fs.symlinkSync(sub, path.join(ws, "link-in"), linkType)
+
+  const resolver: RealPathResolver = (candidate) => {
+    try {
+      return fs.realpathSync(candidate)
+    } catch {
+      return undefined
+    }
+  }
+
+  // Ficheiro existente através do link para fora: fora pelo caminho real (dentro pelo lexical).
+  assert.equal(isInsideFolders(path.join(ws, "link-out", "segredo.ts"), [ws], process.platform), true)
+  assert.equal(isInsideFolders(path.join(ws, "link-out", "segredo.ts"), [ws], process.platform, resolver), false)
+  // Ficheiro novo sob o link para fora: manda o ancestral (o link), também fora.
+  assert.equal(isInsideFolders(path.join(ws, "link-out", "novo.ts"), [ws], process.platform, resolver), false)
+  // Link para dentro do próprio workspace: dentro nas duas leituras.
+  assert.equal(isInsideFolders(path.join(ws, "link-in", "dentro.ts"), [ws], process.platform, resolver), true)
+  // Ficheiro directo, dentro e fora.
+  assert.equal(isInsideFolders(path.join(ws, "sub", "dentro.ts"), [ws], process.platform, resolver), true)
+  assert.equal(isInsideFolders(path.join(outside, "segredo.ts"), [ws], process.platform, resolver), false)
+  // A pasta do workspace chegar por um junction/link: o alvo real é reconhecido.
+  const wsLink = path.join(root, "ws-link")
+  fs.symlinkSync(ws, wsLink, linkType)
+  assert.equal(isInsideFolders(path.join(ws, "sub", "dentro.ts"), [wsLink], process.platform, resolver), true)
 })
 

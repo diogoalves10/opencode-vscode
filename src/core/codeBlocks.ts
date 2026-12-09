@@ -29,7 +29,7 @@
 /** Linguagens de shell em que "Correr no terminal" aparece (T24). */
 export const SHELL_LANGUAGES: readonly string[] = ["bash", "sh", "powershell", "ps1", "cmd"]
 
-/** Nome do terminal usado pelo "Correr no terminal": novo com este nome, ou o que já existir com ele. */
+/** Nome do terminal criado pela extensão para o "Correr no terminal" (a instância guarda-se e reutiliza-se só essa — T32). */
 export const TERMINAL_NAME = "OpenCode"
 
 /** Plano de um bloco de código para o webview/extensão: linguagem, shell e caminho quando há. */
@@ -253,15 +253,25 @@ export function prepareRunInTerminal(
   return { language: normalized, text: code }
 }
 
+/** Limite (caracteres) da prévia do "Correr no terminal": acima disto recusa-se correr (T32). */
+export const COMMAND_PREVIEW_MAX_LENGTH = 1000
+
 /**
  * Prévia do comando para a confirmação modal do "Correr no terminal":
- * o texto como está, cortado a `maxLength` caracteres com uma marca de
- * corte no fim quando excede — a confirmação mostra sempre o comando
- * que vai ser executado, só que um bloco enorme não cabe num modal.
+ * o texto como está quando cabe até `maxLength` caracteres; `undefined`
+ * quando excede (ou quando o texto não é uma string utilizável).
+ *
+ * Acima do limite não há prévia truncada em silêncio (T32): a modal
+ * mostra sempre o comando inteiro que vai ser executado, por isso um
+ * bloco maior recusa-se correr — quem chama (`runCodeBlock`) avisa para
+ * copiar o bloco e colá-lo no terminal à mão, onde se vê o texto todo.
  */
-export function commandPreview(text: unknown, maxLength = 1000): string {
-  const code = typeof text === "string" ? text : ""
-  const max = Number.isFinite(maxLength) && maxLength > 0 ? Math.floor(maxLength) : 1000
-  if (code.length <= max) return code
-  return `${code.slice(0, Math.max(0, max - 1))}…`
+export function commandPreview(
+  text: unknown,
+  maxLength = COMMAND_PREVIEW_MAX_LENGTH,
+): string | undefined {
+  if (typeof text !== "string") return undefined
+  const max =
+    Number.isFinite(maxLength) && maxLength > 0 ? Math.floor(maxLength) : COMMAND_PREVIEW_MAX_LENGTH
+  return text.length <= max ? text : undefined
 }
