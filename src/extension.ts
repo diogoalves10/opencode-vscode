@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process"
 import * as vscode from "vscode"
 import { ChatViewProvider } from "./chatView"
+import { buildCommitPrompt, pickCommitDiff } from "./core/commit"
 import { fileToPart, rangeToPart, relativePath, selectionToPart } from "./context"
 import {
   agentForCodeAction,
@@ -63,6 +65,9 @@ export function activate(context: vscode.ExtensionContext): void {
       {
         providedCodeActionKinds: [vscode.CodeActionKind.QuickFix, vscode.CodeActionKind.Refactor],
       },
+    ),
+    vscode.commands.registerCommand("opencodeChat.generateCommitMessage", () =>
+      generateCommitMessageCommand(provider),
     ),
     vscode.commands.registerCommand("opencodeChat.restartServer", () => provider.restart()),
     vscode.commands.registerCommand("opencodeChat.showLogs", () => output.show()),
@@ -279,6 +284,125 @@ async function runCodeAction(provider: ChatViewProvider, raw: unknown): Promise<
       ? rangeToPart(document, toVscodeRange(clampedFirst))
       : fileToPart(uri)
   await provider.sendCodeAction(item, text, agent, [payload.fileLabel, uri.fsPath])
+}
+
+/** API `vscode.git` (só a parte usada aqui): repositórios e a caixa de input de cada um. */
+interface GitRepositoryLike {
+  rootUri: vscode.Uri
+  inputBox: { value: string }
+}
+interface GitApiLike {
+  repositories: readonly GitRepositoryLike[]
+}
+
+/**
+ * O repositório git que cobre `cwd` (a primeira pasta do workspace), pela
+ * API `vscode.git`: o que tiver a raiz à volta de `cwd`, ou simplesmente o
+ * primeiro — no caso normal há um só. Sem extensão git, devolve
+ * `undefined` e quem chama usa `cwd` para o `git diff` e outra saída para
+ * a mensagem. A API não está nos tipos de `@types/vscode`, por isso os
+ * tipos estruturais locais.
+ */
+async function gitRepositoryFor(cwd: string): Promise<GitRepositoryLike | undefined> {
+  const ext = vscode.extensions.getExtension<{ getAPI(version: number): GitApiLike }>("vscode.git")
+  if (!ext) return undefined
+  const api = ext.exports ?? (await ext.activate())
+  const repositories = api.getAPI(1)?.repositories ?? []
+  const normalize = (p: string): string =>
+    (process.platform === "win32" ? p.toLowerCase() : p).replace(/\\/g, "/").replace(/\/+$/, "")
+  const target = normalize(cwd)
+  return (
+    repositories.find((r) => {
+      const root = normalize(r.rootUri.fsPath)
+      return target === root || target.startsWith(`${root}/`) || root.startsWith(`${target}/`)
+    }) ?? repositories[0]
+  )
+}
+
+/** Corre `git -C cwd …` e devolve o stdout; buffer grande porque um diff pode passar o limite por omissão. */
+function gitOutput(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "git",
+      ["-C", cwd, ...args],
+      { windowsHide: true, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout) => (err ? reject(err) : resolve(stdout))
+    )
+  })
+}
+
+/**
+ * Mensagem de commit (T25, botão no Source Control e comando homónimo):
+ * lê o diff do repositório — `git diff --cached` quando há algo em stage,
+ * senão o diff total contra `HEAD` (com fallback para `git diff` simples
+ * num repositório ainda sem commits) — monta o prompt pelo núcleo
+ * (`buildCommitPrompt`, diff cortado a 30 000 caracteres com aviso) e
+ * pede a mensagem a uma sessão temporária com o agente `plan` e o modelo
+ * `opencodeChat.commitModel` (predefinido `gateway/muse-ember`), via
+ * `ChatViewProvider.generateCommitMessage`, que apaga a sessão no fim.
+ * O resultado limpo vai para a caixa de input do repositório
+ * (`vscode.git`); sem repositório acessível por essa API, vai para o
+ * clipboard com um aviso, para não se perder. Sem alterações, avisa e
+ * não gasta um pedido.
+ */
+async function generateCommitMessageCommand(provider: ChatViewProvider): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0]
+  if (!folder) {
+    void vscode.window.showInformationMessage("Abre uma pasta primeiro.")
+    return
+  }
+  const repository = await gitRepositoryFor(folder.uri.fsPath)
+  const cwd = repository?.rootUri.fsPath ?? folder.uri.fsPath
+  let diff: string
+  try {
+    const cached = await gitOutput(cwd, ["diff", "--cached"])
+    let total = ""
+    if (cached.trim() === "") {
+      try {
+        total = await gitOutput(cwd, ["diff", "HEAD"])
+      } catch {
+        total = await gitOutput(cwd, ["diff"])
+      }
+    }
+    diff = pickCommitDiff(cached, total)
+  } catch (err) {
+    void vscode.window.showErrorMessage(
+      `Não foi possível ler o diff do git: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return
+  }
+  if (diff.trim() === "") {
+    void vscode.window.showInformationMessage("Não há alterações para gerar uma mensagem de commit.")
+    return
+  }
+  const modelID =
+    vscode.workspace.getConfiguration("opencodeChat").get<string>("commitModel")?.trim() ||
+    "gateway/muse-ember"
+  let message: string
+  try {
+    message = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "OpenCode: a gerar mensagem de commit…",
+        cancellable: false,
+      },
+      () => provider.generateCommitMessage(buildCommitPrompt(diff), modelID),
+    )
+  } catch (err) {
+    void vscode.window.showErrorMessage(
+      `Não foi possível gerar a mensagem de commit: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return
+  }
+  if (repository) {
+    repository.inputBox.value = message
+    void vscode.commands.executeCommand("workbench.view.scm")
+  } else {
+    await vscode.env.clipboard.writeText(message)
+    void vscode.window.showInformationMessage(
+      "Mensagem de commit gerada e copiada para o clipboard (caixa do Source Control indisponível).",
+    )
+  }
 }
 
 export async function deactivate(): Promise<void> {

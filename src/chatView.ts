@@ -12,6 +12,7 @@ import {
   usableCodeText,
 } from "./core/codeBlocks"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
+import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
 import { ImplicitContextTracker } from "./core/implicitContext"
 import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
 import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
@@ -55,6 +56,13 @@ const ACTIVE_SESSION_KEY = "opencodeChat.activeSessionID"
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Espera máxima pela resposta da sessão temporária da mensagem de commit (T25). */
+const COMMIT_TIMEOUT_MS = 180_000
 
 export class ChatViewProvider
   implements vscode.WebviewViewProvider, vscode.TextDocumentContentProvider, vscode.Disposable
@@ -276,6 +284,86 @@ export class ChatViewProvider
     if (!prepared) return
     await this.sendPreparedPrompt(item, prepared, agent, candidates, "ação de código")
     await vscode.commands.executeCommand("opencodeChat.view.focus")
+  }
+
+  /**
+   * Mensagem de commit (T25): cria uma sessão temporária só para isto,
+   * manda o prompt já montado (`buildCommitPrompt` em `src/core/commit.ts`,
+   * com o diff dentro) com o agente `plan` — que não tem ferramentas que
+   * mexam em ficheiros — e o modelo configurado
+   * (`opencodeChat.commitModel`), espera a resposta por polling ao
+   * histórico (os eventos SSE da sessão temporária são filtrados pelo
+   * `sessionID` em `onEvent`, como os de qualquer outra sessão que não a
+   * activa), limpa-a (`cleanCommitMessage`) e devolve-a. A sessão é
+   * apagada no fim, tenha a geração corrido bem ou falhado; uma falha a
+   * apagar fica só no canal de saída, para não esconder a mensagem já
+   * gerada. O chamador (o comando SCM em `src/extension.ts`) é quem lê o
+   * diff do git e mete o resultado na caixa de input do repositório.
+   */
+  async generateCommitMessage(promptText: string, modelID: string): Promise<string> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+    const parsed = this.parseModel(modelID.trim() || this.modelOptions()[0].modelID)
+    let tempID: string | undefined
+    try {
+      tempID = await bridge.createSession("Mensagem de commit")
+      await bridge.prompt(tempID, {
+        parts: [{ type: "text", text: promptText }],
+        providerID: parsed.providerID,
+        modelID: parsed.modelID,
+        agent: "plan",
+      })
+      const raw = await this.waitForCommitText(bridge, tempID)
+      const cleaned = cleanCommitMessage(raw)
+      if (cleaned === "") throw new Error("O modelo não devolveu uma mensagem de commit.")
+      return cleaned
+    } finally {
+      if (tempID) {
+        try {
+          await bridge.deleteSession(tempID)
+        } catch (err) {
+          this.output.appendLine(
+            `[chat] apagar a sessão temporária da mensagem de commit falhou: ${errorMessage(err)}`,
+          )
+        }
+      }
+    }
+  }
+
+  /**
+   * Espera até a sessão temporária do commit (T25) ter uma resposta de
+   * texto final: `idle` com texto do assistente no histórico. O `idle`
+   * logo a seguir ao envio ainda não vale (a geração pode nem ter
+   * arrancado): sem texto, só se desiste depois de se ter visto a sessão
+   * ocupada (a volta acabou vazia ou com erro) ou passados 15 s sem sinal
+   * dela — e ainda assim com três leituras seguidas vazias. Timeout de
+   * 180 s como o e2e.
+   */
+  private async waitForCommitText(bridge: IOpencodeBridge, tempID: string): Promise<string> {
+    const started = Date.now()
+    let seenBusy = false
+    let emptyIdlePolls = 0
+    while (Date.now() - started < COMMIT_TIMEOUT_MS) {
+      const status = await bridge.getStatus(tempID)
+      if (status === "busy") {
+        seenBusy = true
+        emptyIdlePolls = 0
+      } else {
+        const text = assistantTextFromHistory(await bridge.history(tempID))
+        if (text.trim() !== "") return text
+        if (seenBusy || Date.now() - started > 15_000) {
+          emptyIdlePolls++
+          if (emptyIdlePolls >= 3) {
+            throw new Error(
+              "A sessão temporária terminou sem resposta do modelo. Vê o canal de saída do OpenCode.",
+            )
+          }
+        }
+      }
+      await sleep(1000)
+    }
+    throw new Error("A geração da mensagem de commit demorou demais (180 s).")
   }
 
   /**

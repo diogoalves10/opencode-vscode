@@ -61,6 +61,11 @@
         "title": "OpenCode: Chat inline"
       },
       {
+        "command": "opencodeChat.generateCommitMessage",
+        "title": "OpenCode: Gerar mensagem de commit",
+        "icon": "$(git-commit)"
+      },
+      {
         "command": "opencodeChat.restartServer",
         "title": "OpenCode: Reiniciar servidor"
       },
@@ -70,6 +75,12 @@
       }
     ],
     "menus": {
+      "scm/title": [
+        {
+          "command": "opencodeChat.generateCommitMessage",
+          "group": "navigation"
+        }
+      ],
       "view/title": [
         {
           "command": "opencodeChat.newSession",
@@ -186,6 +197,11 @@
           ],
           "default": "build",
           "description": "Agente predefinido: build (edita) ou plan (só planeia)."
+        },
+        "opencodeChat.commitModel": {
+          "type": "string",
+          "default": "gateway/muse-ember",
+          "description": "Modelo (provider/modelo) da sessão temporária que gera a mensagem de commit a partir do diff (agente plan). O plano original pedia gateway/trivial, mas esse modelo é do OpenCode Go e está sem quota."
         },
         "opencodeChat.implicitContext": {
           "type": "boolean",

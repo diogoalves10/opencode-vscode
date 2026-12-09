@@ -4,7 +4,7 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Seis cenários sequenciais, cada um com servidor, sessão e pasta de
+ * Sete cenários sequenciais, cada um com servidor, sessão e pasta de
  * trabalho própria (o servidor de um cenário é parado antes do seguinte
  * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
  * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
@@ -60,10 +60,23 @@
  *      da fixture para o README editado e `""` para o criado, a conversão e
  *      o `WorkingSet` de `src/core/diff.ts`, e simula o "Desfazer" da
  *      extensão (repor o antes reconstruído / apagar o criado) — nunca
- *      `session.revert`.
- * Pára no primeiro cenário que falhar. Sem argumentos corre os seis;
+ *      `session.revert`;
+ *   7. commit (T25) — gera a mensagem de commit a partir de um diff pequeno
+ *      em stage (uma linha acrescentada ao `README.md`, `git add`), como a
+ *      extensão: `pickCommitDiff` + `buildCommitPrompt` de
+ *      `src/core/commit.ts` (diff dentro do prompt, agente `plan` — sem
+ *      ferramentas que mexam em ficheiros — modelo
+ *      `OPENCODE_E2E_COMMIT_MODEL`, por omissão `gateway/muse-ember`; o
+ *      plano dizia `gateway/trivial`, mas o trivial é Go e está sem quota,
+ *      por isso a extensão tem `opencodeChat.commitModel` com o mesmo
+ *      default). Espera a resposta por polling ao histórico, limpa-a com
+ *      `cleanCommitMessage`, apaga a sessão temporária no fim (sem
+ *      verificar senão pela lista e por `session.get`) e confirma que o
+ *      ficheiro ficou igual ao que estava em stage.
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os sete;
  * `--permissions` corre só o segundo, `--accept-edits` só o terceiro,
- * `--slash` só o quarto, `--subagents` só o quinto, `--diff` só o sexto.
+ * `--slash` só o quarto, `--subagents` só o quinto, `--diff` só o sexto,
+ * `--commit` só o sétimo.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -91,6 +104,7 @@
  *
  * Variáveis opcionais: OPENCODE_BIN (binário), OPENCODE_E2E_PORT (4097),
  * OPENCODE_E2E_MODEL (gateway/muse-ember), OPENCODE_E2E_AGENT (build),
+ * OPENCODE_E2E_COMMIT_MODEL (gateway/muse-ember, cenário commit),
  * OPENCODE_E2E_TIMEOUT_MS (180000).
  */
 import { execFile, execFileSync, spawn } from "node:child_process"
@@ -119,6 +133,12 @@ import {
   undoActionFor,
   WorkingSet,
 } from "../../src/core/diff.ts"
+import {
+  assistantTextFromHistory,
+  buildCommitPrompt,
+  cleanCommitMessage,
+  pickCommitDiff,
+} from "../../src/core/commit.ts"
 import { parseModelID } from "../../src/core/model.ts"
 import { autoReply } from "../../src/core/permissions.ts"
 import {
@@ -140,6 +160,11 @@ const TIMEOUT_MS = Number(process.env.OPENCODE_E2E_TIMEOUT_MS || 180_000)
 const HEALTH_TIMEOUT_MS = 30_000
 const STDERR_LINES = 15
 const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
+// T25: o modelo da sessão temporária do commit, configurável como a
+// definição `opencodeChat.commitModel` da extensão (mesmo default). O
+// plano dizia `gateway/trivial`, mas o trivial é Go e está sem quota.
+const COMMIT_MODEL = process.env.OPENCODE_E2E_COMMIT_MODEL || "gateway/muse-ember"
+const COMMIT_STAGED_LINE = "Linha adicionada para a mensagem de commit do e2e."
 const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
 const ACCEPT_EDITS_PROMPT = "Cria o ficheiro a.txt com o texto x e depois corre o comando: echo ok"
@@ -360,7 +385,7 @@ let currentAbort
 async function runScenario(scenario) {
   log(`=== cenário ${scenario.name} ===`)
   const workDir = prepareWorkDir()
-  if (scenario.diff) {
+  if (scenario.diff || scenario.commit) {
     // A pasta de trabalho está fora de qualquer repositório (T06c), mas o
     // snapshot/diff do OpenCode só existe para projectos com raiz git: fora
     // de um repo o projecto é "global" e o session.diff vem sempre vazio
@@ -376,6 +401,14 @@ async function runScenario(scenario) {
       { cwd: workDir, windowsHide: true, stdio: "ignore" },
     )
     log(`diff: repositório git criado na pasta temporária (${workDir}) para o snapshot existir`)
+    if (scenario.commit) {
+      // Diff pequeno em stage para a mensagem de commit (T25): uma linha
+      // nova no README, só ela em stage — o cenário lê `git diff --cached`
+      // como a extensão.
+      fs.appendFileSync(path.join(workDir, "README.md"), `\n${COMMIT_STAGED_LINE}\n`, "utf8")
+      execFileSync("git", ["add", "README.md"], { cwd: workDir, windowsHide: true, stdio: "ignore" })
+      log(`commit: alteração em stage (${COMMIT_STAGED_LINE})`)
+    }
   }
   const { proc, baseUrl, auth } = await startServer(workDir, scenario.configContent)
   currentProc = proc
@@ -391,6 +424,8 @@ async function runScenario(scenario) {
   const diffEvents = []
   const diffEventProps = []
   let diffResults
+  // Cenário commit (T25): sessão temporária própria, resultado da geração e da limpeza.
+  let commitResults
   // Cenário subagentes (T16): o tracker da extensão, alimentado como na bridge.
   const subagents = new SubagentTracker()
   let taskPartID // part tool `task` da sessão pai, quando aparece
@@ -899,6 +934,125 @@ async function runScenario(scenario) {
     return results
   }
 
+  /**
+   * Cenário commit (T25): gera a mensagem a partir do diff em stage como a
+   * extensão — sessão temporária nova com o agente `plan` (sem ferramentas
+   * que mexam em ficheiros), diff dentro do prompt
+   * (`buildCommitPrompt`), modelo `COMMIT_MODEL`
+   * (`OPENCODE_E2E_COMMIT_MODEL`, default `gateway/muse-ember` como
+   * `opencodeChat.commitModel`) — espera a resposta por polling ao
+   * histórico (`session.status` idle + texto do assistente, como o
+   * `waitForCommitText` do chatView), limpa-a com `cleanCommitMessage`,
+   * apaga a sessão temporária no fim (finally, como na extensão) e
+   * verifica que ela já não existe (`session.list` sem o id e
+   * `session.get` com erro) e que o README ficou como estava em stage.
+   */
+  async function runCommitSteps() {
+    const results = {}
+    const { providerID: commitProviderID, modelID: commitModelID } = parseModelID(
+      COMMIT_MODEL,
+      "opencode-go",
+    )
+    const gitOut = (args) =>
+      execFileSync("git", ["-C", workDir, ...args], { encoding: "utf8", windowsHide: true })
+    const cached = gitOut(["diff", "--cached"])
+    let total = ""
+    if (!cached.trim()) {
+      try {
+        total = gitOut(["diff", "HEAD"])
+      } catch {
+        total = gitOut(["diff"])
+      }
+    }
+    const diff = pickCommitDiff(cached, total)
+    if (!diff.trim()) {
+      throw new Error("commit: diff vazio (a linha devia estar em stage).")
+    }
+    results.diffChars = diff.length
+    results.staged = cached.trim() !== ""
+    const readmePath = path.join(workDir, "README.md")
+    const readmeBefore = fs.readFileSync(readmePath, "utf8")
+    const promptText = buildCommitPrompt(diff)
+    log(
+      `commit: modelo ${commitProviderID}/${commitModelID} (agente plan), diff de ${diff.length} caracteres (${results.staged ? "em stage" : "total"}), prompt de ${promptText.length} caracteres`,
+    )
+
+    const createdTemp = await client.session.create({
+      body: { title: "Mensagem de commit (e2e T25)" },
+      query,
+    })
+    if (createdTemp.error || !createdTemp.data) {
+      throw new Error(`commit: criar a sessão temporária falhou: ${errText(createdTemp.error)}`)
+    }
+    const tempID = createdTemp.data.id
+    results.tempSessionID = tempID
+    log(`commit: sessão temporária criada: ${tempID}`)
+    const toolPartsBefore = toolParts.size
+    try {
+      const sent = await client.session.promptAsync({
+        path: { id: tempID },
+        query,
+        body: {
+          model: { providerID: commitProviderID, modelID: commitModelID },
+          agent: "plan",
+          parts: [{ type: "text", text: promptText }],
+        },
+      })
+      if (sent.error) throw new Error(`commit: prompt falhou: ${errText(sent.error)}`)
+      // Polling como o `waitForCommitText` da extensão: idle com texto =
+      // resposta final; idle vazio depois de ter visto busy (3 leituras) =
+      // volta vazia/com erro, desiste sem esperar o timeout todo.
+      let rawText = ""
+      let seenBusy = false
+      let emptyIdlePolls = 0
+      const started = Date.now()
+      while (Date.now() - started < TIMEOUT_MS) {
+        const stRes = await client.session.status({ query })
+        const st = !stRes.error && stRes.data ? stRes.data[tempID] : undefined
+        if (st && st.type !== "idle") {
+          seenBusy = true
+          emptyIdlePolls = 0
+        } else {
+          const msgs = await client.session.messages({ path: { id: tempID }, query })
+          if (!msgs.error && msgs.data) {
+            rawText = assistantTextFromHistory(
+              msgs.data.map((m) => ({ role: m.info.role, parts: m.parts })),
+            )
+          }
+          if (rawText.trim() !== "") break
+          if (seenBusy) {
+            emptyIdlePolls++
+            if (emptyIdlePolls >= 3) break
+          }
+        }
+        await sleep(1000)
+      }
+      results.rawText = rawText
+      results.cleaned = cleanCommitMessage(rawText)
+      results.toolParts = [...toolParts.entries()].slice(toolPartsBefore).map(([, tool]) => tool)
+      log(`commit: resposta crua (truncada): ${truncate(rawText, 300)}`)
+      log(`commit: mensagem limpa: ${truncate(results.cleaned, 300)}`)
+      log(`commit: parts tool durante a geração: ${results.toolParts.join(", ") || "(nenhuma)"}`)
+    } finally {
+      // Apagar a temporária é parte do cenário (T25): corre sempre, e o
+      // resultado fica registado para a verificação confirmar pela lista
+      // e por session.get, não só por este delete não ter dado erro.
+      const del = await client.session.delete({ path: { id: tempID }, query })
+      results.deleteError = del.error ? errText(del.error) : undefined
+      if (del.error) log(`commit: session.delete falhou: ${results.deleteError}`)
+    }
+    const listed = await client.session.list({ query })
+    results.stillListed =
+      !listed.error && listed.data ? listed.data.some((s) => s.id === tempID) : undefined
+    const got = await client.session.get({ path: { id: tempID }, query })
+    results.getAfterDelete = got.error ? "erro" : got.data ? "ok" : "sem dados"
+    results.fileUnchanged = fs.readFileSync(readmePath, "utf8") === readmeBefore
+    log(
+      `commit: temporária apagada? deleteError=${results.deleteError ?? "(nenhum)"}; ainda na lista: ${results.stillListed}; session.get depois: ${results.getAfterDelete}; README igual ao em stage: ${results.fileUnchanged}`,
+    )
+    return results
+  }
+
   try {
     const created = await client.session.create({ body: { title: scenario.title }, query })
     if (created.error || !created.data) {
@@ -910,6 +1064,8 @@ async function runScenario(scenario) {
     const { providerID, modelID } = parseModelID(MODEL, "opencode-go")
     if (scenario.slash) {
       slashResults = await runSlashSteps(providerID, modelID)
+    } else if (scenario.commit) {
+      commitResults = await runCommitSteps()
     } else {
       const promptText = scenario.diff
         ? DIFF_PROMPT
@@ -1171,7 +1327,7 @@ async function runScenario(scenario) {
     for (const id of bashNotAutoApproved) {
       if (editAlwaysAnswered.has(id)) problems.push(`pedido bash ${id} foi auto-aprovado pela regra`)
     }
-  } else if (!scenario.subagents && !scenario.diff) {
+  } else if (!scenario.subagents && !scenario.diff && !scenario.commit) {
     const helloPath = path.join(workDir, "hello.txt")
     if (!fs.existsSync(helloPath)) {
       problems.push(`hello.txt não existe em ${workDir}`)
@@ -1259,6 +1415,36 @@ async function runScenario(scenario) {
       }
     }
   }
+  if (scenario.commit) {
+    if (!commitResults) {
+      problems.push("commit: sem resultados (o passo da sessão temporária não correu)")
+    } else {
+      if (!commitResults.rawText?.trim()) {
+        problems.push("commit: a sessão temporária não devolveu texto do assistente")
+      }
+      if (!commitResults.cleaned) {
+        problems.push("commit: a mensagem limpa ficou vazia")
+      } else if (/^```/.test(commitResults.cleaned)) {
+        problems.push("commit: a mensagem limpa ainda começa com uma cerca de código")
+      }
+      if (commitResults.deleteError) {
+        problems.push(`commit: apagar a sessão temporária falhou: ${commitResults.deleteError}`)
+      }
+      if (commitResults.stillListed !== false) {
+        problems.push(
+          `commit: a sessão temporária ${commitResults.tempSessionID} ainda aparece em session.list depois de apagada (stillListed=${commitResults.stillListed})`,
+        )
+      }
+      if (commitResults.getAfterDelete === "ok") {
+        problems.push(
+          `commit: session.get da sessão temporária ${commitResults.tempSessionID} ainda devolve a sessão depois de apagada`,
+        )
+      }
+      if (!commitResults.fileUnchanged) {
+        problems.push("commit: o README.md mudou durante a geração (a sessão plan não devia mexer em ficheiros)")
+      }
+    }
+  }
   if (!scenario.slash && scenario.requirePermission) {
     if (permissionAsked.size === 0) {
       problems.push(
@@ -1317,6 +1503,14 @@ async function runScenario(scenario) {
     log(
       `diff: WorkingSet lista ${r.ui?.length} ficheiro(s) (${(r.ui ?? []).map((f) => `${f.file} +${f.additions}/-${f.deletions}`).join(", ")}); "Desfazer" simulado repôs o README da fixture: ${r.undoRestoredReadme}, apagou o criado: ${r.undoDeletedNovo}`,
     )
+  } else if (scenario.commit) {
+    const r = commitResults ?? {}
+    log(
+      `commit: diff de ${r.diffChars} caracteres (${r.staged ? "em stage" : "total"}); mensagem limpa: ${truncate(r.cleaned ?? "", 200)}`,
+    )
+    log(
+      `commit: sessão temporária ${r.tempSessionID} apagada (ainda na lista: ${r.stillListed}; session.get depois: ${r.getAfterDelete}); tools durante a geração: ${r.toolParts?.join(", ") || "(nenhuma)"}; README igual ao em stage: ${r.fileUnchanged}`,
+    )
   } else {
     log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
     log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
@@ -1364,17 +1558,23 @@ const SCENARIOS = [
   { name: "slash (T11)", title: "e2e slash (T11)", slash: true },
   { name: "subagentes (T16)", title: "e2e subagents (T16)", subagents: true },
   { name: "diff (T20)", title: "e2e diff (T20)", diff: true },
+  { name: "commit (T25)", title: "e2e commit (T25)", commit: true },
 ]
 
 try {
   const args = process.argv.slice(2)
   const unknown = args.filter(
     (a) =>
-      a !== "--permissions" && a !== "--slash" && a !== "--accept-edits" && a !== "--subagents" && a !== "--diff",
+      a !== "--permissions" &&
+      a !== "--slash" &&
+      a !== "--accept-edits" &&
+      a !== "--subagents" &&
+      a !== "--diff" &&
+      a !== "--commit",
   )
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
@@ -1382,15 +1582,17 @@ try {
   const onlySlash = args.includes("--slash")
   const onlySubagents = args.includes("--subagents")
   const onlyDiff = args.includes("--diff")
+  const onlyCommit = args.includes("--commit")
   const scenarios =
-    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents || onlyDiff
+    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents || onlyDiff || onlyCommit
       ? SCENARIOS.filter(
           (s) =>
             (onlyPermissions && s.requirePermission) ||
             (onlyAcceptEdits && s.acceptEdits) ||
             (onlySlash && s.slash) ||
             (onlySubagents && s.subagents) ||
-            (onlyDiff && s.diff),
+            (onlyDiff && s.diff) ||
+            (onlyCommit && s.commit),
         )
       : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)
