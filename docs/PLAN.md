@@ -169,8 +169,37 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 - Um worker revisor percorre o diff desde o baseline (`f9cc8a6`) contra o `AGENTS.md` e regista os problemas em `harness/runs/T31.md`. Os problemas aceites viram tarefas de correção.
 - Versão `0.3.0`, README atualizado e `npm run package`.
 
+### Correções da revisão T31
+
+Itens de `harness/runs/T31.md` aceites pelo orquestrador. Rejeitado: 9 (Ctrl+I já documentado no README). Adiados: 14 (multi-root: documentar limitação de root único no README, T34) e 15 (mapas da bridge, impacto baixo).
+
+#### T32 Segurança (itens 3, 4, 11, 13, 16, 17)
+- `isInsideFolders` com caminho real: resolver symlinks/junctions do alvo (ou do ancestral existente mais próximo, para ficheiros novos) e dos folders antes de comparar. Lógica pura em `src/core/paths.ts` com o resolvedor injetado; testes com symlink real em `os.tmpdir()` (em win32 usar junction).
+- `insertCodeBlock`, `addSelection` e `addFile`: exigir esquema `file` e `isInsideFolders`; documentos sem título (`untitled`) permitidos só no inserir. Fora disso, erro em pt-PT.
+- `opencodeChat.binaryPath` com `"scope": "machine"`.
+- Comandos `_test.*` fora do bundle de produção: `define` do esbuild (`__OPENCODE_TEST__`), ligado só no build usado pela integração; a guarda da variável de ambiente fica.
+- `commandPreview`: recusar correr blocos acima do limite, com mensagem que diz para copiar; sem truncar em silêncio.
+- Terminal: guardar a instância criada pela extensão e reutilizar só essa (limpa em `onDidCloseTerminal`).
+- Aceitação: gates, testes novos para paths e commandPreview, `npm run test:integration` passa.
+
+#### T33 Robustez (itens 2, 5, 6, 7, 18)
+- `@` com query vazia: na extensão, listar até 50 ficheiros com `vscode.workspace.findFiles` (respeitando exclusões) em vez de chamar o servidor.
+- Desfazer alteração: recusar se o documento alvo estiver sujo (verificar antes e depois da confirmação modal), como no aplicar.
+- `fileSnapshot`: só `FileNotFound` conta como inexistente; outros erros abortam com mensagem em pt-PT.
+- `permissionReply`: validar sessão e bridge; em falha, avisar o webview para reactivar o cartão e mostrar erro. Teste do caminho de falha onde a lógica for pura.
+- `gitRepositoryFor`: `repositories[0]` só quando existe exatamente um repositório; senão, erro em pt-PT.
+- Aceitação: gates, testes novos, e2e `--diff` e base passam.
+
+#### T34 Entrega (itens 1, 8, 10, 12, 19, 20)
+- `test/unit/package.json` com `"type": "module"` se acabar com o aviso MODULE_TYPELESS sem partir nada; senão, documentar no relatório.
+- `.vscodeignore`: excluir `test/**`, `harness/**`, `docs/**`, `tsconfig*.json`, `.vscode-test/**`, `src/**`, mapas e logs.
+- Declarar `opencodeChat.codeAction` em `contributes.commands` (fica escondido da paleta).
+- Integração com versão do VS Code fixada (`OPENCODE_INT_VSCODE`, omissão `1.150.0`).
+- Versão `0.3.0`, README com secções de utilização (sessões, `/`, `@`, todos, modos de permissão com aviso da auto-aprovação em acceptEdits, checkpoints, fila, diffs, blocos de código, commit no SCM), definições e limitação de root único; CHANGELOG se existir.
+- `npm run package`; colar `npx vsce ls` no relatório (só `dist/`, `media/`, `package.json`, `README.md`, licença e afins).
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T34`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
