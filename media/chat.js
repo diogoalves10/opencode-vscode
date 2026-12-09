@@ -47,6 +47,15 @@
     permissions: new Map(), // permissionID -> elemento
     todos: [],
     todosOpen: true,
+    // Mensagens em fila com o agente ocupado (T18): a lista vem da extensão
+    // (`queueChanged`) e substitui a anterior. `queuePaused` é o `paused` da
+    // mesma mensagem: um erro de quota/`session.error` parou a fila e ela só
+    // volta com o "Retomar fila" (ou um envio à mão).
+    queue: [],
+    queuePaused: false,
+    // Última mensagem do utilizador (T18): o ↑ com o input vazio recupera-a.
+    // Não se guarda no estado da vista; o histórico reposto volta a enchê-la.
+    lastUserText: "",
     dirty: new Set(),
     raf: 0,
   }
@@ -364,6 +373,8 @@
   const chipsRow = h("div", "chips hidden")
   // Lista de tarefas do agente, colapsável, por cima do input (acima do rodapé).
   const todosWrap = h("div", "todos hidden")
+  // Mensagens em fila enquanto o agente está ocupado (T18), por cima do input.
+  const queueWrap = h("div", "queue-wrap hidden")
   const slashMenu = h("div", "slash-menu hidden")
   slashMenu.setAttribute("role", "listbox")
   slashMenu.setAttribute("aria-label", "Slash commands")
@@ -373,12 +384,13 @@
   const footer = h("div", "footer")
   const input = h("textarea", "input")
   input.rows = 2
-  input.placeholder = "Escreve uma mensagem… (Enter envia, Shift+Tab muda o modo)"
+  input.placeholder = "Escreve uma mensagem… (Enter envia ou põe em fila, Shift+Tab muda o modo)"
+  input.title = "Enter envia ou põe em fila; Esc pára o agente; ↑ recupera a última mensagem"
   input.setAttribute("aria-label", "Mensagem")
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, usageWrap, list, redoWrap, chipsRow, todosWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, redoWrap, chipsRow, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -444,7 +456,10 @@
         return
       }
     }
-    if (S.busy) return
+    // Com o agente ocupado a mensagem entra em fila na extensão (T18): aqui
+    // envia-se na mesma e é a extensão quem decide, com o `busy` dela. Guardar
+    // já a última mensagem para o ↑ a recuperar mesmo antes de ela ter bolha.
+    S.lastUserText = text
     post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
     input.value = ""
     resetMention()
@@ -704,6 +719,29 @@
         return
       }
     }
+    if (e.key === "Escape" && S.busy) {
+      // Esc no input pára o agente (T18); com um menu aberto, o Esc acima já
+      // fechou o menu e não pára nada. A extensão limpa também a fila.
+      e.preventDefault()
+      post({ type: "abort" })
+      return
+    }
+    if (e.key === "ArrowUp" && input.value === "" && S.lastUserText && S.lastUserText.trim()) {
+      // ↑ com o input vazio recupera a última mensagem (T18; a mesma regra de
+      // `recoverLastMessage` em src/core/queue.ts) e põe o cursor no fim.
+      e.preventDefault()
+      input.value = S.lastUserText
+      autosize()
+      updateSend()
+      try {
+        input.setSelectionRange(input.value.length, input.value.length)
+      } catch (err) {
+        // Sem seleção disponível: o cursor fica onde o textarea o puser.
+      }
+      renderSlashMenu()
+      updateMentionMenu()
+      return
+    }
     if (e.key === "Tab" && e.shiftKey) {
       // Cicla o modo de permissão: Perguntar -> Aceitar edições -> Plan -> …
       e.preventDefault()
@@ -817,8 +855,68 @@
     todosWrap.classList.remove("hidden")
   }
 
+  // ---------- fila de mensagens (T18) ----------
+  // A lista vem da extensão (`queueChanged`, substitui a anterior) e é ela
+  // quem a guarda; aqui só se pinta, com um botão de remover por mensagem
+  // (`removeQueued`). Os chips de cada item são a fotografia do envio.
+  // Com a fila pausada por um erro (revisão T18) o cabeçalho diz "Fila
+  // pausada" com o número de mensagens e oferece "Retomar fila"
+  // (`resumeQueue`) e "Limpar" (`clearQueue`); enviar à mão retoma sem botão.
+  function renderQueue() {
+    const items = (Array.isArray(S.queue) ? S.queue : []).filter(
+      (it) => it && typeof it.id === "string" && typeof it.text === "string",
+    )
+    if (!items.length) {
+      queueWrap.textContent = ""
+      queueWrap.classList.add("hidden")
+      return
+    }
+    queueWrap.textContent = ""
+    const headLabel =
+      (S.queuePaused ? "Fila pausada · " : "Em fila · ") +
+      items.length +
+      (items.length === 1 ? " mensagem" : " mensagens")
+    const head = h("div", "queue-head")
+    head.append(h("span", "queue-head-label", headLabel))
+    if (S.queuePaused) {
+      const actions = h("span", "queue-actions")
+      const resumeBtn = h("button", "btn secondary queue-action", "Retomar fila")
+      resumeBtn.type = "button"
+      resumeBtn.title = "Retomar a fila pausada e enviar a mensagem seguinte"
+      resumeBtn.addEventListener("click", () => post({ type: "resumeQueue" }))
+      const clearBtn = h("button", "btn secondary queue-action", "Limpar")
+      clearBtn.type = "button"
+      clearBtn.title = "Esvaziar a fila pausada"
+      clearBtn.addEventListener("click", () => post({ type: "clearQueue" }))
+      actions.append(resumeBtn, clearBtn)
+      head.append(actions)
+    }
+    queueWrap.append(head)
+    for (const item of items) {
+      const row = h("div", "queue-item")
+      const body = h("div", "queue-body")
+      body.append(h("span", "queue-text", item.text))
+      if (item.chips && item.chips.length) {
+        const chips = h("div", "chips inline")
+        renderChips(item.chips, chips)
+        body.append(chips)
+      }
+      const x = h("button", "queue-remove", "×")
+      x.type = "button"
+      x.title = "Remover da fila"
+      x.setAttribute("aria-label", "Remover da fila: " + item.text)
+      x.addEventListener("click", () => post({ type: "removeQueued", id: item.id }))
+      row.append(body, x)
+      queueWrap.append(row)
+    }
+    queueWrap.classList.remove("hidden")
+  }
+
   // ---------- mensagens ----------
   function userMessage(m) {
+    // Última mensagem para o ↑ (T18): as bolhas normais contam (ao vivo e do
+    // histórico reposto); as invocações de slash ficam de fora, como no envio.
+    if (typeof m.text === "string" && m.text.trim() && !m.text.startsWith("/")) S.lastUserText = m.text
     withScroll(() => {
       const box = h("div", "msg user")
       box.append(h("div", "text", m.text))
@@ -1156,6 +1254,10 @@
         S.permissions.clear()
         S.todos = []
         renderTodos()
+        S.queue = []
+        S.queuePaused = false
+        renderQueue()
+        S.lastUserText = ""
         renderUsage(null)
         // O reset apaga a barra do "Refazer"; o `redoAvailable` que a
         // extensão manda a seguir a um revert volta a mostrá-la.
@@ -1221,6 +1323,11 @@
       case "todos":
         S.todos = Array.isArray(m.todos) ? m.todos : []
         renderTodos()
+        break
+      case "queueChanged":
+        S.queue = Array.isArray(m.items) ? m.items : []
+        S.queuePaused = m.paused === true
+        renderQueue()
         break
       case "contextUsage":
         renderUsage(m.usage)

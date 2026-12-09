@@ -485,7 +485,15 @@ export class OpencodeBridge implements IOpencodeBridge {
         }
         // Erros do provider chegam dentro da mensagem do assistente
         const err = info.role === "assistant" ? (info as { error?: unknown }).error : undefined
-        if (err) out.push({ kind: "error", sessionID: info.sessionID, message: errText(err) })
+        if (err) {
+          const message = errText(err)
+          out.push({
+            kind: "error",
+            sessionID: info.sessionID,
+            message,
+            errorKind: classifyRetry(message),
+          })
+        }
         return out
       }
       case "message.part.updated": {
@@ -583,7 +591,16 @@ export class OpencodeBridge implements IOpencodeBridge {
           const partID = this.subagents.setChildStatus(errorSessionID, "error")
           return partID ? this.emitTaskPart(partID) : []
         }
-        return [{ kind: "error", sessionID: ev.properties.sessionID, message: errText(ev.properties.error) }]
+        const message = errText(ev.properties.error)
+        return [
+          {
+            kind: "error",
+            sessionID: ev.properties.sessionID,
+            message,
+            errorKind: classifyRetry(message),
+            sessionError: true,
+          },
+        ]
       }
       default:
         return this.mapUntyped(ev as unknown as { type: string; properties?: Record<string, unknown> })
@@ -629,7 +646,12 @@ export class OpencodeBridge implements IOpencodeBridge {
       this.abort(sessionID).catch((e: unknown) => this.output.appendLine(`[retry] abort falhou: ${errText(e)}`))
       this.retryNotified.delete(sessionID)
       return [
-        { kind: "error", sessionID, message: quotaMessage(this.activeModelLabel, msg) },
+        {
+          kind: "error",
+          sessionID,
+          message: quotaMessage(this.activeModelLabel, msg),
+          errorKind: "quota",
+        },
         { kind: "status", sessionID, state: "idle" },
       ]
     }
@@ -642,6 +664,7 @@ export class OpencodeBridge implements IOpencodeBridge {
         sessionID,
         message:
           kind === "rate" ? RATE_LIMIT_MESSAGE : `A repetir (tentativa ${status.attempt ?? "?"}): ${msg}`,
+        errorKind: kind,
       },
       { kind: "status", sessionID, state: "busy" },
     ]

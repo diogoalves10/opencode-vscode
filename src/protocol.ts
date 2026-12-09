@@ -140,6 +140,19 @@ export interface ContextUsage {
  */
 export type PermissionMode = "ask" | "acceptEdits" | "plan"
 
+/**
+ * Mensagem em fila enquanto o agente está ocupado (T18), tal como o webview
+ * a mostra acima do input: só id, texto e a fotografia dos chips com que foi
+ * escrita. O modelo/agente/parts ficam na extensão (ver `QueuedSend` em
+ * `src/core/queue.ts`); entrar em fila consome os chips do input nessa
+ * altura, e a bolha só aparece quando a mensagem é mesmo enviada (`idle`).
+ */
+export interface QueuedMessage {
+  id: string
+  text: string
+  chips: ContextChip[]
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -154,6 +167,17 @@ export interface PermissionRequest {
 export type FromWebview =
   | { type: "ready" }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
+  /** Remover uma mensagem da fila (T18): a extensão tira-a e confirma com `queueChanged`. */
+  | { type: "removeQueued"; id: string }
+  /**
+   * Botão "Retomar fila" da fila pausada (revisão T18): a extensão levanta a
+   * pausa de um erro de quota/`session.error` e volta a drenar ao `idle`;
+   * confirma com `queueChanged` (`paused: false`). Enviar uma mensagem à mão
+   * (`send`) também retoma, sem botão.
+   */
+  | { type: "resumeQueue" }
+  /** Botão "Limpar" da fila pausada (revisão T18): esvazia a fila e levanta a pausa; confirma com `queueChanged`. */
+  | { type: "clearQueue" }
   /** Slash command confirmado no input: `name` sem `/`, `args` é o resto da linha. */
   | { type: "slash"; name: string; args: string; modelID: string; agent: AgentName }
   | { type: "abort" }
@@ -225,6 +249,13 @@ export type ToWebview =
   | { type: "permissionResolved"; permissionID: string }
   /** Lista completa de tarefas da sessão activa (substitui a anterior); vazia esconde a secção. */
   | { type: "todos"; todos: UiTodo[] }
+  /**
+   * Lista completa de mensagens em fila (T18); substitui a anterior, vazia
+   * esconde a secção. `paused` (revisão T18) vem a `true` quando um erro de
+   * quota ou um `session.error` parou a fila: o webview mostra "Fila pausada"
+   * com o número de mensagens e os botões "Retomar fila"/"Limpar".
+   */
+  | { type: "queueChanged"; items: QueuedMessage[]; paused: boolean }
   /** Tokens da última resposta contra o limite do modelo e custo acumulado da sessão (T15); substitui o anterior. */
   | { type: "contextUsage"; usage: ContextUsage }
   | { type: "chips"; chips: ContextChip[] }

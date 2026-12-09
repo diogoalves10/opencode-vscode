@@ -299,6 +299,29 @@ pre.err { color: var(--vscode-errorForeground); }
 }
 .todo-status-label { flex: none; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
 
+/* fila de mensagens com o agente ocupado (T18, acima do input) */
+.queue-wrap {
+  flex: none; max-height: 180px; overflow-y: auto;
+  border-top: 1px solid var(--vscode-panel-border);
+  padding: 4px 8px 6px; background: var(--vscode-editor-background);
+  font-size: 0.93em;
+}
+.queue-head {
+  display: flex; align-items: center; gap: 8px;
+  color: var(--vscode-descriptionForeground); font-size: 0.85em; padding: 2px 0;
+}
+.queue-head-label { flex: 1; min-width: 0; }
+.queue-actions { flex: none; display: flex; gap: 4px; }
+.queue-action { font-size: 0.95em; padding: 1px 8px; }
+.queue-item { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; }
+.queue-body { flex: 1; min-width: 0; }
+.queue-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.queue-remove {
+  flex: none; background: none; border: 0; cursor: pointer;
+  color: var(--vscode-descriptionForeground); padding: 0 4px; line-height: 1.2;
+}
+.queue-remove:hover { color: var(--vscode-foreground); }
+
 /* rodapé */
 .footer {
   position: sticky; bottom: 0; flex: none;

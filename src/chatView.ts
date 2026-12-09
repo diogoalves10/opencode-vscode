@@ -17,6 +17,12 @@ import {
 } from "./core/slash"
 import { isInsideFolders, parseFileRef } from "./core/paths"
 import { autoReply, isPermissionMode, PendingPermissions } from "./core/permissions"
+import {
+  MessageQueue,
+  shouldPauseQueueOnError,
+  shouldQueueMessage,
+  type QueuedSend,
+} from "./core/queue"
 import { sessionListItems } from "./core/sessions"
 import type {
   AgentName,
@@ -63,6 +69,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * funcionar logo na primeira conversa e não só no histórico reposto.
    */
   private readonly pendingUserMessages = new PendingUserMessageIDs()
+  /**
+   * Mensagens escritas com o agente ocupado (T18): ficam em fila, visíveis e
+   * removíveis no webview, e são enviadas uma a uma quando a sessão passa a
+   * `idle`. Parar o agente limpa a fila; trocar de sessão também (`setSessionID`).
+   */
+  private readonly messageQueue = new MessageQueue()
+  /** Um dreno da fila em curso: dois eventos `idle` seguidos não disparam dois envios. */
+  private drainingQueue = false
   /** Última lista de tarefas da sessão activa (`todo.updated`/`session.todo`), para repor no webview recriado. */
   private todos: UiTodo[] = []
   /**
@@ -367,9 +381,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return this.onReady()
       case "send":
         return this.send(msg.text, msg.modelID, msg.agent)
+      case "removeQueued":
+        if (this.messageQueue.remove(msg.id)) this.postQueue()
+        return
+      case "resumeQueue":
+        // "Retomar fila" (revisão T18): levanta a pausa do erro de quota/
+        // `session.error` e drena já a mais antiga, se a sessão estiver idle.
+        this.messageQueue.resume()
+        this.postQueue()
+        void this.drainQueue()
+        return
+      case "clearQueue":
+        // "Limpar" da fila pausada (revisão T18): esvazia e levanta a pausa.
+        if (this.messageQueue.size > 0 || this.messageQueue.paused) {
+          this.messageQueue.clear()
+          this.postQueue()
+        }
+        return
       case "slash":
         return this.slash(msg.name, msg.args, msg.modelID, msg.agent)
       case "abort":
+        // Parar (botão "Parar" ou `Esc` no input, T18) limpa também a fila:
+        // senão a mensagem seguinte era enviada mal o agente parasse e o
+        // "parar" não parava nada. Limpar levanta também a pausa (revisão T18).
+        if (this.messageQueue.size > 0 || this.messageQueue.paused) {
+          this.messageQueue.clear()
+          this.postQueue()
+        }
         if (this.bridge && this.sessionID) await this.bridge.abort(this.sessionID)
         return
       case "newSession":
@@ -415,6 +453,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.postChips()
       this.postPendingPermissions()
       this.postTodos()
+      this.postQueue()
       void this.postSlashCommands()
       await this.resync()
       return
@@ -566,6 +605,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     await this.resyncTodos(bridge, sid)
     await this.resyncRedo(bridge, sid)
+    // O agente pode ter terminado enquanto estávamos desligados: idle repõe
+    // a fila ao caminho (a próxima mensagem em fila é enviada, T18).
+    await this.drainQueue()
   }
 
   /**
@@ -603,6 +645,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Volta a enviar ao webview a última lista de tarefas da sessão activa. */
   private postTodos(): void {
     this.post({ type: "todos", todos: this.todos })
+  }
+
+  /** Volta a enviar ao webview a fila de mensagens actual (T18); substitui a anterior. */
+  private postQueue(): void {
+    this.post({
+      type: "queueChanged",
+      items: this.messageQueue.list(),
+      paused: this.messageQueue.paused,
+    })
   }
 
   /**
@@ -762,6 +813,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       // Os provisórios por associar são da sessão anterior: trocá-la (ou
       // perder a ligação) descarta a fila do checkpoint ao vivo (T17).
       this.pendingUserMessages.setSession(sid)
+      // As mensagens em fila eram para a sessão anterior (T18): caem com ela.
+      this.messageQueue.setSession(sid)
+      this.postQueue()
       // O uso (tokens/custo) é da sessão anterior: a nova recomeça do zero e
       // o histórico reposto volta a enchê-lo.
       this.usage.reset()
@@ -865,30 +919,38 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
       const items = [...this.chips.values()]
       const parts: PromptPart[] = [...items.map((i) => i.part), { type: "text", text }]
-      // Bolha otimista com id provisório: fica na fila à espera do id real
-      // (`userMessage` da bridge) que o troca no webview (T17). Só o `send`
-      // põe provisórios na fila — os slash commands não, e as mensagens que
-      // geram no servidor chegam sem pendente e são ignoradas na associação.
-      const tempID = randomUUID()
-      this.pendingUserMessages.add(tempID, sid)
-      this.post({ type: "userMessage", id: tempID, text, chips: items.map((i) => i.chip) })
-      this.busy = true
-      this.post({ type: "status", state: "busy" })
-      // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
-      const parsed = this.parseModel(modelID)
-      // A resposta que vem é deste modelo: é contra o limite dele que o
-      // cabeçalho (T15) mede os tokens do próximo `step-finish`.
-      this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
-      try {
-        await bridge.prompt(sid, { parts, providerID: parsed.providerID, modelID: parsed.modelID, agent })
-      } catch (err) {
-        // O servidor não aceitou: este provisório nunca vai ter id real e
-        // não pode roubar a associação da mensagem seguinte (T17).
-        this.pendingUserMessages.discard(tempID)
-        this.busy = false
-        this.postChips() // mantém os chips
-        throw err
+      const entry: QueuedSend = {
+        id: randomUUID(),
+        sessionID: sid,
+        text,
+        modelID,
+        agent,
+        chips: items.map((i) => i.chip),
+        parts,
       }
+      // Enviar à mão retoma a fila pausada por um erro (revisão T18): a pausa
+      // levanta já. A mensagem nova não salta ninguém — com fila à frente
+      // entra no fim dela, como sempre — e o dreno abaixo é quem arranca,
+      // com a mais antiga primeiro; com a fila vazia vai directa.
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      // Com o agente ocupado (ou com fila à frente, T18) a mensagem entra na
+      // fila tal como está escrita — texto, modelo, agente e a fotografia
+      // dos chips deste momento — e só ganha bolha quando for enviada ao
+      // passar a idle (`drainQueue`). Os chips são consumidos já, para o
+      // input começar limpo para a mensagem seguinte.
+      if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+        if (this.messageQueue.enqueue(entry)) {
+          for (const i of items) this.chips.delete(i.chip.id)
+          this.postChips()
+          this.postQueue()
+          // Sem estar ocupado (fila que estava parada e foi retomada pelo
+          // envio), a mais antiga arranca já; ocupado, é no-op e o próximo
+          // `idle` a envia.
+          void this.drainQueue()
+        }
+        return
+      }
+      await this.deliverPrompt(bridge, sid, entry)
       for (const i of items) this.chips.delete(i.chip.id)
       this.postChips()
       // Mensagem nova depois de um revert: a conversa segue outro ramo e o
@@ -898,6 +960,76 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
       this.post({ type: "error", message: errorMessage(err) })
       this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  /**
+   * Envia de facto uma mensagem já preparada (directa do `send` ou vinda da
+   * fila, T18): bolha otimista com id provisório à espera do id real
+   * (`userMessage` da bridge, T17) e `prompt` no servidor. Não mexe nos
+   * chips actuais do input — no envio directo quem os limpa é o `send`
+   * depois do sucesso; nas da fila já foram consumidos ao entrar na fila.
+   * Se o servidor recusar, descarta o provisório (nunca vai ter id real e
+   * não pode roubar a associação da mensagem seguinte, T17), repõe `busy` a
+   * falso e lança: quem chama mostra o erro.
+   */
+  private async deliverPrompt(bridge: IOpencodeBridge, sid: string, entry: QueuedSend): Promise<void> {
+    const tempID = randomUUID()
+    this.pendingUserMessages.add(tempID, sid)
+    this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
+    this.busy = true
+    this.post({ type: "status", state: "busy" })
+    // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
+    const parsed = this.parseModel(entry.modelID)
+    // A resposta que vem é deste modelo: é contra o limite dele que o
+    // cabeçalho (T15) mede os tokens do próximo `step-finish`.
+    this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
+    try {
+      await bridge.prompt(sid, {
+        parts: entry.parts,
+        providerID: parsed.providerID,
+        modelID: parsed.modelID,
+        agent: entry.agent,
+      })
+    } catch (err) {
+      this.pendingUserMessages.discard(tempID)
+      this.busy = false
+      throw err
+    }
+  }
+
+  /**
+   * Envia a mensagem mais antiga em fila, se a sessão estiver idle (T18) e a
+   * fila não estiver pausada por um erro (revisão T18): um erro de quota
+   * cancela o pedido e a bridge manda logo a seguir um `idle` — sem esta
+   * guarda, a mensagem seguinte era drenada para o mesmo modelo esgotado.
+   * É chamada quando o estado passa a `idle` (`onEvent`) e no fim do
+   * `resync` (o agente pode ter terminado durante uma desconexão). Só uma
+   * de cada vez — a seguinte espera pelo próximo `idle`. Falha ao enviar
+   * mostra o erro e deixa o resto da fila como está, sem tentar a seguinte
+   * em cadeia; um envio novo com fila à frente volta a entrar no fim (e um
+   * envio à mão é também quem retoma uma fila pausada).
+   */
+  private async drainQueue(): Promise<void> {
+    if (this.drainingQueue || this.busy || this.messageQueue.paused) return
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) return
+    const entry = this.messageQueue.takeNext()
+    if (!entry) return
+    this.drainingQueue = true
+    this.postQueue()
+    try {
+      await this.deliverPrompt(bridge, sid, entry)
+      if (this.bridge === bridge && this.sessionID === sid) {
+        this.post({ type: "redoAvailable", available: false })
+      }
+    } catch (err) {
+      this.output.appendLine(`[chat] envio da fila falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    } finally {
+      this.drainingQueue = false
     }
   }
 
@@ -988,6 +1120,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // O reset apaga as bolhas e o histórico reposto já traz os ids reais:
     // nenhum provisório pendente tem bloco onde possa ser trocado (T17).
     this.pendingUserMessages.clear()
+    // E a conversa voltou atrás: as mensagens em fila foram escritas para o
+    // ramo que acabou de cair, por isso caem também (T18).
+    this.messageQueue.clear()
+    this.postQueue()
     this.post({ type: "redoAvailable", available: true })
     this.usage.reset()
     await this.replayHistory(bridge, sid)
@@ -1002,6 +1138,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.bridge !== bridge || this.sessionID !== sid) return
     this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
     this.pendingUserMessages.clear()
+    this.messageQueue.clear()
+    this.postQueue()
     this.post({ type: "redoAvailable", available: false })
     this.usage.reset()
     await this.replayHistory(bridge, sid)
@@ -1219,7 +1357,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // Eventos sem sessão só valem enquanto está ocupado.
     if (sid === undefined ? !this.busy : sid !== this.sessionID) return
     if (ev.kind === "status") this.busy = ev.state === "busy"
+    // Erro de quota ou `session.error` pausa a fila (revisão T18) ANTES de
+    // qualquer dreno: no caso da quota a bridge emite este erro e logo a
+    // seguir um `idle` a cancelar o pedido, e drenar nesse `idle` mandava a
+    // mensagem seguinte para o mesmo modelo esgotado. A decisão é pura
+    // (`shouldPauseQueueOnError`); aqui só se aplica. O webview fica a saber
+    // com o `queueChanged` que vem a seguir ao erro mostrado.
+    const pausesQueue =
+      ev.kind === "error" &&
+      shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError })
+    if (pausesQueue) this.messageQueue.pause()
     this.forward(ev)
+    if (pausesQueue) this.postQueue()
+    // Ao passar a idle, a mensagem seguinte em fila é enviada (T18) — salvo
+    // fila pausada, que o `drainQueue` recusa drenar (revisão T18).
+    if (ev.kind === "status" && ev.state === "idle") void this.drainQueue()
   }
 
   private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {

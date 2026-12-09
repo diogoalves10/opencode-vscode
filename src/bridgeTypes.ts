@@ -51,7 +51,21 @@ export type BridgeEvent =
   | { kind: "status"; sessionID: string; state: "busy" | "idle" }
   /** Lista completa de tarefas do agente (`todo.updated`), já convertida; substitui a anterior. */
   | { kind: "todos"; sessionID: string; todos: UiTodo[] }
-  | { kind: "error"; sessionID?: string; message: string }
+  /**
+   * Erro para mostrar no chat. `errorKind` é a classificação já feita na
+   * bridge (`classifyRetry` em `core/events.ts`: quota esgotada, limite por
+   * minuto ou outro) para o controlador decidir sem depender do texto — é
+   * `errorKind` e não `kind` porque `kind` já é o discriminante `"error"`
+   * desta variante (revisão T18). `sessionError` marca os erros vindos de um
+   * evento `session.error` do servidor.
+   */
+  | {
+      kind: "error"
+      sessionID?: string
+      message: string
+      errorKind?: "quota" | "rate" | "other"
+      sessionError?: boolean
+    }
   | { kind: "disconnected" }
   /** Primeiro evento recebido depois de uma (re)ligação: o controlador deve ressincronizar. */
   | { kind: "connected" }
