@@ -73,6 +73,11 @@ export interface IOpencodeBridge extends vscode.Disposable {
   switchSession(sessionID: string): Promise<SessionSummary>
   /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
   listCommands(): Promise<SlashCommandOption[]>
+  /**
+   * Limites de contexto por `"providerID/modelo"` (`config.providers` do SDK
+   * v1, `limit.context` de cada modelo), para a percentagem do cabeçalho (T15).
+   */
+  modelContextLimits(): Promise<Record<string, number>>
   /** Ficheiros do projeto que correspondem à query (`find.files` do SDK v1), no máximo 20 caminhos relativos. */
   findFiles(query: string): Promise<string[]>
   /** `/compact`: resume a sessão com o modelo dado (`session.summarize`). */
@@ -97,6 +102,18 @@ export interface IOpencodeBridge extends vscode.Disposable {
   pendingPermissions(sessionID: string): Promise<PermissionRequest[]>
   /** Lista de tarefas actual da sessão (`session.todo` do SDK v1), já convertida, para ressincronizar. */
   getTodos(sessionID: string): Promise<UiTodo[]>
-  /** Histórico da sessão já convertido para a UI, para repor o chat quando o webview é recriado. */
-  history(sessionID: string): Promise<Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }>>
+  /**
+   * Histórico da sessão já convertido para a UI, para repor o chat quando o
+   * webview é recriado. Nas mensagens do assistente, `modelID` é o
+   * `"providerID/modelo"` que as gerou (quando o servidor o traz): é o modelo
+   * da última resposta, para o limite de contexto do cabeçalho (T15).
+   */
+  history(
+    sessionID: string,
+  ): Promise<
+    Array<
+      | { role: "user"; id: string; text: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+    >
+  >
 }

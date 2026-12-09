@@ -325,6 +325,20 @@
   sessionsBtn.addEventListener("click", () => post({ type: "listSessions" }))
   header.append(statusWrap, modelSel, modeSel, agentWrap, sessionsBtn, newBtn)
 
+  // Tokens/custo da sessão no cabeçalho (T15); aos 80% aparece o botão /compact.
+  const usageWrap = h("div", "context-usage hidden")
+  const usageText = h("span", "context-text")
+  const compactBtn = h("button", "btn secondary context-compact hidden", "Compactar (/compact)")
+  compactBtn.type = "button"
+  compactBtn.title = "Compactar o contexto (/compact)"
+  compactBtn.addEventListener("click", () => {
+    // Não usa sendSlash: compactar pelo cabeçalho não apaga o rascunho do
+    // input. A extensão decide (com o agente ocupado recusa, como um
+    // `/compact` escrito à mão).
+    post({ type: "slash", name: "compact", args: "", modelID: S.model, agent: S.agent || "build" })
+  })
+  usageWrap.append(usageText, compactBtn)
+
   const list = h("div", "messages")
   list.setAttribute("role", "log")
   const chipsRow = h("div", "chips hidden")
@@ -344,7 +358,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, list, chipsRow, todosWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, chipsRow, todosWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -690,6 +704,23 @@
     updateSend()
   }
 
+  // ---------- contexto e custo (T15) ----------
+  // O cálculo vive na extensão (src/core/contextUsage.ts); aqui só se pinta o
+  // label já formatado e se mostra o botão quando o aviso vem ligado (>= 80%).
+  function renderUsage(usage) {
+    if (!usage || !usage.label || !(usage.tokensUsed > 0 || usage.totalCost > 0)) {
+      usageText.textContent = ""
+      usageWrap.classList.add("hidden")
+      usageWrap.classList.remove("warning")
+      compactBtn.classList.add("hidden")
+      return
+    }
+    usageText.textContent = usage.label
+    usageWrap.classList.remove("hidden")
+    usageWrap.classList.toggle("warning", !!usage.warning)
+    compactBtn.classList.toggle("hidden", !usage.warning)
+  }
+
   // ---------- scroll ----------
   function nearBottom() {
     return list.scrollHeight - list.scrollTop - list.clientHeight < 60
@@ -1019,6 +1050,7 @@
         S.permissions.clear()
         S.todos = []
         renderTodos()
+        renderUsage(null)
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -1062,6 +1094,9 @@
       case "todos":
         S.todos = Array.isArray(m.todos) ? m.todos : []
         renderTodos()
+        break
+      case "contextUsage":
+        renderUsage(m.usage)
         break
       case "chips":
         renderChips(m.chips || [], chipsRow)

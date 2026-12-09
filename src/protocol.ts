@@ -75,6 +75,25 @@ export interface UiTodo {
 }
 
 /**
+ * Uso de contexto e custo da sessão activa para o cabeçalho (T15), calculado
+ * na extensão (`src/core/contextUsage.ts`): `tokensUsed` são os tokens da
+ * última resposta (`input + cache`), `limit` o limite de contexto do modelo
+ * em uso (`config.providers`) quando conhecido, `percent` a percentagem
+ * inteira contra esse limite e `totalCost` o custo acumulado dos
+ * `step-finish` da sessão. `warning` liga a partir de 80% (o cabeçalho mostra
+ * então o botão para `/compact`, que reutiliza a mensagem `slash` existente);
+ * `label` é o texto pronto a mostrar (vazio quando ainda não há uso).
+ */
+export interface ContextUsage {
+  tokensUsed: number
+  limit?: number
+  percent?: number
+  totalCost: number
+  warning: boolean
+  label: string
+}
+
+/**
  * Modo de permissão do chat (seletor no cabeçalho; `Shift+Tab` no input cicla):
  * - `ask`: perguntas como hoje (nada é aprovado automaticamente);
  * - `acceptEdits`: as permissões `edit` são aprovadas automaticamente com
@@ -145,6 +164,8 @@ export type ToWebview =
   | { type: "permissionResolved"; permissionID: string }
   /** Lista completa de tarefas da sessão activa (substitui a anterior); vazia esconde a secção. */
   | { type: "todos"; todos: UiTodo[] }
+  /** Tokens da última resposta contra o limite do modelo e custo acumulado da sessão (T15); substitui o anterior. */
+  | { type: "contextUsage"; usage: ContextUsage }
   | { type: "chips"; chips: ContextChip[] }
   /** Sugestões do menu `@` para a query pedida (no máximo 20 caminhos relativos); o webview ignora respostas obsoletas. */
   | { type: "mentionResults"; query: string; files: string[] }

@@ -3,6 +3,7 @@ import * as path from "node:path"
 import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
 import { fileToPart, type ChipWithPart } from "./context"
+import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
 import {
@@ -64,6 +65,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private permissionMode: PermissionMode = "ask"
   /** IDs com auto-resposta em curso ou à espera do `permission.replied`: nunca se responde duas vezes. */
   private readonly autoReplied = new Set<string>()
+  /**
+   * Uso da sessão activa para o cabeçalho (T15): tokens da última resposta e
+   * custo acumulado, alimentado pelos `step-finish` ao vivo e pelo histórico
+   * reposto. Recomeça do zero ao mudar de sessão (`setSessionID`).
+   */
+  private readonly usage = new SessionUsage()
+  /**
+   * `"provider/modelo"` da última resposta conhecida (do envio ao vivo ou da
+   * última mensagem do assistente no histórico): é contra o limite deste
+   * modelo que a percentagem é calculada. Sem modelo conhecido, o cabeçalho
+   * mostra só tokens e custo.
+   */
+  private usageModelID: string | undefined
+  /** Limites de `config.providers` da ligação actual; `undefined` enquanto não forem lidos. */
+  private contextLimits: Record<string, number> | undefined
+  private contextLimitsPromise: Promise<Record<string, number>> | undefined
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -485,16 +502,30 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   // ---------- Ligação ao servidor ----------
 
-  /** Repõe o histórico da sessão no webview. */
+  /**
+   * Repõe o histórico da sessão no webview. Os `step-finish` dele voltam a
+   * alimentar o uso do cabeçalho (T15, com o modelo da última mensagem do
+   * assistente): como o acumulador é por id de part, repor não duplica o
+   * custo já visto ao vivo. Quem repõe depois de desfazer/refazer limpa o
+   * acumulador antes (ver `serverSlash`), para não contar mensagens
+   * revertidas; a troca de sessão já o limpa em `setSessionID`.
+   */
   private async replayHistory(bridge: IOpencodeBridge, sid: string): Promise<void> {
     try {
-      for (const h of await bridge.history(sid)) {
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      for (const h of history) {
         if (h.role === "user") {
           this.post({ type: "userMessage", id: h.id, text: h.text, chips: [] })
         } else {
-          for (const part of h.parts) this.post({ type: "partUpdate", part })
+          if (h.modelID) this.usageModelID = h.modelID
+          for (const part of h.parts) {
+            this.usage.addPart(part)
+            this.post({ type: "partUpdate", part })
+          }
         }
       }
+      this.postUsage()
     } catch (err) {
       this.output.appendLine(`[chat] histórico falhou: ${errorMessage(err)}`)
     }
@@ -539,6 +570,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Volta a enviar ao webview a última lista de tarefas da sessão activa. */
   private postTodos(): void {
     this.post({ type: "todos", todos: this.todos })
+  }
+
+  /**
+   * Envia ao webview o uso actual da sessão (T15): tokens da última resposta
+   * contra o limite do modelo em uso e custo acumulado. Os limites vêm de
+   * `config.providers` e são lidos uma vez por ligação; se ainda não
+   * estiverem (ou a leitura falhar), sai sem percentagem em vez de bloquear
+   * o `step-finish` que despoletou a chamada. A sessão/modelo são capturados
+   * já: uma leitura tardia não pode pintar o uso de outra sessão.
+   */
+  private postUsage(): void {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!sid) return
+    const modelID = this.usageModelID
+    const emit = (): void => {
+      if (this.sessionID !== sid) return
+      if (bridge && this.bridge !== bridge) return
+      const limit = contextLimitFor(this.contextLimits, modelID)
+      this.post({ type: "contextUsage", usage: this.usage.snapshot(limit) })
+    }
+    if (this.contextLimits) {
+      emit()
+      return
+    }
+    void this.loadContextLimits(bridge).then(emit, emit)
+  }
+
+  /** Lê (uma vez por ligação) os limites de contexto; falha fica no canal de saída e vale por limites vazios. */
+  private loadContextLimits(
+    bridge: IOpencodeBridge | undefined,
+  ): Promise<Record<string, number>> {
+    if (this.contextLimits) return Promise.resolve(this.contextLimits)
+    if (!bridge) return Promise.resolve({})
+    if (!this.contextLimitsPromise) {
+      this.contextLimitsPromise = bridge
+        .modelContextLimits()
+        .then(
+          (limits) => {
+            if (this.bridge === bridge) this.contextLimits = limits
+            return limits
+          },
+          (err: unknown) => {
+            this.output.appendLine(`[chat] limites de contexto falharam: ${errorMessage(err)}`)
+            if (this.bridge === bridge) this.contextLimits = {}
+            return {}
+          },
+        )
+        .finally(() => {
+          this.contextLimitsPromise = undefined
+        })
+    }
+    return this.contextLimitsPromise
   }
 
   /**
@@ -622,6 +706,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.generation++
     this.bridge?.dispose()
     this.bridge = undefined
+    // Os limites lidos são deste servidor/ligação: a próxima ligação relê-os.
+    this.contextLimits = undefined
+    this.contextLimitsPromise = undefined
     this.setSessionID(undefined)
     this.busy = false
   }
@@ -639,6 +726,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (sid !== this.sessionID) {
       this.todos = []
       this.autoReplied.clear()
+      // O uso (tokens/custo) é da sessão anterior: a nova recomeça do zero e
+      // o histórico reposto volta a enchê-lo.
+      this.usage.reset()
+      this.usageModelID = undefined
     }
     this.sessionID = sid
     this.pending.setSession(sid)
@@ -743,6 +834,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: "status", state: "busy" })
       // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
       const parsed = this.parseModel(modelID)
+      // A resposta que vem é deste modelo: é contra o limite dele que o
+      // cabeçalho (T15) mede os tokens do próximo `step-finish`.
+      this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
       try {
         await bridge.prompt(sid, { parts, providerID: parsed.providerID, modelID: parsed.modelID, agent })
       } catch (err) {
@@ -846,6 +940,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
       const invocation = `/${name}${args ? ` ${args}` : ""}`
       const parsed = this.parseModel(modelID || this.modelOptions()[0].modelID)
+      // Como em `send`: a resposta deste comando (compactar incluído) roda
+      // com este modelo, para o limite do cabeçalho (T15) ser o dele.
+      this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
 
       if (kind === "undo") {
         const targetID = lastUserMessageID(await bridge.history(sid))
@@ -858,6 +955,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await bridge.revertSession(sid, targetID)
         if (this.bridge !== bridge || this.sessionID !== sid) return
         this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem desfeita" })
+        this.usage.reset()
         await this.replayHistory(bridge, sid)
         if (this.bridge !== bridge || this.sessionID !== sid) return
         await this.resync()
@@ -868,6 +966,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await bridge.unrevertSession(sid)
         if (this.bridge !== bridge || this.sessionID !== sid) return
         this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
+        this.usage.reset()
         await this.replayHistory(bridge, sid)
         if (this.bridge !== bridge || this.sessionID !== sid) return
         await this.resync()
@@ -988,7 +1087,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {
     switch (ev.kind) {
       case "part":
-        return this.post({ type: "partUpdate", part: ev.part })
+        this.usage.addPart(ev.part)
+        this.post({ type: "partUpdate", part: ev.part })
+        // `step-finish` é o fim de uma resposta: actualiza tokens/custo (T15).
+        if (ev.part.type === "step-finish") this.postUsage()
+        return
       case "delta":
         return this.post({
           type: "partDelta",

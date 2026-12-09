@@ -10,6 +10,7 @@ import {
   toPermissionRequestAny,
   toUiPart,
 } from "./core/events"
+import { toContextLimits } from "./core/contextUsage"
 import { toMentionResults } from "./core/mentions"
 import { sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
@@ -72,6 +73,15 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.command.list({ query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível listar os comandos: ${errText(res.error)}`)
     return toProjectSlashCommands(res.data)
+  }
+
+  async modelContextLimits(): Promise<Record<string, number>> {
+    // `config.providers` do SDK v1 (GET /config/providers): limites de
+    // contexto (`limit.context`) por provider/modelo, para o cabeçalho (T15).
+    // Quem chama (ChatViewProvider) guarda o resultado por ligação.
+    const res = await this.client.config.providers({ query: this.query })
+    if (res.error) throw new Error(`Não foi possível ler os limites de contexto: ${errText(res.error)}`)
+    return toContextLimits(res.data)
   }
 
   async findFiles(query: string): Promise<string[]> {
@@ -186,7 +196,12 @@ export class OpencodeBridge implements IOpencodeBridge {
 
   async history(
     sessionID: string,
-  ): Promise<Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }>> {
+  ): Promise<
+    Array<
+      | { role: "user"; id: string; text: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+    >
+  > {
     const res = await this.client.session.messages({ path: { id: sessionID }, query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível carregar o histórico: ${errText(res.error)}`)
     // O servidor não filtra as mensagens revertidas no GET messages (só marca
@@ -200,7 +215,10 @@ export class OpencodeBridge implements IOpencodeBridge {
       revertMessageID = undefined
     }
     const visible = sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
-    const out: Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }> = []
+    const out: Array<
+      | { role: "user"; id: string; text: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+    > = []
     for (const m of visible) {
       this.roles.set(m.info.id, m.info.role)
       if (m.info.role === "user") {
@@ -214,7 +232,14 @@ export class OpencodeBridge implements IOpencodeBridge {
           const ui = toUiPart(p)
           if (ui && ui !== "delta") parts.push(ui)
         }
-        out.push({ role: "assistant", parts })
+        // `"providerID/modelo"` da mensagem do assistente, quando o servidor o
+        // traz: é o modelo da última resposta para o limite do cabeçalho (T15).
+        const info = m.info as { providerID?: unknown; modelID?: unknown }
+        const modelID =
+          typeof info.providerID === "string" && info.providerID !== "" && typeof info.modelID === "string" && info.modelID !== ""
+            ? `${info.providerID}/${info.modelID}`
+            : undefined
+        out.push(modelID ? { role: "assistant", parts, modelID } : { role: "assistant", parts })
       }
     }
     return out
