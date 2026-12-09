@@ -62,6 +62,13 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 - Acrescenta `"test:e2e": "node test/e2e/server-smoke.mjs"`. Não entra em `npm test` (custa pedidos e precisa do proxy).
 - **Aceite quando:** `npm run test:e2e` passa com o proxy a correr. O orquestrador corre-o.
 
+### T06b E2E: caminho das permissões
+- No T06 o servidor não pediu permissões, por isso a aprovação nunca foi testada.
+- Acrescenta um segundo cenário ao `server-smoke.mjs` (ou um flag `--permissions`) que arranca o servidor com uma config que obriga a pedir: `OPENCODE_CONFIG_CONTENT='{"permission":{"edit":"ask","bash":"ask"}}'` (confirma o nome da variável e o formato no binário ou na doc do OpenCode 1.19.6; se não existir, escreve `opencode.json` na pasta `.work`).
+- Verifica que chega pelo menos um `permission.updated`, que a resposta `once` é aceite, que o ficheiro é criado e que chega o `permission.replied`.
+- `npm run test:e2e` corre os dois cenários.
+- **Aceite quando:** o orquestrador corre `npm run test:e2e` e os dois cenários passam.
+
 ## Fase 2: paridade com o Claude Code
 
 ### T10 Sessões: lista, retomar, persistir
@@ -150,6 +157,6 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.

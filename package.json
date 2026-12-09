@@ -171,6 +171,7 @@
     "watch": "node esbuild.mjs --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
     "test": "node --test test/unit/*.test.ts",
+    "test:e2e": "node test/e2e/server-smoke.mjs",
     "package": "npm run typecheck && npm run build && vsce package --no-dependencies --allow-missing-repository --skip-license"
   },
   "dependencies": {
