@@ -3,6 +3,8 @@ import * as path from "node:path"
 import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
 import type { ChipWithPart } from "./context"
+import { parseModelID } from "./core/model"
+import { isInsideFolders, parseFileRef } from "./core/paths"
 import type { AgentName, FromWebview, ModelOption, ToWebview } from "./protocol"
 
 type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
@@ -323,14 +325,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.busy = true
       this.post({ type: "status", state: "busy" })
       // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
-      const slash = modelID.indexOf("/")
-      const providerID =
-        slash > 0
-          ? modelID.slice(0, slash)
-          : vscode.workspace.getConfiguration("opencodeChat").get<string>("providerID") ?? "opencode-go"
-      const model = slash > 0 ? modelID.slice(slash + 1) : modelID
+      const fallbackProviderID =
+        vscode.workspace.getConfiguration("opencodeChat").get<string>("providerID") ?? "opencode-go"
+      const parsed = parseModelID(modelID, fallbackProviderID)
       try {
-        await bridge.prompt(sid, { parts, providerID, modelID: model, agent })
+        await bridge.prompt(sid, { parts, providerID: parsed.providerID, modelID: parsed.modelID, agent })
       } catch (err) {
         this.busy = false
         this.postChips() // mantém os chips
@@ -350,14 +349,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const folder = folders?.[0]
     if (!folders || !folder) return
     // Remove "@" inicial e sufixo "#L..".
-    const p = raw.trim().replace(/^@/, "").replace(/#L.*$/, "")
+    const p = parseFileRef(raw).path
     if (p === "") return
     const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
-    const norm = (s: string): string => (process.platform === "win32" ? s.toLowerCase() : s)
-    const inside = folders.some((f) => {
-      const rel = path.relative(norm(f.uri.fsPath), norm(target.fsPath))
-      return !rel.startsWith("..") && !path.isAbsolute(rel)
-    })
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+    )
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })
       return

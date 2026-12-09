@@ -34,6 +34,7 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
   - `quota`: `usage limit`, `GoUsageLimitError`, `account_rate_limit` → cancela, como hoje.
   - `rate`: `429`, `rate limit`, `Too Many Requests` sem "usage limit" → não cancela; mostra "Limite por minuto, a repetir…" uma só vez.
 - A mensagem de quota usa o provider do modelo em uso (passado pelo `ChatViewProvider` à bridge). Exemplo: "Limite de quota atingido (gateway/muse-ember): … Pedido cancelado."
+- Os testes passam também pelo `tsc`: cria `tsconfig.test.json` (estende o `tsconfig.json`, inclui `test/**/*.ts`, `allowImportingTsExtensions`) e muda o script `typecheck` para `tsc --noEmit && tsc --noEmit -p tsconfig.test.json`.
 - **Aceite quando:** testes unitários cobrem os três casos com mensagens reais (a do Go está em `llm-gateway/logs/proxy.log`: `OpenCode Go usage limit reached (5-hour, resets in 1h 4m)`), e as gates passam.
 
 ### T04 Permissões pendentes não se perdem
@@ -46,6 +47,7 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 - No `media/chat.js`, os URLs aparecem como `<span class="link">` mas não fazem nada. Passam a abrir com uma mensagem nova `openExternal` (só `http:`/`https:`, validado na extensão).
 - Referências a ficheiros no texto do assistente (`src/a.ts`, `src/a.ts:42`, `@src/a.ts#L10-20`) ficam clicáveis e abrem com `openFile`. O `openFile` passa a ir para a linha indicada.
 - Usa o `parseFileRef` de T02.
+- Corrige `isInsideFolders`: um caminho relativo `..foo/a.ts` (pasta cujo nome começa por `..`) está dentro. Só `..` ou `../…` contam como fora. Acrescenta o teste.
 - **Aceite quando:** o protocolo tem `openExternal` dos dois lados, o `openFile` vai à linha, os testes do `parseFileRef` cobrem `:42`, e as gates passam.
 
 ### T06 Teste e2e da ferramenta com Ember
