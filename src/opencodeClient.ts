@@ -10,6 +10,7 @@ import {
   toPermissionRequestAny,
   toUiPart,
 } from "./core/events"
+import { validStartedAt } from "./core/composerBar"
 import { toContextLimits } from "./core/contextUsage"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
@@ -305,7 +306,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     sessionID: string,
   ): Promise<
     Array<
-      | { role: "user"; id: string; text: string }
+      | { role: "user"; id: string; text: string; createdAt?: number }
       | { role: "assistant"; parts: UiPart[]; modelID?: string }
     >
   > {
@@ -323,7 +324,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     }
     const visible = sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
     const out: Array<
-      | { role: "user"; id: string; text: string }
+      | { role: "user"; id: string; text: string; createdAt?: number }
       | { role: "assistant"; parts: UiPart[]; modelID?: string }
     > = []
     for (const m of visible) {
@@ -332,7 +333,11 @@ export class OpencodeBridge implements IOpencodeBridge {
         const text = m.parts
           .flatMap((p) => (p.type === "text" && !p.synthetic ? [p.text] : []))
           .join("\n")
-        out.push({ role: "user", id: m.info.id, text })
+        // `time.created` (UserMessage do SDK v1): alimenta a pílula de tempo
+        // da sessão (T35) quando o histórico é reposto; sem data válida, o
+        // campo fica de fora e quem chama trata o início como desconhecido.
+        const createdAt = validStartedAt((m.info as { time?: { created?: unknown } }).time?.created)
+        out.push(createdAt !== undefined ? { role: "user", id: m.info.id, text, createdAt } : { role: "user", id: m.info.id, text })
       } else {
         const parts: UiPart[] = []
         for (const p of m.parts) {
@@ -433,7 +438,7 @@ export class OpencodeBridge implements IOpencodeBridge {
   private async enrichTaskParts(
     sessionID: string,
     out: Array<
-      | { role: "user"; id: string; text: string }
+      | { role: "user"; id: string; text: string; createdAt?: number }
       | { role: "assistant"; parts: UiPart[]; modelID?: string }
     >,
   ): Promise<void> {
@@ -587,7 +592,14 @@ export class OpencodeBridge implements IOpencodeBridge {
         this.roles.set(info.id, info.role)
         const out: BridgeEvent[] = []
         if (firstSeen && info.role === "user") {
-          out.push({ kind: "userMessage", sessionID: info.sessionID, messageID: info.id })
+          // `time.created` da mensagem: com a do envio ao vivo, é o início
+          // da sessão para a pílula de tempo (T35) quando esta é a primeira.
+          const createdAt = validStartedAt((info as { time?: { created?: unknown } }).time?.created)
+          out.push(
+            createdAt !== undefined
+              ? { kind: "userMessage", sessionID: info.sessionID, messageID: info.id, createdAt }
+              : { kind: "userMessage", sessionID: info.sessionID, messageID: info.id },
+          )
         }
         // Erros do provider chegam dentro da mensagem do assistente
         const err = info.role === "assistant" ? (info as { error?: unknown }).error : undefined

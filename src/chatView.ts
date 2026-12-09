@@ -19,6 +19,7 @@ import {
   TERMINAL_NAME,
   usableCodeText,
 } from "./core/codeBlocks"
+import { firstUserMessageStartedAt, validStartedAt } from "./core/composerBar"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
 import { ImplicitContextTracker } from "./core/implicitContext"
@@ -143,6 +144,14 @@ export class ChatViewProvider
   private drainingQueue = false
   /** Última lista de tarefas da sessão activa (`todo.updated`/`session.todo`), para repor no webview recriado. */
   private todos: UiTodo[] = []
+  /**
+   * Início da sessão activa para a pílula de tempo (T35): epoch (ms) da
+   * primeira mensagem do utilizador — do `time.created` dela no histórico
+   * reposto, ou do momento do primeiro envio ao vivo. `undefined` enquanto
+   * a sessão não tem mensagens; recomeça a cada troca de sessão
+   * (`setSessionID`).
+   */
+  private sessionStartedAt: number | undefined
   /**
    * Modo de permissão actual (T14): a extensão é quem auto-responde, por isso
    * o modo vive aqui — só em memória, nunca em `workspaceState`. Cada arranque
@@ -897,6 +906,9 @@ export class ChatViewProvider
         // si continua guardada no estado da vista, como hoje.
         this.setActiveModel(msg.modelID)
         return
+      case "pickModel":
+        // Clique na pílula do modelo (T35): o mesmo QuickPick do `/model`.
+        return this.pickModel("")
       case "send":
         this.setActiveModel(msg.modelID)
         return this.send(msg.text, msg.modelID, msg.agent)
@@ -1289,6 +1301,11 @@ export class ChatViewProvider
     try {
       const history = await bridge.history(sid)
       if (this.bridge !== bridge || this.sessionID !== sid) return
+      // Início da sessão (T35): a primeira mensagem do utilizador do
+      // histórico, com o `time.created` dela quando a bridge o traz. Vale
+      // também a seguir a um revert, onde o histórico já vem cortado.
+      const derivedStart = firstUserMessageStartedAt(history)
+      if (derivedStart !== undefined) this.sessionStartedAt = derivedStart
       for (const h of history) {
         if (h.role === "user") {
           this.post({ type: "userMessage", id: h.id, text: h.text, chips: [] })
@@ -1300,10 +1317,35 @@ export class ChatViewProvider
           }
         }
       }
+      // Depois das bolhas: a pílula de tempo repõe-se com o início derivado
+      // (ou desconhecido, se o histórico não trouxer datas) — um
+      // `sessionReset` anterior já limpou o valor da vista (T35).
+      this.postSessionTime()
       this.postUsage()
     } catch (err) {
       this.output.appendLine(`[chat] histórico falhou: ${errorMessage(err)}`)
     }
+  }
+
+  /**
+   * Regista o início da sessão na primeira mensagem do utilizador (T35).
+   * `at` é o `time.created` do servidor quando a bridge o traz (evento
+   * `userMessage`); sem ele vale o momento presente do envio. Só a primeira
+   * vez por sessão: envios seguintes não mexem no valor.
+   */
+  private noteFirstUserMessage(at?: number): void {
+    if (!this.sessionID || this.sessionStartedAt !== undefined) return
+    this.sessionStartedAt = validStartedAt(at) ?? Date.now()
+    this.postSessionTime()
+  }
+
+  /** Envia ao webview o início da sessão activa (T35); sem início conhecido, vai ausente e a pílula esconde-se. */
+  private postSessionTime(): void {
+    this.post(
+      this.sessionStartedAt !== undefined
+        ? { type: "sessionTime", startedAt: this.sessionStartedAt }
+        : { type: "sessionTime" },
+    )
   }
 
   /** Ressincroniza estado e permissões pendentes (após reconexão ou vista nova). */
@@ -1633,6 +1675,10 @@ export class ChatViewProvider
       // o histórico reposto volta a enchê-lo.
       this.usage.reset()
       this.usageModelID = undefined
+      // O tempo da pílula era o da sessão anterior (T35): a nova só o ganha
+      // com a sua primeira mensagem (histórico reposto ou envio ao vivo).
+      this.sessionStartedAt = undefined
+      this.postSessionTime()
     }
     this.sessionID = sid
     this.pending.setSession(sid)
@@ -1799,6 +1845,9 @@ export class ChatViewProvider
   private async deliverPrompt(bridge: IOpencodeBridge, sid: string, entry: QueuedSend): Promise<void> {
     const tempID = randomUUID()
     this.pendingUserMessages.add(tempID, sid)
+    // Primeira mensagem da sessão: o tempo da pílula começa já (T35), antes
+    // de a bolha chegar ao webview.
+    this.noteFirstUserMessage()
     this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
     this.busy = true
     this.post({ type: "status", state: "busy" })
@@ -2086,6 +2135,7 @@ export class ChatViewProvider
           this.post({ type: "error", message: `Comando desconhecido: /${name}` })
           return
         }
+        this.noteFirstUserMessage()
         this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
         this.busy = true
         this.post({ type: "status", state: "busy" })
@@ -2100,6 +2150,7 @@ export class ChatViewProvider
       }
 
       // compact / init: mostram a invocação; a resposta chega por eventos.
+      this.noteFirstUserMessage()
       this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
       this.busy = true
       this.post({ type: "status", state: "busy" })
@@ -2814,6 +2865,9 @@ export class ChatViewProvider
   private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {
     switch (ev.kind) {
       case "userMessage": {
+        // Primeira mensagem vinda do servidor (T35): o seu `time.created`
+        // pode ser o início da sessão quando nada foi enviado desta vista.
+        this.noteFirstUserMessage(ev.createdAt)
         // `onEvent` já filtrou para a sessão activa; aqui associa-se o id
         // real ao provisório mais antigo pendente e avisa-se o webview para
         // trocar o id da bolha (T17). Sem pendente (slash/comando do

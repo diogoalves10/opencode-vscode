@@ -67,6 +67,13 @@
     // Última mensagem do utilizador (T18): o ↑ com o input vazio recupera-a.
     // Não se guarda no estado da vista; o histórico reposto volta a enchê-la.
     lastUserText: "",
+    // Barra do compositor (T35): início da sessão (epoch ms da primeira
+    // mensagem, vem da extensão em `sessionTime`), lista de subagentes
+    // aberta/fechada e o rascunho guardado ao abrir o menu de slash pelo
+    // botão `/` (repõe-se ao fechar com Esc).
+    sessionStartedAt: undefined,
+    agentsOpen: false,
+    slashButtonDraft: null,
     dirty: new Set(),
     raf: 0,
   }
@@ -146,6 +153,76 @@
     if (mode === "ask") return "acceptEdits"
     if (mode === "acceptEdits") return "plan"
     return "ask"
+  }
+  // Ícone da pílula do modo no compositor (T35): um glifo por modo, com o
+  // nome ao lado — as cores vêm todas das variáveis do tema.
+  const PERMISSION_MODE_ICONS = { ask: "?", acceptEdits: "✓", plan: "◐" }
+  function permissionModeLabel(mode) {
+    const found = PERMISSION_MODES.find((m) => m.id === mode)
+    return found ? found.label : "Perguntar"
+  }
+
+  // ---------- barra do compositor (T35) ----------
+  // Duplica src/core/composerBar.ts (JS puro sem imports): tempo decorrido,
+  // lista/contagem de subagentes a correr e rótulos da pílula do modelo.
+  function composerValidStart(v) {
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined
+  }
+  function fmtSessionElapsed(startedAt, now) {
+    const start = composerValidStart(startedAt)
+    if (start === undefined) return ""
+    const at = typeof now === "number" && Number.isFinite(now) ? now : start
+    const minutes = Math.max(0, Math.floor((at - start) / 60000))
+    const hours = Math.floor(minutes / 60)
+    const rest = minutes % 60
+    if (hours === 0) return minutes + "m"
+    return rest === 0 ? hours + "h" : hours + "h" + String(rest).padStart(2, "0") + "m"
+  }
+  function shortModelName(modelID) {
+    if (typeof modelID !== "string") return ""
+    const trimmed = modelID.trim()
+    if (!trimmed) return ""
+    const slash = trimmed.indexOf("/")
+    return slash > 0 ? trimmed.slice(slash + 1).trim() : trimmed
+  }
+  function formatModelVariant(variant) {
+    if (typeof variant !== "string") return undefined
+    const trimmed = variant.trim().replace(/\s+/g, " ")
+    if (!trimmed) return undefined
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
+  }
+  function composerCleanTitle(v) {
+    if (typeof v !== "string") return undefined
+    const cleaned = v.trim().replace(/\s+/g, " ")
+    if (!cleaned) return undefined
+    return cleaned.length > 120 ? cleaned.slice(0, 120) + "…" : cleaned
+  }
+  // Estado efetivo de uma tool task: o do snapshot do subagente quando
+  // existe (já resolvido pela extensão), senão o da própria part.
+  function composerTaskStatus(part) {
+    const fromSub = part && part.subagent ? part.subagent.status : undefined
+    const status = ["pending", "running", "completed", "error"].includes(fromSub) ? fromSub : part && part.status
+    return ["pending", "running", "completed", "error"].includes(status) ? status : "pending"
+  }
+  function composerSubagentEntries() {
+    const out = []
+    for (const entry of S.parts.values()) {
+      const part = entry && entry.part
+      if (!part || part.type !== "tool" || !isTaskToolName(part.tool)) continue
+      const status = composerTaskStatus(part)
+      out.push({
+        partID: part.id,
+        title: composerCleanTitle(part.subagent && part.subagent.title) || composerCleanTitle(part.title) || "Subagente",
+        status,
+        running: status === "running",
+      })
+    }
+    return out
+  }
+  // Rótulo da pílula de agentes (revisão visual T35): singular com 1 a correr.
+  function composerSubagentsLabel(running) {
+    const n = typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0
+    return n === 1 ? "1 subagente" : n + " subagentes"
   }
 
   // ---------- markdown seguro ----------
@@ -443,33 +520,11 @@
   const statusText = h("span", "status-text", "A iniciar…")
   const statusWrap = h("div", "status")
   statusWrap.append(dot, statusText)
-  const modelSel = h("select", "model")
-  modelSel.title = "Modelo"
-  modelSel.setAttribute("aria-label", "Modelo")
-  const modeSel = h("select", "mode")
-  modeSel.title = "Modo de permissão (Shift+Tab no input cicla)"
-  modeSel.setAttribute("aria-label", "Modo de permissão")
-  for (const m of PERMISSION_MODES) {
-    const opt = h("option", null, m.label)
-    opt.value = m.id
-    modeSel.append(opt)
-  }
-  modeSel.addEventListener("change", () => applyMode(modeSel.value, true))
-  const agentWrap = h("div", "agents")
-  const agentBtns = {}
-  for (const [id, label] of [["build", "Build"], ["plan", "Plan"]]) {
-    const b = h("button", "agent-btn", label)
-    b.type = "button"
-    b.addEventListener("click", () => {
-      // Botão Plan = modo plan; botão Build sai do modo plan (volta a ask como
-      // agente build). Fora do modo plan, Build só troca o agente.
-      if (id === "plan") applyMode("plan", true)
-      else if (S.mode === "plan") applyMode("ask", true)
-      else setAgent("build")
-    })
-    agentBtns[id] = b
-    agentWrap.append(b)
-  }
+  // Os seletores de modelo e de modo saíram do cabeçalho (T35): vivem agora
+  // como pílulas na barra do compositor, por baixo do input — sem duplicar.
+  // O toggle Build/Plan também saiu do cabeçalho (revisão visual T35):
+  // duplicava o modo Plan da pílula do compositor. O agente continua a
+  // seguir o modo em applyMode (plan => plan, sair de plan => build).
   const newBtn = h("button", "icon-btn", "Nova")
   newBtn.type = "button"
   newBtn.title = "Nova sessão"
@@ -478,7 +533,7 @@
   sessionsBtn.type = "button"
   sessionsBtn.title = "Sessões"
   sessionsBtn.addEventListener("click", () => post({ type: "listSessions" }))
-  header.append(statusWrap, modelSel, modeSel, agentWrap, sessionsBtn, newBtn)
+  header.append(statusWrap, sessionsBtn, newBtn)
 
   // Tokens/custo da sessão no cabeçalho (T15); aos 80% aparece o botão /compact.
   const usageWrap = h("div", "context-usage hidden")
@@ -529,43 +584,91 @@
   input.placeholder = "Escreve uma mensagem… (Enter envia ou põe em fila, Shift+Tab muda o modo)"
   input.title = "Enter envia ou põe em fila; Esc pára o agente; ↑ recupera a última mensagem"
   input.setAttribute("aria-label", "Mensagem")
-  const sendBtn = h("button", "send", "Enviar")
+  // Enviar/parar quadrado só com ícone (revisão visual T35): seta para cima
+  // ao enviar, quadrado de parar durante um turno — o nome vai em
+  // aria-label/title, nunca em texto visível (ver updateSend).
+  const sendBtn = h("button", "send", "↑")
   sendBtn.type = "button"
-  footer.append(input, sendBtn)
+  sendBtn.title = "Enviar"
+  sendBtn.setAttribute("aria-label", "Enviar")
+  // Barra do compositor (T35), por baixo da caixa de texto, da esquerda para
+  // a direita: anexar, comandos, tempo da sessão, subagentes, modelo, modo
+  // e — à direita — enviar/parar. Tudo texto criado com textContent.
+  const agentsPop = h("div", "composer-agents hidden")
+  agentsPop.id = "composer-agents-pop"
+  agentsPop.setAttribute("role", "dialog")
+  agentsPop.setAttribute("aria-label", "Subagentes")
+  const composerBar = h("div", "composer-bar")
+  composerBar.setAttribute("role", "toolbar")
+  composerBar.setAttribute("aria-label", "Barra do compositor")
+  const attachBtn = h("button", "composer-btn", "+")
+  attachBtn.type = "button"
+  attachBtn.title = "Anexar ficheiro (abre o menu do @)"
+  attachBtn.setAttribute("aria-label", "Anexar ficheiro")
+  attachBtn.addEventListener("click", () => openAttachMenu())
+  const slashBtn = h("button", "composer-btn", "/")
+  slashBtn.type = "button"
+  slashBtn.title = "Comandos de barra"
+  slashBtn.setAttribute("aria-label", "Abrir o menu de comandos")
+  slashBtn.addEventListener("click", () => openSlashBar())
+  const sessionTimeEl = h("span", "composer-time hidden")
+  const agentsDot = h("span", "composer-agents-dot")
+  // Número e palavra em spans separados (2ª revisão visual T35): abaixo
+  // dos 340px o CSS esconde a palavra e fica só ponto + número.
+  const agentsCountEl = h("span", "composer-agents-count", "0")
+  const agentsWordEl = h("span", "composer-agents-word", "subagentes")
+  const agentsPill = h("button", "composer-pill composer-agents-pill")
+  agentsPill.type = "button"
+  agentsPill.title = "0 subagentes a correr. Mostrar subagentes"
+  agentsPill.setAttribute("aria-label", "Subagentes a correr: 0. Mostrar subagentes")
+  agentsPill.setAttribute("aria-expanded", "false")
+  agentsPill.setAttribute("aria-controls", "composer-agents-pop")
+  agentsPill.append(agentsDot, agentsCountEl, agentsWordEl)
+  agentsPill.addEventListener("click", () => {
+    S.agentsOpen = !S.agentsOpen
+    renderAgentsPop()
+  })
+  const modelNameEl = h("span", "composer-model-name")
+  const modelVariantEl = h("span", "composer-model-variant")
+  const modelPill = h("button", "composer-pill composer-model-pill")
+  modelPill.type = "button"
+  modelPill.title = "Escolher o modelo"
+  modelPill.setAttribute("aria-label", "Modelo. Escolher modelo")
+  modelPill.append(modelNameEl, modelVariantEl)
+  modelPill.addEventListener("click", () => post({ type: "pickModel" }))
+  const modeIconEl = h("span", "composer-mode-icon")
+  const modeLabelEl = h("span", "composer-mode-label")
+  const modePill = h("button", "composer-pill composer-mode-pill")
+  modePill.type = "button"
+  modePill.title = "Modo de permissão — clica para alternar (Shift+Tab no input também alterna)"
+  modePill.setAttribute("aria-label", "Modo de permissão: Perguntar. Alternar modo")
+  modePill.append(modeIconEl, modeLabelEl)
+  modePill.addEventListener("click", () => applyMode(nextPermissionMode(S.mode), true))
+  // Sem espaçador: o margin-left auto da pílula do modo (CSS) encosta o
+  // modo e o enviar à direita e deixa a pílula do modelo encolher.
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, modePill, sendBtn)
+  footer.append(input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
+    // Sem botões Build/Plan no cabeçalho (revisão visual T35): o agente só
+    // se guarda para enviar e repor a vista. Segue o modo em applyMode e as
+    // mudanças da extensão (`init`, `agentChanged` dos slash /plan e /build).
     S.agent = a
-    for (const k in agentBtns) {
-      const on = k === a
-      agentBtns[k].classList.toggle("active", on)
-      agentBtns[k].setAttribute("aria-pressed", String(on))
-    }
     saveState()
   }
-  modelSel.addEventListener("change", () => {
-    S.model = modelSel.value
-    saveState()
-    // A extensão sabe o modelo activo para a barra de estado (T26).
-    post({ type: "selectModel", modelID: S.model })
-  })
-  // Opções do seletor a partir de `init`/`models` (T26): o modelo guardado no
-  // estado da vista mantém-se quando existe na lista nova (como hoje), senão
-  // vale o predefinido (o primeiro); o efectivo confirma-se à extensão.
+  // Modelos a partir de `init`/`models` (T26): o modelo guardado no estado
+  // da vista mantém-se quando existe na lista nova (como hoje), senão vale o
+  // predefinido (o primeiro); o efectivo confirma-se à extensão e pinta-se
+  // na pílula do compositor (T35), que substituiu o `<select>` do cabeçalho.
   function applyModels(models, defaultModelID) {
     S.models = models || []
-    modelSel.textContent = ""
-    for (const o of S.models) {
-      const opt = h("option", null, o.label)
-      opt.value = o.modelID
-      modelSel.append(opt)
-    }
     const has = (id) => S.models.some((o) => o.modelID === id)
     S.model = has(S.model) ? S.model : defaultModelID
-    modelSel.value = S.model
     saveState()
     post({ type: "selectModel", modelID: S.model })
+    renderComposerBar()
   }
   // Aplica um modo (seletor, Shift+Tab, `modeChanged`, `init`): entrar em plan
   // põe o agente plan e sair de plan volta ao build (a mesma regra de
@@ -575,26 +678,185 @@
     const previous = S.mode
     const next = isPermissionMode(mode) ? mode : "ask"
     S.mode = next
-    modeSel.value = next
     if (next === "plan") setAgent("plan")
     else if (previous === "plan") setAgent("build")
     saveState()
     if (announce) post({ type: "setMode", mode: next })
+    renderComposerBar()
+  }
+
+  // ---------- barra do compositor (T35) ----------
+  // Pinta tempo, subagentes, modelo e modo. Só textContent — nada de HTML
+  // com texto não escapado. Reende os botões principais a cada mudança de
+  // estado relevante (modelos, modo, parts das tools).
+  function updateSessionTime() {
+    const label = fmtSessionElapsed(S.sessionStartedAt, Date.now())
+    sessionTimeEl.textContent = label
+    sessionTimeEl.classList.toggle("hidden", !label)
+    sessionTimeEl.title = label ? "Tempo desde a primeira mensagem da sessão" : ""
+    if (label) sessionTimeEl.setAttribute("aria-label", "Tempo de sessão: " + label)
+    else sessionTimeEl.removeAttribute("aria-label")
+  }
+  function renderComposerBar() {
+    updateSessionTime()
+    const entries = composerSubagentEntries()
+    const running = entries.filter((e) => e.running).length
+    agentsCountEl.textContent = String(running)
+    agentsWordEl.textContent = running === 1 ? "subagente" : "subagentes"
+    agentsDot.classList.toggle("on", running > 0)
+    // title/aria mantêm o nome completo quando a palavra está escondida
+    // pelo CSS (abaixo dos 340px só se vê ponto + número).
+    agentsPill.title = composerSubagentsLabel(running) + " a correr. Mostrar subagentes"
+    agentsPill.setAttribute("aria-label", "Subagentes a correr: " + running + ". Mostrar subagentes")
+    agentsPill.setAttribute("aria-expanded", String(!!S.agentsOpen))
+    const option = S.models.find((o) => o && o.modelID === S.model)
+    const pill = option
+      ? { name: shortModelName(option.modelID), variant: formatModelVariant(option.variant) }
+      : { name: shortModelName(S.model), variant: undefined }
+    modelNameEl.textContent = pill.name || S.model || ""
+    modelVariantEl.textContent = pill.variant || ""
+    modelVariantEl.classList.toggle("hidden", !pill.variant)
+    modelPill.setAttribute(
+      "aria-label",
+      "Modelo: " + (S.model || "não escolhido") + (pill.variant ? ", " + pill.variant : "") + ". Escolher modelo",
+    )
+    const modeLabel = permissionModeLabel(S.mode)
+    modeIconEl.textContent = PERMISSION_MODE_ICONS[isPermissionMode(S.mode) ? S.mode : "ask"]
+    modeLabelEl.textContent = modeLabel
+    // title/aria mantêm o nome do modo quando o texto está escondido
+    // pelo CSS (abaixo dos 340px só se vê o ícone).
+    modePill.title = "Modo de permissão: " + modeLabel + " — clica para alternar (Shift+Tab no input também alterna)"
+    modePill.setAttribute("aria-label", "Modo de permissão: " + modeLabel + ". Alternar modo")
+    if (S.agentsOpen) renderAgentsPop()
+  }
+  // Lista de subagentes da pílula (T35): título e estado de cada tool task;
+  // o clique fecha a lista e foca o bloco correspondente nas mensagens.
+  // Com o foco do teclado dentro da lista não se reconstrói — reconstruir
+  // deitava fora o elemento focado a cada parte actualizada.
+  function renderAgentsPop() {
+    agentsPill.setAttribute("aria-expanded", String(!!S.agentsOpen))
+    if (!S.agentsOpen) {
+      agentsPop.classList.add("hidden")
+      return
+    }
+    if (agentsPop.contains(document.activeElement)) return
+    agentsPop.textContent = ""
+    const entries = composerSubagentEntries()
+    if (!entries.length) {
+      agentsPop.append(h("div", "composer-agents-empty", "Sem subagentes nesta sessão."))
+    } else {
+      for (const entry of entries) {
+        const item = h("button", "composer-agents-item")
+        item.type = "button"
+        item.setAttribute("aria-label", "Ir para o subagente: " + entry.title + ", " + subagentStatusPt(entry.status))
+        item.append(
+          h("span", "composer-agents-title", entry.title),
+          h("span", "composer-agents-status", subagentStatusPt(entry.status)),
+        )
+        item.addEventListener("click", () => focusSubagentBlock(entry.partID))
+        agentsPop.append(item)
+      }
+    }
+    agentsPop.classList.remove("hidden")
+  }
+  function focusSubagentBlock(partID) {
+    S.agentsOpen = false
+    renderAgentsPop()
+    const entry = S.parts.get(partID)
+    if (!entry) return
+    const el = entry.el
+    const details = el.querySelector ? el.querySelector("details.subagent") : null
+    if (details) details.open = true
+    if (el.scrollIntoView) {
+      try {
+        el.scrollIntoView({ block: "center" })
+      } catch (e) {
+        el.scrollIntoView()
+      }
+    }
+    el.classList.add("composer-focus-flash")
+    setTimeout(() => el.classList.remove("composer-focus-flash"), 1500)
+    const summary = details ? details.querySelector("summary") : null
+    if (summary && summary.focus) {
+      try {
+        summary.focus()
+      } catch (e) {
+        // O bloco já ficou visível e destacado; sem foco é aceitável.
+      }
+    }
+  }
+  agentsPop.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return
+    e.preventDefault()
+    S.agentsOpen = false
+    renderAgentsPop()
+    agentsPill.focus()
+  })
+  // Botão `+` (T35): insere `@` junto ao cursor e abre o mesmo menu de
+  // menções de escrever `@` — a query vazia lista ficheiros do workspace.
+  function openAttachMenu() {
+    const start = input.selectionStart != null ? input.selectionStart : input.value.length
+    const end = input.selectionEnd != null ? input.selectionEnd : start
+    input.value = input.value.slice(0, start) + "@" + input.value.slice(end)
+    // Clique explícito: reabre o menu mesmo que um Esc o tenha dispensado
+    // para um `@` na mesma posição (mentionDismissedFor é por posição).
+    S.mentionDismissedFor = null
+    S.mentionIndex = 0
+    input.focus()
+    try {
+      input.setSelectionRange(start + 1, start + 1)
+    } catch (e) {
+      // Sem seleção disponível: o cursor fica onde o textarea o puser.
+    }
+    autosize()
+    updateSend()
+    renderSlashMenu()
+    updateMentionMenu()
+  }
+  // Botão `/` (T35): abre o menu de slash commands sem deitar fora o
+  // rascunho — ele guarda-se e volta ao fechar o menu com Esc (o envio de
+  // um comando limpa-o, como o texto do comando).
+  function openSlashBar() {
+    if (slashFiltered()) {
+      input.focus()
+      renderSlashMenu()
+      return
+    }
+    S.slashButtonDraft = input.value
+    S.slashIndex = 0
+    S.slashDismissedFor = null
+    input.value = "/"
+    input.focus()
+    try {
+      input.setSelectionRange(1, 1)
+    } catch (e) {
+      // Sem seleção disponível: o cursor fica onde o textarea o puser.
+    }
+    autosize()
+    updateSend()
+    updateMentionMenu()
+    renderSlashMenu()
   }
 
   function updateSend() {
     if (S.busy) {
-      sendBtn.textContent = "Parar"
+      sendBtn.textContent = "■"
+      sendBtn.title = "Parar"
+      sendBtn.setAttribute("aria-label", "Parar")
       sendBtn.classList.add("stop")
       sendBtn.disabled = false
     } else {
-      sendBtn.textContent = "Enviar"
+      sendBtn.textContent = "↑"
+      sendBtn.title = "Enviar"
+      sendBtn.setAttribute("aria-label", "Enviar")
       sendBtn.classList.remove("stop")
       sendBtn.disabled = !input.value.trim()
     }
   }
   function sendSlash(name, args) {
     post({ type: "slash", name, args: args || "", modelID: S.model, agent: S.agent || "build" })
+    // O comando enviado apaga também o rascunho guardado pelo botão `/` (T35).
+    S.slashButtonDraft = null
     input.value = ""
     S.slashIndex = 0
     S.slashDismissedFor = null
@@ -622,6 +884,7 @@
     // já a última mensagem para o ↑ a recuperar mesmo antes de ela ter bolha.
     S.lastUserText = text
     post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
+    S.slashButtonDraft = null
     input.value = ""
     resetMention()
     autosize()
@@ -862,6 +1125,16 @@
     if (menuVisible && e.key === "Escape") {
       e.preventDefault()
       S.slashDismissedFor = input.value
+      // Menu aberto pelo botão `/` (T35): o rascunho guardado volta ao input
+      // e o menu não reabre sozinho sobre ele.
+      if (S.slashButtonDraft !== null) {
+        input.value = S.slashButtonDraft
+        S.slashButtonDraft = null
+        S.slashDismissedFor = input.value
+        autosize()
+        updateSend()
+        updateMentionMenu()
+      }
       renderSlashMenu()
       return
     }
@@ -1166,6 +1439,14 @@
     // Última mensagem para o ↑ (T18): as bolhas normais contam (ao vivo e do
     // histórico reposto); as invocações de slash ficam de fora, como no envio.
     if (typeof m.text === "string" && m.text.trim() && !m.text.startsWith("/")) S.lastUserText = m.text
+    // Reserva do tempo da sessão (T35): sem `sessionTime` da extensão (a
+    // mensagem ao vivo chega antes da bolha), a primeira bolha do utilizador
+    // marca o início; o histórico reposto é corrigido pelo `sessionTime`
+    // que a extensão manda a seguir.
+    if (S.sessionStartedAt === undefined && typeof m.text === "string" && m.text.trim() && !m.text.startsWith("/")) {
+      S.sessionStartedAt = Date.now()
+      updateSessionTime()
+    }
     withScroll(() => {
       const box = h("div", "msg user")
       box.append(h("div", "text", m.text))
@@ -1404,6 +1685,8 @@
         if (e) renderPart(e)
       }
     })
+    // As tools task mudaram de estado: a pílula de subagentes segue (T35).
+    renderComposerBar()
   }
 
   // ---------- permissões ----------
@@ -1495,9 +1778,9 @@
         // durante a mesma execução). Sem modo válido aí, fica o desta vista.
         // Não se devolve o que veio, e o agente de cima só muda se for plan.
         S.mode = isPermissionMode(m.mode) ? m.mode : isPermissionMode(S.mode) ? S.mode : "ask"
-        modeSel.value = S.mode
         if (S.mode === "plan") setAgent("plan")
         saveState()
+        renderComposerBar()
         break
       }
       case "models":
@@ -1526,6 +1809,13 @@
         // extensão manda a seguir a um revert volta a mostrá-la.
         S.canRedo = false
         renderRedo()
+        // Barra do compositor (T35): a sessão nova recomeça sem tempo nem
+        // lista de subagentes; o `sessionTime` a seguir repõe o tempo.
+        S.sessionStartedAt = undefined
+        S.agentsOpen = false
+        S.slashButtonDraft = null
+        agentsPop.classList.add("hidden")
+        renderComposerBar()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -1549,8 +1839,15 @@
         break
       case "modelChanged":
         S.model = m.modelID || S.model
-        if (S.models.some((o) => o.modelID === S.model)) modelSel.value = S.model
         saveState()
+        renderComposerBar()
+        break
+      case "sessionTime":
+        // Início da sessão (T35): substitui o anterior; sem data válida a
+        // pílula de tempo esconde-se (sessão ainda sem mensagens). O tempo
+        // volta a formatar-se a cada minuto no temporizador do fim.
+        S.sessionStartedAt = composerValidStart(m.startedAt)
+        updateSessionTime()
         break
       case "userMessage":
         userMessage(m)
@@ -1648,5 +1945,8 @@
   setAgent(S.agent || "build")
   applyMode(S.mode, false)
   updateSend()
+  renderComposerBar()
+  // A pílula de tempo actualiza-se a cada minuto sobre o início guardado.
+  setInterval(updateSessionTime, 60000)
   post({ type: "ready" })
 })()

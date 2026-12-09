@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { parseModelID, resolveModelOptions, toModelOptions } from "../../src/core/model.ts"
+import { modelVariantFromOptions, parseModelID, resolveModelOptions, toModelOptions } from "../../src/core/model.ts"
 import type { ModelOption } from "../../src/protocol.ts"
 
 test("parseModelID: provider/modelo explícito", () => {
@@ -102,6 +102,35 @@ test("toModelOptions: ignora entradas sem id, deduplica e entrada irreconhecíve
   )
 })
 
+test("modelVariantFromOptions: reasoningEffort/effort/variant, por esta ordem; o resto é ausente", () => {
+  assert.equal(modelVariantFromOptions({ reasoningEffort: " medium " }), "medium")
+  assert.equal(modelVariantFromOptions({ effort: "high", variant: "low" }), "high")
+  assert.equal(modelVariantFromOptions({ reasoningEffort: " ", variant: "x" }), "x")
+  assert.equal(modelVariantFromOptions({ reasoningEffort: 2 }), undefined)
+  assert.equal(modelVariantFromOptions({ outro: "medium" }), undefined)
+  assert.equal(modelVariantFromOptions(undefined), undefined)
+  assert.equal(modelVariantFromOptions("medium"), undefined)
+})
+
+test("toModelOptions: variante das options do modelo (reserva: as do provider), omitida quando não existe", () => {
+  const out = toModelOptions({
+    providers: [
+      {
+        id: "gateway",
+        options: { reasoningEffort: "low" },
+        models: {
+          "muse-ember": { id: "muse-ember", name: "Muse Ember", options: { reasoningEffort: "medium" } },
+          executor: { id: "executor" },
+        },
+      },
+    ],
+  })
+  assert.deepEqual(out, [
+    { label: "Muse Ember · gateway", modelID: "gateway/muse-ember", variant: "medium" },
+    { label: "executor · gateway", modelID: "gateway/executor", variant: "low" },
+  ])
+})
+
 // ---------- resolveModelOptions (T26: a config só filtra e ordena) ----------
 
 const DISCOVERED: ModelOption[] = [
@@ -109,6 +138,18 @@ const DISCOVERED: ModelOption[] = [
   { label: "Muse · gateway", modelID: "gateway/muse-ember" },
   { label: "Kimi · opencode-go", modelID: "opencode-go/kimi-k3" },
 ]
+
+test("resolveModelOptions: a variante descoberta atravessa a limpeza e o filtro do utilizador (T35)", () => {
+  const discovered: ModelOption[] = [
+    { label: "Muse · gateway", modelID: "gateway/muse-ember", variant: "medium" },
+    { label: "Executor · gateway", modelID: "gateway/executor" },
+  ]
+  const configured: ModelOption[] = [{ label: "meu muse", modelID: "gateway/muse-ember" }]
+  assert.deepEqual(resolveModelOptions(discovered, configured, true).models, [
+    { label: "meu muse", modelID: "gateway/muse-ember", variant: "medium" },
+  ])
+  assert.deepEqual(resolveModelOptions(discovered, [], false).models, discovered)
+})
 
 test("resolveModelOptions: sem definição do utilizador, todos os descobertos pela ordem dos providers", () => {
   const configured: ModelOption[] = [{ label: "curado", modelID: "opencode-go/kimi-k3" }]

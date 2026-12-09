@@ -56,7 +56,12 @@ export type BridgeEvent =
    * (T17) e o botão "Voltar a este ponto" passar a usar o id do servidor.
    * Só a primeira vez por `messageID`; as seguintes são actualizações.
    */
-  | { kind: "userMessage"; sessionID: string; messageID: string }
+  /**
+   * `createdAt` é o `time.created` da mensagem do utilizador quando o
+   * servidor o traz: é o que alimenta a pílula de tempo da sessão (T35)
+   * quando a primeira mensagem não nasceu nesta vista.
+   */
+  | { kind: "userMessage"; sessionID: string; messageID: string; createdAt?: number }
   | { kind: "part"; sessionID: string; part: UiPart }
   | { kind: "delta"; sessionID: string; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { kind: "permission"; request: PermissionRequest }
@@ -169,7 +174,13 @@ export interface IOpencodeBridge extends vscode.Disposable {
     sessionID: string,
   ): Promise<
     Array<
-      | { role: "user"; id: string; text: string }
+      | {
+          role: "user"
+          id: string
+          text: string
+          /** `time.created` (epoch ms) da mensagem, para a pílula de tempo da sessão (T35) quando existe. */
+          createdAt?: number
+        }
       | { role: "assistant"; parts: UiPart[]; modelID?: string }
     >
   >

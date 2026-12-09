@@ -9,6 +9,13 @@ export type AgentName = "build" | "plan"
 export interface ModelOption {
   label: string
   modelID: string
+  /**
+   * Variante/esforço do modelo quando `config.providers` o traz
+   * (`options.reasoningEffort`/`effort`/`variant`, extraído em
+   * `core/model.ts`): é o texto em cinzento da pílula do modelo (T35).
+   * Omitida na maioria dos modelos, que não definem esforço.
+   */
+  variant?: string
 }
 
 /** Peça de contexto anexada à próxima mensagem (seleção ou ficheiro). */
@@ -206,6 +213,12 @@ export type FromWebview =
    * a escolha continua guardada no estado da vista como antes (`S.model`).
    */
   | { type: "selectModel"; modelID: string }
+  /**
+   * Clique na pílula do modelo da barra do compositor (T35): a extensão
+   * abre o mesmo seletor QuickPick do `/model` (T26, `pickModel`) e confirma
+   * a escolha com `modelChanged`. Substitui o `<select>` do cabeçalho.
+   */
+  | { type: "pickModel" }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
   /** Remover uma mensagem da fila (T18): a extensão tira-a e confirma com `queueChanged`. */
   | { type: "removeQueued"; id: string }
@@ -340,6 +353,15 @@ export type ToWebview =
   | { type: "agentChanged"; agent: AgentName }
   /** Modo de permissão actual (confirmação do `setMode`, do `/plan`/`/build` e do `init`). */
   | { type: "modeChanged"; mode: PermissionMode }
+  /**
+   * Início da sessão activa para a pílula de tempo da barra do compositor
+   * (T35): `startedAt` é o epoch (ms) da primeira mensagem do utilizador
+   * conhecido pela extensão (do histórico reposto ou do primeiro envio ao
+   * vivo); ausente quando ainda não há nenhuma mensagem. Substitui o
+   * anterior, como os `todos`/`contextUsage` — o webview formata e actualiza
+   * a cada minuto a partir daqui (`formatSessionElapsed`).
+   */
+  | { type: "sessionTime"; startedAt?: number }
   | { type: "modelChanged"; modelID: string }
   /** Mensagem do utilizador, mostrada logo ao enviar. `id` é provisório (UUID) nas enviadas ao vivo, ou o real (`msg_…`) quando vem do histórico. */
   | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }
