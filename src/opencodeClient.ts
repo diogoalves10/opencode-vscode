@@ -1,7 +1,15 @@
 import { createOpencodeClient, type Event, type OpencodeClient, type Part } from "@opencode-ai/sdk"
 import type * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, PromptArgs } from "./bridgeTypes"
-import { classifyRetry, errText, quotaMessage, RATE_LIMIT_MESSAGE, toPermissionRequest, toUiPart } from "./core/events"
+import {
+  classifyRetry,
+  errText,
+  permissionReplied,
+  quotaMessage,
+  RATE_LIMIT_MESSAGE,
+  toPermissionRequestAny,
+  toUiPart,
+} from "./core/events"
 import type { PermissionRequest, UiPart } from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
@@ -166,11 +174,12 @@ export class OpencodeBridge implements IOpencodeBridge {
         this.partTypes.set(ev.properties.part.id, ev.properties.part.type)
         return mapPart(ev.properties.part, ev.properties.delta)
       case "permission.updated":
-        return [{ kind: "permission", request: toPermissionRequest(ev.properties) }]
-      case "permission.replied":
-        return [
-          { kind: "permissionResolved", sessionID: ev.properties.sessionID, permissionID: ev.properties.permissionID },
-        ]
+        return [{ kind: "permission", request: toPermissionRequestAny(ev.properties) }]
+      case "permission.replied": {
+        // v1: {sessionID, permissionID, response}; atual: {sessionID?, requestID, reply}
+        const replied = permissionReplied(ev.properties)
+        return [{ kind: "permissionResolved", sessionID: replied.sessionID, permissionID: replied.permissionID }]
+      }
       case "session.status": {
         const sessionID = ev.properties.sessionID
         const status = ev.properties.status as { type: string; attempt?: number; message?: string; action?: { reason?: string } }
@@ -190,10 +199,16 @@ export class OpencodeBridge implements IOpencodeBridge {
   }
 
   /**
-   * Eventos que o servidor 1.19.6 emite mas que os tipos do SDK v1 não declaram.
+   * Eventos que o servidor emite mas que os tipos do SDK v1 não declaram.
    * message.part.delta: {sessionID, messageID, partID, field, delta} = streaming do texto.
+   * permission.asked: {id, sessionID, permission, patterns, metadata, always, tool?}
+   * (forma atual observada no T06b, em substituição de `permission.updated`).
    */
   private mapUntyped(ev: { type: string; properties?: Record<string, unknown> }): BridgeEvent[] {
+    if (ev.type === "permission.asked") {
+      if (!ev.properties) return []
+      return [{ kind: "permission", request: toPermissionRequestAny(ev.properties) }]
+    }
     if (ev.type !== "message.part.delta" || !ev.properties) return []
     const { sessionID, messageID, partID, field, delta } = ev.properties
     if (typeof sessionID !== "string" || typeof messageID !== "string" || typeof partID !== "string") return []

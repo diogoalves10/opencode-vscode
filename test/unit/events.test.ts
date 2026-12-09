@@ -1,7 +1,18 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Part, Permission } from "@opencode-ai/sdk"
-import { classifyRetry, errText, quotaMessage, RATE_LIMIT_MESSAGE, safeJson, toPermissionRequest, toUiPart, truncate } from "../../src/core/events.ts"
+import {
+  classifyRetry,
+  errText,
+  permissionReplied,
+  quotaMessage,
+  RATE_LIMIT_MESSAGE,
+  safeJson,
+  toPermissionRequest,
+  toPermissionRequestAny,
+  toUiPart,
+  truncate,
+} from "../../src/core/events.ts"
 
 const base = { id: "p1", sessionID: "s1", messageID: "m1" }
 
@@ -170,6 +181,199 @@ test("toPermissionRequest: detalhe longo é truncado a 500", () => {
   const req = toPermissionRequest(permission({ pattern: "x".repeat(600) }))
   assert.equal(req.detail?.length, 501)
   assert.ok(req.detail?.endsWith("…"))
+})
+
+// ---------- toPermissionRequestAny / permissionReplied (T07) ----------
+
+// Payloads com a forma observada no e2e T06b: `permission.asked` com
+// {id, sessionID, permission, patterns, metadata, always, tool?} (sem `title`
+// nem `type`) e `permission.replied` com {sessionID?, requestID, reply}. O
+// pedido real foi um `edit` para criar hello.txt; o diff longo abaixo é
+// representativo desse `metadata.diff` para exercitar o truncamento (o log
+// do harness só guardou o detalhe já truncado a 500).
+const ASKED_EDIT = {
+  id: "per_hello",
+  sessionID: "ses_e2e",
+  permission: "edit",
+  patterns: ["hello.txt"],
+  metadata: {
+    filepath: "test/e2e/.work/exemplo/hello.txt",
+    diff: ["--- a/hello.txt", "+++ b/hello.txt", "@@ -0,0 +1 @@", "+ola", ...Array.from({ length: 80 }, (_, i) => `+linha ${i}`)].join(
+      "\n",
+    ),
+  },
+  always: ["hello.txt"],
+  tool: { messageID: "msg_1", callID: "call_1" },
+}
+
+test("toPermissionRequestAny: permission.asked (edit/hello.txt do T06b) vira PermissionRequest válido", () => {
+  const req = toPermissionRequestAny(ASKED_EDIT)
+  assert.deepEqual(req, {
+    id: "per_hello",
+    sessionID: "ses_e2e",
+    type: "edit",
+    // sem title no payload: constrói-se do tipo + metadata.filepath
+    title: "edit: test/e2e/.work/exemplo/hello.txt",
+    // detail = patterns juntos; o diff não entra inteiro
+    detail: "hello.txt",
+  })
+  assert.ok((req.detail?.length ?? 0) <= 501)
+  assert.ok(!(req.detail ?? "").includes("+ola"))
+})
+
+test("toPermissionRequestAny: metadata.diff sem patterns/command é o detalhe, truncado a 500", () => {
+  const diff = `+ola\n${"x".repeat(2000)}`
+  const req = toPermissionRequestAny({
+    id: "per_diff",
+    sessionID: "ses_e2e",
+    permission: "edit",
+    patterns: [],
+    metadata: { filepath: "hello.txt", diff },
+  })
+  assert.equal(req.type, "edit")
+  assert.equal(req.title, "edit: hello.txt")
+  assert.equal(req.detail?.length, 501)
+  assert.ok(req.detail?.startsWith("+ola\n"))
+  assert.ok(req.detail?.endsWith("…"))
+  assert.ok(!req.detail?.includes("x".repeat(600)))
+})
+
+test("toPermissionRequestAny: permission.asked de bash usa metadata.command como detalhe", () => {
+  const req = toPermissionRequestAny({
+    id: "per_bash",
+    sessionID: "ses_e2e",
+    permission: "bash",
+    patterns: [],
+    metadata: { command: "echo ola > hello.txt" },
+    always: ["echo ola *"],
+  })
+  assert.deepEqual(req, {
+    id: "per_bash",
+    sessionID: "ses_e2e",
+    type: "bash",
+    title: "bash",
+    detail: "echo ola > hello.txt",
+  })
+})
+
+test("toPermissionRequestAny: patterns juntos ganham ao command no detalhe", () => {
+  const req = toPermissionRequestAny({
+    id: "per_ambos",
+    sessionID: "s1",
+    permission: "bash",
+    patterns: ["ls", "pwd"],
+    metadata: { command: "ls -la" },
+  })
+  assert.equal(req.detail, "ls, pwd")
+})
+
+test("toPermissionRequestAny: title constrói-se dos patterns quando não há filepath", () => {
+  const req = toPermissionRequestAny({
+    id: "per_pat",
+    sessionID: "s1",
+    permission: "external_directory",
+    patterns: ["C:/fora/**"],
+    metadata: {},
+  })
+  assert.equal(req.title, "external_directory: C:/fora/**")
+  assert.equal(req.detail, "C:/fora/**")
+})
+
+test("toPermissionRequestAny: forma v1 (permission.updated) mantém type/title/pattern", () => {
+  const req = toPermissionRequestAny({
+    id: "perm1",
+    type: "edit",
+    title: "Editar ficheiro",
+    sessionID: "s1",
+    messageID: "m1",
+    pattern: ["src/a.ts", "src/b.ts"],
+    metadata: { filePath: "src/a.ts" },
+    time: { created: 1 },
+  })
+  assert.deepEqual(req, {
+    id: "perm1",
+    sessionID: "s1",
+    type: "edit",
+    title: "Editar ficheiro",
+    detail: "src/a.ts, src/b.ts",
+  })
+})
+
+test("toPermissionRequestAny: v1 sem pattern cai para os metadados em JSON (como toPermissionRequest)", () => {
+  const req = toPermissionRequestAny(permission())
+  assert.deepEqual(req, toPermissionRequest(permission()))
+  assert.equal(req.detail, '{"filePath":"src/a.ts"}')
+})
+
+test("toPermissionRequestAny: permission ganha a type; title existente ganha ao construído", () => {
+  const req = toPermissionRequestAny({
+    id: "per_x",
+    sessionID: "s1",
+    permission: "edit",
+    type: "write",
+    title: "Título do servidor",
+    patterns: ["a.ts"],
+    metadata: { filepath: "src/a.ts" },
+  })
+  assert.equal(req.type, "edit")
+  assert.equal(req.title, "Título do servidor")
+})
+
+test("toPermissionRequestAny: campos em falta ou de outro tipo não lançam", () => {
+  assert.deepEqual(toPermissionRequestAny({}), { id: "", sessionID: "", type: "permission", title: "permission" })
+  assert.deepEqual(toPermissionRequestAny(undefined), { id: "", sessionID: "", type: "permission", title: "permission" })
+  assert.deepEqual(toPermissionRequestAny({ id: 42, permission: ["edit"], patterns: "a.ts", metadata: "texto" }), {
+    id: "",
+    sessionID: "",
+    type: "permission",
+    // patterns como string vale por um padrão; sem tipo conhecido usa o genérico
+    title: "permission: a.ts",
+    detail: "a.ts",
+  })
+})
+
+test("toPermissionRequestAny: patterns muito longos são truncados no detalhe e no título construído", () => {
+  const req = toPermissionRequestAny({
+    id: "per_longo",
+    sessionID: "s1",
+    permission: "edit",
+    patterns: ["p".repeat(900)],
+    metadata: {},
+  })
+  assert.equal(req.detail?.length, 501)
+  assert.ok(req.detail?.endsWith("…"))
+  assert.equal(req.title.length, 501)
+  assert.ok(req.title?.endsWith("…"))
+})
+
+test("permissionReplied: forma v1 {sessionID, permissionID, response}", () => {
+  assert.deepEqual(permissionReplied({ sessionID: "s1", permissionID: "p1", response: "once" }), {
+    sessionID: "s1",
+    permissionID: "p1",
+  })
+})
+
+test("permissionReplied: forma atual {sessionID, requestID, reply} do T06b", () => {
+  assert.deepEqual(permissionReplied({ sessionID: "ses_e2e", requestID: "per_hello", reply: "once" }), {
+    sessionID: "ses_e2e",
+    permissionID: "per_hello",
+  })
+})
+
+test("permissionReplied: sem sessionID devolve só o permissionID (de requestID)", () => {
+  const r = permissionReplied({ requestID: "per_sem_sessao", reply: "always" })
+  assert.deepEqual(r, { permissionID: "per_sem_sessao" })
+  assert.equal(r.sessionID, undefined)
+  assert.ok(!("sessionID" in r))
+})
+
+test("permissionReplied: permissionID ganha a requestID; sem nenhum dos dois fica vazio", () => {
+  assert.deepEqual(permissionReplied({ sessionID: "s1", permissionID: "p_v1", requestID: "p_novo", reply: "once" }), {
+    sessionID: "s1",
+    permissionID: "p_v1",
+  })
+  assert.deepEqual(permissionReplied({}), { permissionID: "" })
+  assert.deepEqual(permissionReplied(undefined), { permissionID: "" })
 })
 
 // ---------- errText ----------

@@ -56,15 +56,82 @@ export function toUiPart(part: Part, delta?: string): UiPart | "delta" | undefin
 }
 
 export function toPermissionRequest(p: Permission): PermissionRequest {
-  const raw = p.pattern ?? safeJson(p.metadata)
-  const detail = Array.isArray(raw) ? raw.join(", ") : raw
-  return {
-    id: p.id,
-    sessionID: p.sessionID,
-    type: p.type,
-    title: p.title,
-    detail: detail ? truncate(detail, DETAIL_MAX) : undefined,
+  return toPermissionRequestAny(p)
+}
+
+/** Lê um campo de texto não-vazio de um registo; outros tipos contam como ausente. */
+function textField(rec: Record<string, unknown>, key: string): string | undefined {
+  const v = rec[key]
+  return typeof v === "string" && v !== "" ? v : undefined
+}
+
+/** Lê uma lista de textos (`patterns` do `permission.asked`, `pattern` do v1); uma string vale por uma lista de um. */
+function textListField(rec: Record<string, unknown>, keys: string[]): string[] {
+  for (const key of keys) {
+    const v = rec[key]
+    if (Array.isArray(v)) return v.filter((x): x is string => typeof x === "string" && x !== "")
+    if (typeof v === "string" && v !== "") return [v]
   }
+  return []
+}
+
+/**
+ * Converte um pedido de permissão nas duas formas conhecidas do servidor:
+ * - v1 `permission.updated`: `{id, sessionID, type, title, pattern?, metadata}`;
+ * - atual `permission.asked` (observado no T06b): `{id, sessionID, permission,
+ *   patterns, metadata, always, tool?}`, sem `title` nem `type`.
+ * Tolerante a campos em falta ou de outro tipo: nunca lança, a sessão não pode
+ * ficar presa por causa de um formato novo. O `type` vem de `permission` ou de
+ * `type`; sem `title`, este constrói-se a partir do tipo e de
+ * `metadata.filepath`/`patterns`; o `detail` são os `patterns` juntos, ou
+ * `metadata.command`, ou (truncado) `metadata.diff`, ou os metadados em JSON.
+ * O diff nunca entra inteiro: tudo passa por `truncate(..., DETAIL_MAX)`.
+ */
+export function toPermissionRequestAny(props: unknown): PermissionRequest {
+  const rec =
+    props && typeof props === "object" && !Array.isArray(props) ? (props as Record<string, unknown>) : {}
+  const metadata =
+    rec.metadata && typeof rec.metadata === "object" && !Array.isArray(rec.metadata)
+      ? (rec.metadata as Record<string, unknown>)
+      : {}
+  const type = textField(rec, "permission") ?? textField(rec, "type") ?? "permission"
+  const patterns = textListField(rec, ["patterns", "pattern"])
+  const filepath = textField(metadata, "filepath") ?? textField(metadata, "filePath")
+  const subject = filepath ?? (patterns.length ? patterns.join(", ") : undefined)
+  const builtTitle = subject ? `${type}: ${subject}` : type
+  const title = textField(rec, "title") ?? truncate(builtTitle, DETAIL_MAX)
+
+  const command = textField(metadata, "command")
+  const diff = textField(metadata, "diff")
+  const hasMetadata = Object.keys(metadata).length > 0
+  const rawDetail =
+    (patterns.length ? patterns.join(", ") : undefined) ??
+    command ??
+    diff ??
+    (hasMetadata ? safeJson(metadata) : undefined)
+
+  const request: PermissionRequest = {
+    id: textField(rec, "id") ?? "",
+    sessionID: textField(rec, "sessionID") ?? "",
+    type,
+    title,
+  }
+  if (rawDetail) request.detail = truncate(rawDetail, DETAIL_MAX)
+  return request
+}
+
+/**
+ * Normaliza um `permission.replied` nas duas formas: v1 `{sessionID,
+ * permissionID, response}` e atual `{sessionID?, requestID, reply}` (T06b).
+ * Devolve só `{sessionID?, permissionID}` — a `sessionID` só vem quando o
+ * evento a traz; o `permissionID` cai para `""` se nenhuma forma o trouxer.
+ */
+export function permissionReplied(props: unknown): { sessionID?: string; permissionID: string } {
+  const rec =
+    props && typeof props === "object" && !Array.isArray(props) ? (props as Record<string, unknown>) : {}
+  const permissionID = textField(rec, "permissionID") ?? textField(rec, "requestID") ?? ""
+  const sessionID = textField(rec, "sessionID")
+  return sessionID ? { sessionID, permissionID } : { permissionID }
 }
 
 // ---------- Utilitários ----------

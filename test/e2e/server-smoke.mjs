@@ -50,7 +50,15 @@ import * as net from "node:net"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createOpencodeClient } from "@opencode-ai/sdk"
-import { errText, safeJson, toPermissionRequest, toUiPart, truncate } from "../../src/core/events.ts"
+import {
+  errText,
+  permissionReplied as normalizePermissionReplied,
+  safeJson,
+  toPermissionRequest,
+  toPermissionRequestAny,
+  toUiPart,
+  truncate,
+} from "../../src/core/events.ts"
 import { parseModelID } from "../../src/core/model.ts"
 
 const HOST = "127.0.0.1"
@@ -360,25 +368,25 @@ async function runScenario(scenario) {
           }
           case "permission.asked": {
             // Forma do binário instalado: {id, sessionID, permission, patterns, metadata, always, tool?}.
+            // A conversão é a da extensão (T07): toPermissionRequestAny produz o PermissionRequest.
             const p = ev.properties
-            const ours = !sessionID || p.sessionID === sessionID
-            if (ours && sessionID) permissionAsked.add(p.id)
+            const request = toPermissionRequestAny(p)
+            const ours = !sessionID || request.sessionID === sessionID
+            if (ours && sessionID) permissionAsked.add(request.id)
             if (ours) {
-              const detail = Array.isArray(p.patterns) ? p.patterns.join(", ") : undefined
-              log(`permission.asked: ${p.permission} (${p.id}) — ${detail ?? p.id}`)
-              const request = { id: p.id, sessionID: p.sessionID, type: p.permission, title: p.permission, detail }
+              log(`permission.asked: ${request.type} (${request.id}) — ${request.detail ?? request.title}`)
               await replyPermission(request, "asked").catch((e) => fail(e))
             }
             break
           }
           case "permission.replied": {
             const p = ev.properties
-            if (p.sessionID === sessionID) {
-              const id = p.permissionID ?? p.requestID
+            const replied = normalizePermissionReplied(p)
+            if (replied.sessionID === sessionID) {
               const response = p.response ?? p.reply
-              if (id) {
-                permissionReplied.set(id, response)
-                log(`permission.replied: ${id} (${response})`)
+              if (replied.permissionID) {
+                permissionReplied.set(replied.permissionID, response)
+                log(`permission.replied: ${replied.permissionID} (${response})`)
               }
             }
             break

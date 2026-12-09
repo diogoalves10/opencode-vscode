@@ -22,7 +22,8 @@ export type BridgeEvent =
   | { kind: "part"; sessionID: string; part: UiPart }
   | { kind: "delta"; sessionID: string; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { kind: "permission"; request: PermissionRequest }
-  | { kind: "permissionResolved"; sessionID: string; permissionID: string }
+  /** `sessionID` pode vir ausente na forma atual de `permission.replied` ({requestID, reply}). */
+  | { kind: "permissionResolved"; sessionID?: string; permissionID: string }
   | { kind: "status"; sessionID: string; state: "busy" | "idle" }
   | { kind: "error"; sessionID?: string; message: string }
   | { kind: "disconnected" }
