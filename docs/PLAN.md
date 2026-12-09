@@ -1,0 +1,153 @@
+# Plano v0.3: correções e paridade com Claude Code e Copilot
+
+Revisão: 2026-12-09. Prazo duro: **2026-12-15 23:59 PT** (fim do Muse Ember grátis).
+
+## Como é executado
+
+- **Workers:** cada tarefa é feita por um worker headless (`claude -p`) que passa pelo proxy `llm-gateway` com o modelo `muse-ember` (Meta Muse Ember 1.1). Os subagents dos workers também usam `muse-ember`. Nada vai ao OpenCode Go nem à Anthropic.
+- **Harness:** `harness/run-task.ps1 -Task <ID>`. Gera as definições do worker, corre-o com permissões limitadas, depois corre as gates (`typecheck`, `build`, `test`) fora do worker e guarda o log em `harness/runs/`.
+- **Orquestrador:** a sessão principal. Não escreve código das tarefas. Escolhe a tarefa seguinte, revê o diff e o relatório, e aceita (commit local) ou devolve ao worker com correções (`-Feedback`). Uma tarefa só é aceite com as gates verdes e o diff revisto.
+- **Regras do worker:** `AGENTS.md`.
+
+Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, critérios verificáveis.
+
+## Fase 1: correções e base de testes
+
+### T01 Codificação e metadados
+- `package.json` está gravado com acentos estragados (`sessÃ£o`, `executÃ¡vel`, `sÃ³`). Reescreve-o em UTF-8 sem BOM, com indentação de 2 espaços e o texto correto em pt-PT. Mantém todas as chaves e valores.
+- `README.md`: o comando de instalação usa `opencode-chat-0.1.0.vsix`; passa a `<versão>`. Na lista de perfis do proxy, acrescenta `ember-sub`.
+- **Aceite quando:** `node -e "JSON.parse(require('fs').readFileSync('package.json','utf8'))"` passa, não há `Ã` em nenhum ficheiro de `src/`, `media/`, `package.json` e `README.md`, e as gates passam.
+
+### T02 Base de testes unitários
+- Cria `src/core/` sem imports de `vscode` e move para lá a lógica pura:
+  - `src/core/model.ts`: `parseModelID("gateway/executor", fallbackProvider)` → `{ providerID, modelID }` (a lógica que está em `ChatViewProvider.send`).
+  - `src/core/paths.ts`: `isInsideFolders(target, folders, platform)` e `parseFileRef("@src/a.ts#L10-20")` → `{ path, startLine?, endLine? }` (a lógica de `openFile`).
+  - `src/core/events.ts`: `toUiPart`, `toPermissionRequest`, `errText`, `truncate`, `safeJson` (vindos de `opencodeClient.ts`).
+  - Os ficheiros de origem passam a importar de `src/core/`. O comportamento não muda.
+- Acrescenta `"test": "node --test test/unit/"` ao `package.json` (Node 24 corre `.ts` sem compilar; se não correr, usa `node --experimental-strip-types --test`).
+- Escreve testes em `test/unit/` para cada função acima: casos normais, `#L10`, `#L10-20`, caminhos fora do workspace, `..`, maiúsculas no Windows, erros do SDK com `data.message`.
+- **Aceite quando:** `npm test` passa com 15 testes ou mais e as gates passam.
+
+### T03 Erros de limite: mensagem certa e ação certa
+- Hoje qualquer limite mostra "Limite do OpenCode Go atingido" e cancela o pedido, mesmo quando o modelo é `gateway/muse-ember` ou o 429 é só um limite por minuto.
+- Em `src/core/events.ts`, cria `classifyRetry(message, reason)` → `"quota" | "rate" | "other"`:
+  - `quota`: `usage limit`, `GoUsageLimitError`, `account_rate_limit` → cancela, como hoje.
+  - `rate`: `429`, `rate limit`, `Too Many Requests` sem "usage limit" → não cancela; mostra "Limite por minuto, a repetir…" uma só vez.
+- A mensagem de quota usa o provider do modelo em uso (passado pelo `ChatViewProvider` à bridge). Exemplo: "Limite de quota atingido (gateway/muse-ember): … Pedido cancelado."
+- **Aceite quando:** testes unitários cobrem os três casos com mensagens reais (a do Go está em `llm-gateway/logs/proxy.log`: `OpenCode Go usage limit reached (5-hour, resets in 1h 4m)`), e as gates passam.
+
+### T04 Permissões pendentes não se perdem
+- O SDK v1 não tem endpoint para listar permissões pendentes, por isso, quando o webview é recriado, um pedido de permissão em aberto desaparece e a sessão fica presa.
+- No `ChatViewProvider`, guarda as permissões recebidas (`permission`) num `Map` até chegar `permissionResolved`, ou até a sessão mudar. Em `onReady` e em `resync`, volta a enviá-las ao webview.
+- O webview não deve duplicar um pedido que já está a mostrar (usa o `permissionID`).
+- **Aceite quando:** a lógica do mapa está em `src/core/` com testes (acrescentar, resolver, trocar de sessão, repor) e as gates passam.
+
+### T05 Links e caminhos clicáveis
+- No `media/chat.js`, os URLs aparecem como `<span class="link">` mas não fazem nada. Passam a abrir com uma mensagem nova `openExternal` (só `http:`/`https:`, validado na extensão).
+- Referências a ficheiros no texto do assistente (`src/a.ts`, `src/a.ts:42`, `@src/a.ts#L10-20`) ficam clicáveis e abrem com `openFile`. O `openFile` passa a ir para a linha indicada.
+- Usa o `parseFileRef` de T02.
+- **Aceite quando:** o protocolo tem `openExternal` dos dois lados, o `openFile` vai à linha, os testes do `parseFileRef` cobrem `:42`, e as gates passam.
+
+### T06 Teste e2e da ferramenta com Ember
+- Cria `test/e2e/server-smoke.mjs`, que corre o OpenCode de verdade:
+  1. copia `test/e2e/fixture/` para `test/e2e/.work/<timestamp>/`;
+  2. arranca `opencode serve --port 4097` nessa pasta, com `OPENCODE_SERVER_PASSWORD`;
+  3. cria uma sessão e envia, com `gateway/muse-ember` e o agente `build`: "Cria o ficheiro hello.txt com o texto ola";
+  4. aprova as permissões que chegarem (`once`);
+  5. espera por `session.idle` (timeout de 180 s) e verifica que `hello.txt` existe e que houve pelo menos uma part `tool`;
+  6. pára o servidor (árvore de processos no Windows) e sai com código 0 ou 1.
+- Usa `src/core/events.ts` para converter os eventos, se possível, para testar a mesma conversão da extensão.
+- Acrescenta `"test:e2e": "node test/e2e/server-smoke.mjs"`. Não entra em `npm test` (custa pedidos e precisa do proxy).
+- **Aceite quando:** `npm run test:e2e` passa com o proxy a correr. O orquestrador corre-o.
+
+## Fase 2: paridade com o Claude Code
+
+### T10 Sessões: lista, retomar, persistir
+- A sessão ativa guarda-se em `workspaceState` e é reposta ao reabrir o VS Code, com o histórico.
+- Comando e botão "Sessões": `QuickPick` com `session.list` (título, data), para retomar ou apagar (`session.delete`, com confirmação).
+- **Aceite quando:** o protocolo e a bridge têm `listSessions`, `deleteSession` e `switchSession`, há testes para a ordenação e formatação da lista em `src/core/`, e as gates passam.
+
+### T11 Slash commands
+- Com `/` no início do input aparece um menu filtrável: `/new`, `/sessions`, `/compact` (`session.summarize`), `/model`, `/plan` e `/build`, `/undo` (`session.revert` da última mensagem), `/redo` (`session.unrevert`), `/init` (`session.init`, cria o `AGENTS.md`), e os comandos do projeto vindos de `GET /command` (`session.command`).
+- Setas, Enter e Tab escolhem; Esc fecha.
+- **Aceite quando:** o parser `parseSlash(text)` está em `src/core/` com testes, os comandos funcionam e as gates passam.
+
+### T12 Menções `@` com autocomplete
+- Ao escrever `@`, o webview pede sugestões à extensão (`find.files` do SDK, com debounce de 150 ms e no máximo 20 resultados). A escolha vira um chip de ficheiro (o mesmo formato de `fileToPart`).
+- **Aceite quando:** o protocolo tem `mentionQuery`/`mentionResults`, a navegação é por teclado, e as gates passam.
+
+### T13 Lista de tarefas (todo) ao vivo
+- Mostra a lista de todo do agente acima do input: eventos `todo.updated` (confirma o nome em `types.gen.d.ts`), ou `session.todo` ao ressincronizar. Estados: pendente, em curso, feito. Colapsável.
+- **Aceite quando:** a conversão do todo está em `src/core/` com testes e as gates passam.
+
+### T14 Modos de permissão
+- Um seletor de modo, como no Claude Code: **Perguntar** (hoje), **Aceitar edições** (responde `always` às permissões `edit` desta sessão automaticamente), **Plan** (agente `plan`). `Shift+Tab` no input muda de modo.
+- `bash` nunca é aprovado automaticamente.
+- **Aceite quando:** a decisão `autoReply(mode, permissionType)` está em `src/core/` com testes e as gates passam.
+
+### T15 Contexto e custo
+- No cabeçalho: tokens da última resposta (input + cache) contra o limite de contexto do modelo (de `config.providers`), em percentagem, e o custo acumulado da sessão.
+- A partir de 80% aparece um aviso com um botão para `/compact`.
+- **Aceite quando:** o cálculo está em `src/core/` com testes e as gates passam.
+
+### T16 Subagents visíveis
+- Uma tool `task` mostra um bloco colapsável com a sessão filha (`session.children`): título, estado e as tools usadas.
+- **Aceite quando:** as gates passam e o orquestrador confirma no e2e com um prompt que use a tool `task`.
+
+### T17 Checkpoints
+- Cada mensagem do utilizador tem a ação "Voltar a este ponto" (`session.revert` com `messageID`, com confirmação). Depois de voltar, aparece "Refazer" (`session.unrevert`).
+- **Aceite quando:** o protocolo está atualizado dos dois lados e as gates passam.
+
+### T18 Fila de mensagens e teclas
+- Com o agente ocupado, Enter põe a mensagem em fila (visível, removível), e esta é enviada quando o estado passa a `idle`. `Esc` no input pára o agente. `↑` com o input vazio recupera a última mensagem.
+- **Aceite quando:** a lógica da fila está em `src/core/` com testes e as gates passam.
+
+## Fase 3: paridade com o Copilot
+
+### T20 Revisão de alterações (working set)
+- Uma secção "Alterações" lista os ficheiros mudados pela sessão (`session.diff`), com `+`/`-`. Cada ficheiro tem:
+  - **Ver diff:** `vscode.diff` entre o conteúdo antes (documento virtual com esquema `opencode-before:`) e o ficheiro atual;
+  - **Manter:** tira-o da lista;
+  - **Desfazer:** repõe o conteúdo antes, com confirmação.
+- **Aceite quando:** o provider do documento virtual e a lógica da lista estão implementados, há testes do modelo da lista em `src/core/`, e as gates passam.
+
+### T21 Contexto implícito
+- Como no Copilot: o ficheiro ativo aparece como chip sugerido (esbatido), que se ativa com um clique. A seleção ativa substitui-o. Uma definição `opencodeChat.implicitContext` (true por defeito) liga e desliga.
+- **Aceite quando:** as gates passam.
+
+### T22 Inline chat (Ctrl+I)
+- `Ctrl+I` no editor abre um `InputBox` e envia "<instrução>" com a seleção (ou o ficheiro) como contexto, com o agente `build`. No fim, abre o diff do ficheiro (reutiliza T20).
+- **Aceite quando:** o comando e a tecla estão registados e as gates passam.
+
+### T23 Code actions
+- Um `CodeActionProvider` para diagnósticos: "Corrigir com OpenCode" envia a mensagem do erro, o ficheiro e as linhas. Para a seleção: "Explicar com OpenCode".
+- **Aceite quando:** as gates passam.
+
+### T24 Ações nos blocos de código
+- Cada bloco de código tem: **Copiar** (já existe), **Inserir no cursor**, **Aplicar ao ficheiro** (se o bloco tiver um caminho na linha de cima ou na info string, abre o diff antes de gravar) e **Correr no terminal** (só `bash`, `sh`, `powershell`, `ps1`, `cmd`; pede confirmação).
+- **Aceite quando:** as mensagens estão no protocolo e as gates passam.
+
+### T25 Mensagem de commit
+- Um botão na vista Source Control (`scm/title`) gera a mensagem de commit a partir de `git diff --cached` (ou do diff total, se não houver nada em stage), com o modelo `gateway/trivial`, numa sessão temporária que depois é apagada. O resultado vai para a caixa de input do repositório (API `vscode.git`).
+- **Aceite quando:** as gates passam.
+
+### T26 Modelos dinâmicos e barra de estado
+- O seletor de modelos passa a usar `config.providers` (os providers configurados no OpenCode). A lista `opencodeChat.models` só filtra e ordena.
+- Barra de estado: estado do servidor e modelo ativo; um clique foca o chat.
+- **Aceite quando:** as gates passam.
+
+## Fase 4: qualidade e entrega
+
+### T30 Teste de integração no VS Code real
+- `@vscode/test-electron` (dev dependency) com `test/integration/`: abre a fixture, ativa a extensão, confirma os comandos registados e que o servidor arranca, e envia um prompt com `gateway/muse-ember` através de um comando de teste interno.
+- **Aceite quando:** `npm run test:integration` passa. O orquestrador corre-o.
+
+### T31 Revisão final e entrega
+- Um worker revisor percorre o diff desde o baseline (`f9cc8a6`) contra o `AGENTS.md` e regista os problemas em `harness/runs/T31.md`. Os problemas aceites viram tarefas de correção.
+- Versão `0.3.0`, README atualizado e `npm run package`.
+
+## Ordem e dependências
+
+`T01 → T02 → (T03, T04, T05) → T06 → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
+
+Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
