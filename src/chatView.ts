@@ -4,6 +4,13 @@ import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
 import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
 import { PendingUserMessageIDs } from "./core/checkpoints"
+import {
+  commandPreview,
+  isShellLanguage,
+  prepareRunInTerminal,
+  TERMINAL_NAME,
+  usableCodeText,
+} from "./core/codeBlocks"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { ImplicitContextTracker } from "./core/implicitContext"
 import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
@@ -121,6 +128,21 @@ export class ChatViewProvider
    * dizer "ainda não calculado" — ver `resolveBefore`.
    */
   private readonly beforeByKey = new Map<string, string | undefined>()
+  /**
+   * Conteúdo proposto pelo "Aplicar ao ficheiro" (T24), por ficheiro
+   * (chave de `fileChangeKey` do caminho absoluto): é o que serve o
+   * documento virtual `opencode-apply:` do lado direito do diff que se
+   * mostra antes de gravar — o mesmo padrão do `opencode-before:` do
+   * T20, servido por este provider. Fica guardado depois de aplicar ou
+   * cancelar, para um diff já aberto continuar a mostrar o proposto tal
+   * como foi confirmado; o próximo "Aplicar" ao mesmo ficheiro
+   * substitui-o.
+   */
+  private readonly proposedByKey = new Map<string, string>()
+  /** Um "Aplicar ao ficheiro" com diff/confirmação em curso: um segundo clique não abre outro diff por cima. */
+  private applyingCodeBlock = false
+  /** Um "Correr no terminal" à espera de confirmação: outro clique não manda o texto outra vez para o terminal. */
+  private confirmingTerminalRun = false
   /** Avisos de mudança dos documentos virtuais `opencode-before:`/`opencode-patch:` (T20). */
   private readonly beforeEmitter = new vscode.EventEmitter<vscode.Uri>()
   readonly onDidChange = this.beforeEmitter.event.bind(this.beforeEmitter)
@@ -671,6 +693,12 @@ export class ChatViewProvider
         return this.openFile(msg.path, msg.startLine, msg.endLine)
       case "openExternal":
         return this.openExternal(msg.url)
+      case "insertCodeBlock":
+        return this.insertCodeBlock(msg.text)
+      case "applyCodeBlock":
+        return this.applyCodeBlock(msg.file, msg.text)
+      case "runCodeBlock":
+        return this.runCodeBlock(msg.language, msg.text)
     }
   }
 
@@ -1623,6 +1651,17 @@ export class ChatViewProvider
   }
 
   /**
+   * URI do documento virtual com o conteúdo proposto por um "Aplicar
+   * ao ficheiro" (T24): o irmão do `opencode-before:` do T20 — mesmo
+   * provider, mesmo emissor de alterações — para o lado direito do
+   * diff que se mostra antes de gravar. `file` é o caminho absoluto;
+   * o conteúdo vem de `proposedByKey`.
+   */
+  private applyUriFor(file: string): vscode.Uri {
+    return vscode.Uri.parse(`opencode-apply:///proposto?file=${encodeURIComponent(file)}`)
+  }
+
+  /**
    * Conteúdo dos documentos virtuais abertos: em `opencode-before:` o
    * "antes" reconstruído (cache de `resolveBefore`, populada antes de abrir
    * o diff) e em `opencode-patch:` o patch cru do servidor, para quando o
@@ -1642,6 +1681,12 @@ export class ChatViewProvider
       if (change.patches.length === 0) return change.before
       const before = await this.resolveBefore(change)
       return before ?? change.patches.join("\n")
+    }
+    if (uri.scheme === "opencode-apply") {
+      // Conteúdo proposto pelo "Aplicar ao ficheiro" (T24) guardado em
+      // `proposedByKey`; sem proposta conhecida, o lado direito do diff
+      // fica vazio em vez de rebentar com um URI antigo.
+      return this.proposedByKey.get(fileChangeKey(file)) ?? ""
     }
     if (uri.scheme === "opencode-patch") {
       return this.changes.get(file)?.patches.join("\n") ?? ""
@@ -1853,6 +1898,241 @@ export class ChatViewProvider
     if (this.changes.forget(file)) this.postFileChanges()
     this.fireBeforeChange(fresh.file)
     this.output.appendLine(`[chat] alteração desfeita: ${fresh.file}`)
+  }
+
+  // ---------- Blocos de código (T24) ----------
+
+  /** Fotografia de um ficheiro para o "Aplicar": existe/não existe e o texto; `undefined` se existir mas não der para ler. */
+  private async fileSnapshot(
+    target: vscode.Uri,
+  ): Promise<{ exists: boolean; text: string } | undefined> {
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      return { exists: false, text: "" }
+    }
+    try {
+      return { exists: true, text: new TextDecoder().decode(await vscode.workspace.fs.readFile(target)) }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * "Inserir no cursor" (T24): o código do bloco tal como está
+   * desenhado, a substituir a seleção (ou a entrar no cursor) do editor
+   * activo, com um único `edit` — um desfazer no editor tira-o todo.
+   * Sem editor activo, ou com o bloco vazio, avisa no chat e não toca
+   * em nada. Não há guarda de caminho: é o editor que já está aberto e
+   * o utilizador pediu o texto ali, seja num ficheiro ou num documento
+   * novo.
+   */
+  private async insertCodeBlock(text: string): Promise<void> {
+    const code = usableCodeText(text)
+    if (!code) {
+      this.post({ type: "error", message: "O bloco de código está vazio." })
+      return
+    }
+    const editor = vscode.window.activeTextEditor
+    if (!editor) {
+      this.post({ type: "error", message: "Abre um ficheiro no editor para inserir o código." })
+      return
+    }
+    const inserted = await editor.edit((builder) => {
+      builder.replace(editor.selection, code)
+    })
+    if (!inserted) {
+      this.post({ type: "error", message: "Não foi possível inserir o código no editor." })
+    }
+  }
+
+  /**
+   * "Aplicar ao ficheiro" (T24): escreve o código do bloco num ficheiro
+   * do workspace — mas só depois de mostrar o diff e de o utilizador
+   * confirmar nele. O caminho candidato do webview (info string ou
+   * linha de cima) passa pela mesma guarda `isInsideFolders` do
+   * `openFile`/`resolveChangeUri`; o lado esquerdo do diff é o ficheiro
+   * actual e o direito o documento virtual `opencode-apply:` com o
+   * código proposto (o mesmo padrão do `opencode-before:` do T20), e a
+   * confirmação é modal, com o diff já aberto por baixo. Cancelar não
+   * escreve nada. Um documento com alterações por guardar do mesmo
+   * ficheiro trava a acção à partida (o diff é contra o disco e a
+   * escrita perderia o que está no editor sem guardar), e se o
+   * ficheiro mudar entre o diff e a confirmação também não se escreve:
+   * o utilizador confirmou um diff que já não é o do ficheiro. Com
+   * tudo confirmado, a pasta do ficheiro é criada se faltar (um caminho
+   * novo) e o código é escrito tal como está no bloco.
+   */
+  private async applyCodeBlock(file: string, text: string): Promise<void> {
+    if (this.applyingCodeBlock) return
+    this.applyingCodeBlock = true
+    try {
+      const code = usableCodeText(text)
+      if (!code) {
+        this.post({ type: "error", message: "O bloco de código está vazio." })
+        return
+      }
+      const hint = typeof file === "string" ? file.trim() : ""
+      if (!hint) {
+        this.post({ type: "error", message: "Este bloco não tem um caminho de ficheiro." })
+        return
+      }
+      const target = this.resolveChangeUri(hint)
+      if (!target) return
+      const sameFsPath = (a: string, b: string): boolean =>
+        process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
+      const dirty = vscode.workspace.textDocuments.some(
+        (doc) => doc.uri.scheme === "file" && sameFsPath(doc.uri.fsPath, target.fsPath) && doc.isDirty,
+      )
+      if (dirty) {
+        this.post({
+          type: "error",
+          message: `Há alterações não guardadas em "${hint}": guarda o ficheiro primeiro.`,
+        })
+        return
+      }
+      const snapshot = await this.fileSnapshot(target)
+      if (!snapshot) {
+        this.post({ type: "error", message: `Não foi possível ler "${hint}".` })
+        return
+      }
+      if (snapshot.exists && snapshot.text === code) {
+        this.post({ type: "error", message: "O ficheiro já tem este conteúdo." })
+        return
+      }
+      // O proposto entra no documento virtual ANTES de abrir o diff:
+      // é esse documento, servido pelo provider, o lado direito.
+      this.proposedByKey.set(fileChangeKey(target.fsPath), code)
+      this.beforeEmitter.fire(this.applyUriFor(target.fsPath))
+      const label = `${path.basename(target.fsPath)} (proposto)`
+      await vscode.commands.executeCommand("vscode.diff", target, this.applyUriFor(target.fsPath), label)
+      const confirmed = await vscode.window.showWarningMessage(
+        snapshot.exists
+          ? `Aplicar as alterações a "${hint}"? O conteúdo actual do ficheiro será substituído.`
+          : `Criar o ficheiro "${hint}" com este código?`,
+        { modal: true },
+        "Aplicar",
+      )
+      if (confirmed !== "Aplicar") {
+        this.output.appendLine(`[chat] aplicar ao ficheiro cancelado: ${hint} (nada foi escrito)`)
+        return
+      }
+      // Depois da confirmação volta a resolver o caminho (a guarda de
+      // workspace não envelhece) e a fotografar o ficheiro: se ele
+      // mudou desde o diff mostrado, nada se escreve.
+      const freshTarget = this.resolveChangeUri(hint)
+      if (!freshTarget || freshTarget.fsPath !== target.fsPath) return
+      const fresh = await this.fileSnapshot(freshTarget)
+      if (!fresh) {
+        this.post({ type: "error", message: `Não foi possível ler "${hint}".` })
+        return
+      }
+      if (fresh.exists !== snapshot.exists || fresh.text !== snapshot.text) {
+        this.post({
+          type: "error",
+          message: "O ficheiro mudou desde que o diff foi mostrado; nada foi aplicado.",
+        })
+        return
+      }
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(freshTarget.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(freshTarget, new TextEncoder().encode(code))
+      this.output.appendLine(`[chat] código aplicado a: ${freshTarget.fsPath}`)
+      void vscode.window.showInformationMessage(`Código aplicado a "${hint}".`)
+    } finally {
+      this.applyingCodeBlock = false
+    }
+  }
+
+  /**
+   * Terminal do "Correr no terminal" (T24): o que já existir com o nome
+   * "OpenCode", ou um novo com esse nome na primeira pasta do workspace.
+   * Nunca um terminal alheio do utilizador, para o comando não cair
+   * num sítio inesperado.
+   */
+  private openCodeTerminal(): vscode.Terminal {
+    const existing = vscode.window.terminals.find((t) => t.name === TERMINAL_NAME)
+    if (existing) return existing
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    return folder
+      ? vscode.window.createTerminal({ name: TERMINAL_NAME, cwd: folder.uri })
+      : vscode.window.createTerminal({ name: TERMINAL_NAME })
+  }
+
+  /**
+   * "Correr no terminal" (T24): só blocos `bash`/`sh`/`powershell`/
+   * `ps1`/`cmd` (revalidado aqui pelo núcleo, o webview pode dizer o
+   * que quiser). O texto vai para o terminal "OpenCode" SEM executar
+   * (`sendText` com `addNewLine=false`) e só é executado — com a nova
+   * linha a seguir — depois de uma confirmação modal que mostra o
+   * comando. Numa linha só, o comando fica escrito no terminal à
+   * vista e cancelar deixa-o por executar, onde o utilizador pode
+   * apagá-lo ou corrê-lo à mão. Com várias linhas, a confirmação vem
+   * antes de qualquer envio: os newlines internos executariam as
+   * linhas do meio assim que o texto fosse enviado, e cancelar não
+   * envia nada. Nada disto corre automaticamente: sem clique e sem
+   * confirmação, não há execução nenhuma.
+   */
+  private async runCodeBlock(language: string, text: string): Promise<void> {
+    if (this.confirmingTerminalRun) return
+    const code = usableCodeText(text)
+    if (!code) {
+      this.post({ type: "error", message: "O bloco de código está vazio." })
+      return
+    }
+    if (!isShellLanguage(language) || !prepareRunInTerminal(language, code)) {
+      this.post({
+        type: "error",
+        message: "Correr no terminal só está disponível para blocos bash, sh, powershell, ps1 e cmd.",
+      })
+      return
+    }
+    this.confirmingTerminalRun = true
+    try {
+      // Confirmação modal que mostra o comando: o único sítio onde a
+      // execução é autorizada. Nos dois caminhos abaixo, o `sendText`
+      // com nova linha (o que executa) só vem depois dela devolver
+      // "Correr".
+      const confirmRun = async (): Promise<boolean> =>
+        (await vscode.window.showWarningMessage(
+          `Correr este comando no terminal "${TERMINAL_NAME}"?`,
+          { modal: true, detail: commandPreview(code) },
+          "Correr",
+        )) === "Correr"
+      if (code.includes("\n")) {
+        // Várias linhas: os newlines internos executariam as linhas do
+        // meio assim que o texto fosse enviado — a confirmação vem
+        // antes de qualquer `sendText` e cancelar não envia nada.
+        if (!(await confirmRun())) {
+          this.output.appendLine("[chat] correr no terminal cancelado: nada foi enviado ao terminal")
+          return
+        }
+        const terminal = this.openCodeTerminal()
+        terminal.show()
+        terminal.sendText(code, false)
+        terminal.sendText("", true)
+      } else {
+        // Uma linha: o texto é enviado SEM executar e fica escrito no
+        // terminal à vista, enquanto a confirmação está aberta.
+        const terminal = this.openCodeTerminal()
+        terminal.show()
+        terminal.sendText(code, false)
+        if (!(await confirmRun())) {
+          this.output.appendLine(
+            "[chat] correr no terminal cancelado: o comando ficou por executar no terminal",
+          )
+          return
+        }
+        // Só aqui, depois da confirmação, o texto já escrito é executado.
+        terminal.sendText("", true)
+      }
+      this.output.appendLine("[chat] comando corrido no terminal após confirmação")
+    } finally {
+      this.confirmingTerminalRun = false
+    }
   }
 
   private async openFile(raw: string, startLine?: number, endLine?: number): Promise<void> {

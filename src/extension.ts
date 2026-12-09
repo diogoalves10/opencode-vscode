@@ -40,8 +40,12 @@ export function activate(context: vscode.ExtensionContext): void {
     // esquerdo do "Ver diff" (`opencode-before:`) lê o antes reconstruído do
     // patch que o ChatViewProvider guarda no working set, e `opencode-patch:`
     // serve o patch cru quando o ficheiro já mudou depois do agente.
+    // `opencode-apply:` (T24) é o irmão destes para o "Aplicar ao ficheiro":
+    // o mesmo provider serve o código proposto como lado direito do diff
+    // que se mostra antes de gravar.
     vscode.workspace.registerTextDocumentContentProvider("opencode-before", provider),
     vscode.workspace.registerTextDocumentContentProvider("opencode-patch", provider),
+    vscode.workspace.registerTextDocumentContentProvider("opencode-apply", provider),
     vscode.commands.registerCommand("opencodeChat.newSession", () => provider.newSession()),
     vscode.commands.registerCommand("opencodeChat.showSessions", () => provider.showSessions()),
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),

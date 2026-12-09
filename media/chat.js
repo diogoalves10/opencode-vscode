@@ -245,6 +245,105 @@
     return s
   }
 
+  // ---------- acções dos blocos de código (T24) ----------
+  // Duplica src/core/codeBlocks.ts (JS puro sem imports): decide que
+  // botões cada bloco mostra — "Aplicar ao ficheiro" só com caminho na
+  // info string ou na linha de cima, "Correr no terminal" só em
+  // bash/sh/powershell/ps1/cmd. A extensão volta a validar tudo.
+  const SHELL_LANGUAGES = new Set(["bash", "sh", "powershell", "ps1", "cmd"])
+  function codeBlockExtensionOf(name) {
+    const base = name.slice(Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\")) + 1)
+    const dot = base.lastIndexOf(".")
+    if (dot < 0) return ""
+    const ext = base.slice(dot + 1)
+    return /^[A-Za-z][\w]{0,9}$/.test(ext) ? ext.toLowerCase() : ""
+  }
+  function codeBlockLanguage(info) {
+    const text = String(info || "").trim()
+    if (!text) return ""
+    const first = text.split(/\s+/)[0].replace(/^[`"'*]+|[`"'*:]+$/g, "").toLowerCase()
+    if (!first) return ""
+    if (first.includes("/") || first.includes("\\") || codeBlockExtensionOf(first)) {
+      return codeBlockExtensionOf(first) || first
+    }
+    return first
+  }
+  function cleanCodeCandidate(raw) {
+    let token = String(raw || "").trim()
+    if (!token) return null
+    const wrapped =
+      (token.startsWith("`") && token.endsWith("`") && token.length >= 2) ||
+      (token.startsWith("**") && token.endsWith("**") && token.length >= 4) ||
+      (token.startsWith("__") && token.endsWith("__") && token.length >= 4)
+    token = token.replace(/[.,;:!?)\]}]+$/, "")
+    token = token.replace(/^(?:\*\*|__)+/, "").replace(/(?:\*\*|__)+$/, "")
+    token = token.replace(/^[`"'@#>*+\-–—]+/, "").replace(/[`"']+$/, "")
+    token = token.replace(/[.,;:!?)\]}]+$/, "")
+    if (token.startsWith("title=")) token = token.slice("title=".length).replace(/^["']|["']$/g, "")
+    if (!token) return null
+    const hadLineSuffix = /#L\d/i.test(token) || /:\d+(?:-\d+)?(?::\d+)?$/.test(token)
+    if (!/^[A-Za-z]:\d+$/.test(token)) {
+      token = token.replace(/#L.*$/i, "").replace(/:\d+(?:-\d+)?(?::\d+)?$/, "")
+    }
+    return token ? { value: token, wrapped, hadLineSuffix } : null
+  }
+  function codeHasExtension(candidate) {
+    const base = candidate.slice(Math.max(candidate.lastIndexOf("/"), candidate.lastIndexOf("\\")) + 1)
+    const dot = base.lastIndexOf(".")
+    return dot > 0 && /^[A-Za-z][\w]{0,9}$/.test(base.slice(dot + 1))
+  }
+  function isCodePathCandidate(candidate, bareOk) {
+    if (!candidate || candidate.includes("://") || /\s/.test(candidate)) return false
+    if (candidate.startsWith("-")) return false
+    const sepCount = (candidate.match(/[/\\]/g) || []).length
+    if (sepCount > 0) {
+      const base = candidate.slice(Math.max(candidate.lastIndexOf("/"), candidate.lastIndexOf("\\")) + 1)
+      if (!base) return false
+      if (codeHasExtension(candidate)) return true
+      return (
+        sepCount >= 2 ||
+        candidate.startsWith("/") ||
+        candidate.startsWith("\\") ||
+        candidate.startsWith("./") ||
+        candidate.startsWith(".\\") ||
+        candidate.startsWith("../") ||
+        candidate.startsWith("..\\") ||
+        /^[A-Za-z]:[/\\]/.test(candidate)
+      )
+    }
+    return !!bareOk && codeHasExtension(candidate)
+  }
+  function filePathFromInfoString(info) {
+    const text = String(info || "").trim()
+    if (!text) return undefined
+    for (const raw of text.split(/\s+/)) {
+      const candidate = cleanCodeCandidate(raw)
+      if (candidate && isCodePathCandidate(candidate.value, true)) return candidate.value
+    }
+    return undefined
+  }
+  function filePathFromPrecedingLine(line) {
+    const text = String(line || "").trim()
+    if (!text) return undefined
+    const raws = text.split(/\s+/)
+    const loneLine = raws.length === 1
+    for (let i = raws.length - 1; i >= 0; i--) {
+      const candidate = cleanCodeCandidate(raws[i])
+      if (!candidate) continue
+      const bareOk = candidate.wrapped || candidate.hadLineSuffix || loneLine
+      if (isCodePathCandidate(candidate.value, bareOk)) return candidate.value
+    }
+    return undefined
+  }
+  function planCodeBlock(info, precedingLine) {
+    const language = codeBlockLanguage(info)
+    return {
+      language,
+      shell: SHELL_LANGUAGES.has(language),
+      file: filePathFromInfoString(info) || filePathFromPrecedingLine(precedingLine),
+    }
+  }
+
   function renderMarkdown(container, text) {
     const out = []
     const lines = text.split("\n")
@@ -263,18 +362,46 @@
     }
     while (i < lines.length) {
       const line = lines[i]
-      const fence = /^\s*```\s*([\w+#.-]*)\s*$/.exec(line)
+      const fence = /^\s*```\s*(.*?)\s*$/.exec(line)
       if (fence) {
         flushPara()
         flushList()
+        const info = fence[1] || ""
+        // A linha de cima da cerca (antes de i avançar) pode trazer o
+        // caminho para o "Aplicar ao ficheiro" (T24).
+        const prevLine = i > 0 ? lines[i - 1] : undefined
         const code = []
         i++
         while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i++])
         i++ // fecha a cerca (ou fim do texto em streaming)
+        const plan = planCodeBlock(info, prevLine)
+        const langLabel = info.trim() ? info.trim().split(/\s+/)[0] : "código"
+        const langAttr = esc(plan.language)
+        let actions =
+          '<button type="button" class="code-action copy" data-action="copy">Copiar</button>' +
+          '<button type="button" class="code-action" data-action="insertCodeBlock" data-language="' +
+          langAttr +
+          '">Inserir no cursor</button>'
+        if (plan.file) {
+          actions +=
+            '<button type="button" class="code-action" data-action="applyCodeBlock" data-language="' +
+            langAttr +
+            '" data-file="' +
+            esc(plan.file) +
+            '">Aplicar ao ficheiro</button>'
+        }
+        if (plan.shell) {
+          actions +=
+            '<button type="button" class="code-action" data-action="runCodeBlock" data-language="' +
+            langAttr +
+            '">Correr no terminal</button>'
+        }
         out.push(
           '<div class="codeblock"><div class="codehead"><span class="lang">' +
-            esc(fence[1] || "código") +
-            '</span><button type="button" class="copy">Copiar</button></div><pre><code>' +
+            esc(langLabel) +
+            '</span><span class="code-actions">' +
+            actions +
+            "</span></div><pre><code>" +
             esc(code.join("\n")) +
             "</code></pre></div>",
         )
@@ -1306,16 +1433,33 @@
       postOpenFile(fileRef.dataset.path || fileRef.textContent || "")
       return
     }
-    const btn = closest("button.copy")
+    const btn = closest("button.code-action")
     if (!btn) return
     const code = btn.closest(".codeblock")?.querySelector("code")
     if (!code) return
-    const done = () => {
-      btn.textContent = "Copiado"
-      setTimeout(() => (btn.textContent = "Copiar"), 1200)
+    const text = code.textContent || ""
+    const action = btn.dataset.action || ""
+    if (action === "copy") {
+      const done = () => {
+        btn.textContent = "Copiado"
+        setTimeout(() => (btn.textContent = "Copiar"), 1200)
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, () => {})
+      }
+      return
     }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(code.textContent).then(done, () => {})
+    if (action === "insertCodeBlock") {
+      post({ type: "insertCodeBlock", text, language: btn.dataset.language || "" })
+    } else if (action === "applyCodeBlock") {
+      post({
+        type: "applyCodeBlock",
+        text,
+        language: btn.dataset.language || "",
+        file: btn.dataset.file || "",
+      })
+    } else if (action === "runCodeBlock") {
+      post({ type: "runCodeBlock", text, language: btn.dataset.language || "" })
     }
   })
 
