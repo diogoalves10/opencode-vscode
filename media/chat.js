@@ -1,0 +1,509 @@
+// Webview do chat OpenCode. JS puro, sem dependências.
+(function () {
+  "use strict"
+  const vscode = acquireVsCodeApi()
+  const saved = vscode.getState() || {}
+
+  const S = {
+    models: [],
+    model: saved.model || "",
+    agent: saved.agent || "",
+    busy: false,
+    parts: new Map(), // partID -> { part, el }
+    blocks: new Map(), // messageID -> elemento do bloco
+    permissions: new Map(), // permissionID -> elemento
+    dirty: new Set(),
+    raf: 0,
+  }
+
+  // ---------- helpers ----------
+  function h(tag, cls, text) {
+    const e = document.createElement(tag)
+    if (cls) e.className = cls
+    if (text != null) e.textContent = text
+    return e
+  }
+  function post(msg) {
+    vscode.postMessage(msg)
+  }
+  function saveState() {
+    vscode.setState({ model: S.model, agent: S.agent })
+  }
+  function fmtNum(n) {
+    return typeof n === "number" ? n.toLocaleString("pt-PT") : null
+  }
+  function esc(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+  }
+
+  // ---------- markdown seguro ----------
+  function inline(raw) {
+    let s = esc(raw)
+    const codes = []
+    s = s.replace(/`([^`\n]+)`/g, (_, c) => {
+      codes.push(c)
+      return "\u0000" + (codes.length - 1) + "\u0000"
+    })
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>")
+    s = s.replace(/https?:\/\/[^\s<]+/g, (u) => '<span class="link">' + u + "</span>")
+    s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + codes[+i] + "</code>")
+    return s
+  }
+
+  function renderMarkdown(container, text) {
+    const out = []
+    const lines = text.split("\n")
+    let i = 0
+    let para = []
+    let list = null // { tag, items }
+    const flushPara = () => {
+      if (para.length) out.push("<p>" + inline(para.join("\n")).replace(/\n/g, "<br>") + "</p>")
+      para = []
+    }
+    const flushList = () => {
+      if (list) {
+        out.push("<" + list.tag + ">" + list.items.map((x) => "<li>" + inline(x) + "</li>").join("") + "</" + list.tag + ">")
+      }
+      list = null
+    }
+    while (i < lines.length) {
+      const line = lines[i]
+      const fence = /^\s*```\s*([\w+#.-]*)\s*$/.exec(line)
+      if (fence) {
+        flushPara()
+        flushList()
+        const code = []
+        i++
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i++])
+        i++ // fecha a cerca (ou fim do texto em streaming)
+        out.push(
+          '<div class="codeblock"><div class="codehead"><span class="lang">' +
+            esc(fence[1] || "código") +
+            '</span><button type="button" class="copy">Copiar</button></div><pre><code>' +
+            esc(code.join("\n")) +
+            "</code></pre></div>",
+        )
+        continue
+      }
+      const hd = /^(#{1,3})\s+(.*)$/.exec(line)
+      const ul = /^\s*[-*+]\s+(.*)$/.exec(line)
+      const ol = /^\s*\d+[.)]\s+(.*)$/.exec(line)
+      if (hd) {
+        flushPara()
+        flushList()
+        out.push("<h" + (hd[1].length + 2) + ">" + inline(hd[2]) + "</h" + (hd[1].length + 2) + ">")
+      } else if (ul || ol) {
+        flushPara()
+        const tag = ul ? "ul" : "ol"
+        if (list && list.tag !== tag) flushList()
+        if (!list) list = { tag, items: [] }
+        list.items.push((ul || ol)[1])
+      } else if (!line.trim()) {
+        flushPara()
+        flushList()
+      } else {
+        flushList()
+        para.push(line)
+      }
+      i++
+    }
+    flushPara()
+    flushList()
+    container.innerHTML = out.join("") // conteúdo já escapado
+  }
+
+  // ---------- DOM base ----------
+  const app = document.getElementById("app")
+  app.textContent = ""
+
+  const header = h("div", "header")
+  const dot = h("span", "dot starting")
+  const statusText = h("span", "status-text", "A iniciar…")
+  const statusWrap = h("div", "status")
+  statusWrap.append(dot, statusText)
+  const modelSel = h("select", "model")
+  modelSel.title = "Modelo"
+  modelSel.setAttribute("aria-label", "Modelo")
+  const agentWrap = h("div", "agents")
+  const agentBtns = {}
+  for (const [id, label] of [["build", "Build"], ["plan", "Plan"]]) {
+    const b = h("button", "agent-btn", label)
+    b.type = "button"
+    b.addEventListener("click", () => setAgent(id))
+    agentBtns[id] = b
+    agentWrap.append(b)
+  }
+  const newBtn = h("button", "icon-btn", "Nova")
+  newBtn.type = "button"
+  newBtn.title = "Nova sessão"
+  newBtn.addEventListener("click", () => post({ type: "newSession" }))
+  header.append(statusWrap, modelSel, agentWrap, newBtn)
+
+  const list = h("div", "messages")
+  list.setAttribute("role", "log")
+  const chipsRow = h("div", "chips hidden")
+  const footer = h("div", "footer")
+  const input = h("textarea", "input")
+  input.rows = 2
+  input.placeholder = "Escreve uma mensagem… (Enter envia, Shift+Enter nova linha)"
+  input.setAttribute("aria-label", "Mensagem")
+  const sendBtn = h("button", "send", "Enviar")
+  sendBtn.type = "button"
+  footer.append(input, sendBtn)
+  app.append(header, list, chipsRow, footer)
+
+  // ---------- estado UI ----------
+  function setAgent(a) {
+    S.agent = a
+    for (const k in agentBtns) {
+      const on = k === a
+      agentBtns[k].classList.toggle("active", on)
+      agentBtns[k].setAttribute("aria-pressed", String(on))
+    }
+    saveState()
+  }
+  modelSel.addEventListener("change", () => {
+    S.model = modelSel.value
+    saveState()
+  })
+
+  function updateSend() {
+    if (S.busy) {
+      sendBtn.textContent = "Parar"
+      sendBtn.classList.add("stop")
+      sendBtn.disabled = false
+    } else {
+      sendBtn.textContent = "Enviar"
+      sendBtn.classList.remove("stop")
+      sendBtn.disabled = !input.value.trim()
+    }
+  }
+  function send() {
+    const text = input.value.trim()
+    if (!text || S.busy) return
+    post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
+    input.value = ""
+    autosize()
+    updateSend()
+  }
+  function autosize() {
+    input.style.height = "auto"
+    input.style.height = Math.min(input.scrollHeight, 160) + "px"
+  }
+  sendBtn.addEventListener("click", () => (S.busy ? post({ type: "abort" }) : send()))
+  input.addEventListener("input", () => {
+    autosize()
+    updateSend()
+  })
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      send()
+    }
+  })
+
+  function setStatus(state, message) {
+    const labels = { starting: "A iniciar…", ready: "Pronto", busy: "A trabalhar…", idle: "Pronto" }
+    dot.className = "dot " + state
+    statusText.textContent = state === "error" ? message || "Erro" : labels[state] || state
+    S.busy = state === "busy"
+    updateSend()
+  }
+
+  // ---------- scroll ----------
+  function nearBottom() {
+    return list.scrollHeight - list.scrollTop - list.clientHeight < 60
+  }
+  function scrollEnd() {
+    list.scrollTop = list.scrollHeight
+  }
+  function withScroll(fn) {
+    const stick = nearBottom()
+    fn()
+    if (stick) scrollEnd()
+  }
+
+  // ---------- chips ----------
+  function renderChips(chips, target) {
+    target.textContent = ""
+    for (const c of chips) {
+      const p = h("span", "chip " + c.kind)
+      p.append(h("span", "chip-label", c.label))
+      if (target === chipsRow) {
+        const x = h("button", "chip-x", "×")
+        x.type = "button"
+        x.title = "Remover"
+        x.setAttribute("aria-label", "Remover " + c.label)
+        x.addEventListener("click", () => post({ type: "removeChip", id: c.id }))
+        p.append(x)
+      }
+      target.append(p)
+    }
+  }
+
+  // ---------- mensagens ----------
+  function userMessage(m) {
+    withScroll(() => {
+      const box = h("div", "msg user")
+      box.append(h("div", "text", m.text))
+      if (m.chips && m.chips.length) {
+        const row = h("div", "chips inline")
+        renderChips(m.chips, row)
+        box.append(row)
+      }
+      list.append(box)
+    })
+  }
+
+  function blockFor(messageID) {
+    let b = S.blocks.get(messageID)
+    if (!b) {
+      b = h("div", "msg assistant")
+      S.blocks.set(messageID, b)
+      list.append(b)
+    }
+    return b
+  }
+
+  const FILE_RE = /[\w@.~\-]*[\/\\][\w@.~\-\/\\]*\.\w{1,8}|[\w@.\-]+\.\w{1,8}/
+  function fileFrom(s) {
+    if (!s) return null
+    const m = FILE_RE.exec(s)
+    return m ? m[0] : null
+  }
+  function fileLink(path, label) {
+    const a = h("button", "file-link", label || path)
+    a.type = "button"
+    a.title = "Abrir " + path
+    a.addEventListener("click", () => post({ type: "openFile", path }))
+    return a
+  }
+
+  function renderPart(entry) {
+    const p = entry.part
+    const el = entry.el
+    switch (p.type) {
+      case "text":
+        renderMarkdown(el, p.text || "")
+        break
+      case "reasoning": {
+        let body = el.querySelector(".reason-body")
+        if (!body) {
+          el.textContent = ""
+          const d = h("details", "reasoning")
+          d.append(h("summary", null, "A pensar…"))
+          body = h("div", "reason-body")
+          d.append(body)
+          el.append(d)
+        }
+        body.textContent = p.text || ""
+        break
+      }
+      case "tool": {
+        const open = el.querySelector("details")?.open
+        el.textContent = ""
+        const head = h("div", "tool-head")
+        if (p.status === "running" || p.status === "pending") head.append(h("span", "spinner"))
+        head.append(h("span", "tool-name", p.tool))
+        const f = fileFrom(p.title)
+        if (p.title) head.append(f ? fileLink(f, p.title) : h("span", "tool-title", p.title))
+        head.append(h("span", "badge " + p.status, statusPt(p.status)))
+        el.append(head)
+        if (p.input || p.output) {
+          const d = h("details", "tool-body")
+          d.append(h("summary", null, "Detalhes"))
+          if (p.input) {
+            d.append(h("div", "label", "Entrada"), h("pre", null, p.input))
+          }
+          if (p.output) {
+            d.append(h("div", "label", p.status === "error" ? "Erro" : "Saída"), h("pre", p.status === "error" ? "err" : null, p.output))
+          }
+          if (open) d.open = true
+          el.append(d)
+        }
+        break
+      }
+      case "patch": {
+        el.textContent = ""
+        el.append(h("div", "label", "Ficheiros alterados:"))
+        const ul = h("ul", "files")
+        for (const f of p.files || []) {
+          const li = h("li")
+          li.append(fileLink(f))
+          ul.append(li)
+        }
+        el.append(ul)
+        break
+      }
+      case "step-finish": {
+        const bits = []
+        if (typeof p.cost === "number") bits.push("custo $" + p.cost.toFixed(4))
+        const t = p.tokens
+        if (t) {
+          if (fmtNum(t.input) != null) bits.push("in " + fmtNum(t.input))
+          if (fmtNum(t.output) != null) bits.push("out " + fmtNum(t.output))
+          if (fmtNum(t.cacheRead) != null) bits.push("cache " + fmtNum(t.cacheRead))
+        }
+        el.textContent = bits.join(" · ")
+        el.classList.toggle("hidden", !bits.length)
+        break
+      }
+    }
+  }
+  function statusPt(s) {
+    return { pending: "pendente", running: "a correr", completed: "concluído", error: "erro" }[s] || s
+  }
+
+  function partClass(t) {
+    return "part " + t.replace("-", "_")
+  }
+
+  function upsertPart(part) {
+    let e = S.parts.get(part.id)
+    if (!e) {
+      e = { part, el: h("div", partClass(part.type)) }
+      S.parts.set(part.id, e)
+      withScroll(() => blockFor(part.messageID).append(e.el))
+    } else {
+      e.part = part
+    }
+    markDirty(part.id)
+  }
+
+  function deltaPart(m) {
+    let e = S.parts.get(m.partID)
+    if (!e) {
+      upsertPart({ id: m.partID, messageID: m.messageID, type: m.partType, text: "" })
+      e = S.parts.get(m.partID)
+    }
+    e.part.text = (e.part.text || "") + m.delta
+    markDirty(m.partID)
+  }
+
+  function markDirty(id) {
+    S.dirty.add(id)
+    if (!S.raf) S.raf = requestAnimationFrame(flush)
+  }
+  function flush() {
+    S.raf = 0
+    const ids = Array.from(S.dirty)
+    S.dirty.clear()
+    withScroll(() => {
+      for (const id of ids) {
+        const e = S.parts.get(id)
+        if (e) renderPart(e)
+      }
+    })
+  }
+
+  // ---------- permissões ----------
+  function addPermission(r) {
+    if (S.permissions.has(r.id)) return
+    withScroll(() => {
+      const card = h("div", "permission")
+      card.setAttribute("role", "alertdialog")
+      card.append(h("div", "perm-title", r.title))
+      card.append(h("div", "perm-type", "Tipo: " + r.type))
+      if (r.detail) card.append(h("pre", null, r.detail))
+      const row = h("div", "perm-actions")
+      for (const [resp, label, cls] of [
+        ["once", "Permitir uma vez", "primary"],
+        ["always", "Permitir sempre", "secondary"],
+        ["reject", "Rejeitar", "danger"],
+      ]) {
+        const b = h("button", "btn " + cls, label)
+        b.type = "button"
+        b.addEventListener("click", () => {
+          for (const x of row.querySelectorAll("button")) x.disabled = true
+          post({ type: "permissionReply", permissionID: r.id, sessionID: r.sessionID, response: resp })
+        })
+        row.append(b)
+      }
+      card.append(row)
+      S.permissions.set(r.id, card)
+      list.append(card)
+    })
+  }
+
+  function notice(cls, text) {
+    withScroll(() => list.append(h("div", cls, text)))
+  }
+
+  // ---------- copiar código ----------
+  list.addEventListener("click", (ev) => {
+    const btn = ev.target.closest && ev.target.closest("button.copy")
+    if (!btn) return
+    const code = btn.closest(".codeblock")?.querySelector("code")
+    if (!code) return
+    const done = () => {
+      btn.textContent = "Copiado"
+      setTimeout(() => (btn.textContent = "Copiar"), 1200)
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(code.textContent).then(done, () => {})
+    }
+  })
+
+  // ---------- mensagens da extensão ----------
+  window.addEventListener("message", (ev) => {
+    const m = ev.data
+    if (!m || !m.type) return
+    switch (m.type) {
+      case "init": {
+        S.models = m.models || []
+        modelSel.textContent = ""
+        for (const o of S.models) {
+          const opt = h("option", null, o.label)
+          opt.value = o.modelID
+          modelSel.append(opt)
+        }
+        const has = (id) => S.models.some((o) => o.modelID === id)
+        S.model = has(S.model) ? S.model : m.defaultModelID
+        modelSel.value = S.model
+        setAgent(S.agent === "build" || S.agent === "plan" ? S.agent : m.defaultAgent)
+        break
+      }
+      case "status":
+        setStatus(m.state, m.message)
+        break
+      case "sessionReset":
+        list.textContent = ""
+        S.parts.clear()
+        S.blocks.clear()
+        S.permissions.clear()
+        S.dirty.clear()
+        list.append(h("div", "separator", "Nova sessão"))
+        break
+      case "userMessage":
+        userMessage(m)
+        break
+      case "partUpdate":
+        upsertPart(m.part)
+        break
+      case "partDelta":
+        deltaPart(m)
+        break
+      case "permission":
+        addPermission(m.request)
+        break
+      case "permissionResolved": {
+        const c = S.permissions.get(m.permissionID)
+        if (c) c.remove()
+        S.permissions.delete(m.permissionID)
+        break
+      }
+      case "chips":
+        renderChips(m.chips || [], chipsRow)
+        chipsRow.classList.toggle("hidden", !(m.chips && m.chips.length))
+        break
+      case "error":
+        notice("error-notice", m.message)
+        break
+    }
+  })
+
+  setAgent(S.agent || "build")
+  updateSend()
+  post({ type: "ready" })
+})()

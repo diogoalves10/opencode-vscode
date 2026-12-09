@@ -1,0 +1,409 @@
+import { randomBytes, randomUUID } from "node:crypto"
+import * as path from "node:path"
+import * as vscode from "vscode"
+import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
+import type { ChipWithPart } from "./context"
+import type { AgentName, FromWebview, ModelOption, ToWebview } from "./protocol"
+
+type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
+
+const DEFAULT_MODELS: ModelOption[] = [{ label: "executor · proxy", modelID: "gateway/executor" }]
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+  static readonly viewType = "opencodeChat.view"
+
+  private view: vscode.WebviewView | undefined
+  private webviewReady = false
+  private queue: ToWebview[] = []
+  private chips = new Map<string, ChipWithPart>()
+  private bridge: IOpencodeBridge | undefined
+  private sessionID: string | undefined
+  private connecting: Promise<void> | undefined
+  private messageSub: vscode.Disposable | undefined
+  private exitSub: vscode.Disposable | undefined
+  /** Incrementa a cada dispose/restart: um connect() antigo não pode atribuir estado. */
+  private generation = 0
+  private busy = false
+
+  constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly server: IOpencodeServer,
+    private readonly makeBridge: MakeBridge,
+    private readonly output: vscode.OutputChannel,
+  ) {
+    this.exitSub = server.onUnexpectedExit((detail) => {
+      this.output.appendLine(`[chat] servidor terminou: ${detail}`)
+      this.disposeBridge()
+      this.post({
+        type: "status",
+        state: "error",
+        message: "O servidor OpenCode terminou. Usa 'OpenCode: Reiniciar servidor'.",
+      })
+    })
+  }
+
+  resolveWebviewView(view: vscode.WebviewView): void {
+    const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, "media")
+    this.messageSub?.dispose()
+    this.view = view
+    this.webviewReady = false
+    view.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] }
+    view.webview.html = this.renderHtml(view.webview, mediaRoot)
+    this.messageSub = view.webview.onDidReceiveMessage((msg: FromWebview) => {
+      void this.onMessage(msg)
+    })
+    view.onDidDispose(() => {
+      if (this.view === view) {
+        this.view = undefined
+        this.webviewReady = false
+      }
+    })
+  }
+
+  // ---------- API pública para os comandos ----------
+
+  async addChip(item: ChipWithPart): Promise<void> {
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+    await vscode.commands.executeCommand("opencodeChat.view.focus")
+  }
+
+  async newSession(): Promise<void> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    if (!bridge) return
+    const old = this.sessionID
+    if (this.busy && old) {
+      try {
+        await bridge.abort(old)
+      } catch (err) {
+        this.output.appendLine(`[chat] abort falhou: ${errorMessage(err)}`)
+      }
+    }
+    const sid = await bridge.createSession()
+    if (this.bridge !== bridge) return
+    this.sessionID = sid
+    this.busy = false
+    this.post({ type: "sessionReset", sessionID: sid })
+    this.post({ type: "status", state: "ready" })
+  }
+
+  async restart(): Promise<void> {
+    // Espera por uma ligação em curso para não deixar estado antigo.
+    if (this.connecting) {
+      try {
+        await this.connecting
+      } catch {
+        /* ignorado */
+      }
+    }
+    this.disposeBridge()
+    await this.server.stop()
+    await this.ensureConnected()
+  }
+
+  dispose(): void {
+    this.messageSub?.dispose()
+    this.exitSub?.dispose()
+    this.disposeBridge()
+  }
+
+  // ---------- Webview ----------
+
+  private renderHtml(webview: vscode.Webview, mediaRoot: vscode.Uri): string {
+    const nonce = randomBytes(16).toString("base64")
+    const css = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, "chat.css"))
+    const js = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, "chat.js"))
+    const csp = [
+      "default-src 'none'",
+      `style-src ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}'`,
+      `img-src ${webview.cspSource} data:`,
+      `font-src ${webview.cspSource}`,
+    ].join("; ")
+    return `<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp};">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${css}">
+</head>
+<body>
+<div id="app"></div>
+<script nonce="${nonce}" src="${js}"></script>
+</body>
+</html>`
+  }
+
+  /** Envia já se o webview estiver pronto; senão guarda em fila. */
+  private post(msg: ToWebview): void {
+    if (this.view && this.webviewReady) {
+      void this.view.webview.postMessage(msg)
+    } else {
+      this.queue.push(msg)
+    }
+  }
+
+  private flushQueue(): void {
+    const pending = this.queue
+    this.queue = []
+    pending.forEach((m) => this.post(m))
+  }
+
+  private postChips(): void {
+    this.post({ type: "chips", chips: [...this.chips.values()].map((c) => c.chip) })
+  }
+
+  private async onMessage(msg: FromWebview): Promise<void> {
+    try {
+      await this.dispatch(msg)
+    } catch (err) {
+      this.output.appendLine(`[chat] erro: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+    }
+  }
+
+  private async dispatch(msg: FromWebview): Promise<void> {
+    switch (msg.type) {
+      case "ready":
+        return this.onReady()
+      case "send":
+        return this.send(msg.text, msg.modelID, msg.agent)
+      case "abort":
+        if (this.bridge && this.sessionID) await this.bridge.abort(this.sessionID)
+        return
+      case "newSession":
+        return this.newSession()
+      case "removeChip":
+        this.chips.delete(msg.id)
+        this.postChips()
+        return
+      case "permissionReply":
+        await this.bridge?.replyPermission(msg.sessionID, msg.permissionID, msg.response)
+        return
+      case "openFile":
+        return this.openFile(msg.path)
+    }
+  }
+
+  private async onReady(): Promise<void> {
+    this.webviewReady = true
+    this.post(this.initMessage())
+    this.flushQueue()
+    if (this.bridge && this.sessionID) {
+      // Vista re-resolvida: repõe o estado já existente.
+      this.post({ type: "sessionReset", sessionID: this.sessionID })
+      await this.replayHistory(this.bridge, this.sessionID)
+      this.postChips()
+      await this.resync()
+      return
+    }
+    await this.ensureConnected()
+  }
+
+  private initMessage(): ToWebview {
+    const cfg = vscode.workspace.getConfiguration("opencodeChat")
+    const models = cfg.get<ModelOption[]>("models") ?? []
+    const list = models.length > 0 ? models : DEFAULT_MODELS
+    return {
+      type: "init",
+      models: list,
+      defaultModelID: list[0].modelID,
+      defaultAgent: cfg.get<AgentName>("defaultAgent") ?? "build",
+    }
+  }
+
+  // ---------- Ligação ao servidor ----------
+
+  /** Repõe o histórico da sessão no webview. */
+  private async replayHistory(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      for (const h of await bridge.history(sid)) {
+        if (h.role === "user") {
+          this.post({ type: "userMessage", id: h.id, text: h.text, chips: [] })
+        } else {
+          for (const part of h.parts) this.post({ type: "partUpdate", part })
+        }
+      }
+    } catch (err) {
+      this.output.appendLine(`[chat] histórico falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Ressincroniza estado e permissões pendentes (após reconexão ou vista nova). */
+  private async resync(): Promise<void> {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) return
+    try {
+      const state = await bridge.getStatus(sid)
+      const perms = await bridge.pendingPermissions(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.busy = state === "busy"
+      this.post({ type: "status", state })
+      for (const request of perms) this.post({ type: "permission", request })
+    } catch (err) {
+      this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  private ensureConnected(): Promise<void> {
+    if (this.bridge && this.sessionID) {
+      if (this.server.running) return Promise.resolve()
+      this.disposeBridge()
+    }
+    if (!this.connecting) {
+      this.connecting = this.connect().finally(() => {
+        this.connecting = undefined
+      })
+    }
+    return this.connecting
+  }
+
+  private async connect(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) throw new Error("Abre uma pasta primeiro.")
+    const gen = ++this.generation
+    let bridge: IOpencodeBridge | undefined
+    try {
+      this.post({ type: "status", state: "starting" })
+      const { baseUrl, password } = await this.server.start(folder.uri.fsPath)
+      if (gen !== this.generation) return
+      const created = this.makeBridge(baseUrl, password, folder.uri.fsPath)
+      bridge = created
+      created.subscribe((ev) => {
+        if (this.bridge === created) this.onEvent(ev)
+      })
+      const sid = await created.createSession()
+      if (gen !== this.generation) {
+        created.dispose()
+        return
+      }
+      this.bridge = created
+      this.sessionID = sid
+      this.busy = false
+      this.post({ type: "sessionReset", sessionID: sid })
+      this.post({ type: "status", state: "ready" })
+    } catch (err) {
+      if (gen !== this.generation) {
+        bridge?.dispose()
+        return
+      }
+      bridge?.dispose()
+      this.disposeBridge()
+      this.output.appendLine(`[chat] falha ao ligar: ${errorMessage(err)}`)
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  private disposeBridge(): void {
+    this.generation++
+    this.bridge?.dispose()
+    this.bridge = undefined
+    this.sessionID = undefined
+    this.busy = false
+  }
+
+  // ---------- Ações ----------
+
+  private async send(text: string, modelID: string, agent: AgentName): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      const items = [...this.chips.values()]
+      const parts: PromptPart[] = [...items.map((i) => i.part), { type: "text", text }]
+      this.post({ type: "userMessage", id: randomUUID(), text, chips: items.map((i) => i.chip) })
+      this.busy = true
+      this.post({ type: "status", state: "busy" })
+      // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
+      const slash = modelID.indexOf("/")
+      const providerID =
+        slash > 0
+          ? modelID.slice(0, slash)
+          : vscode.workspace.getConfiguration("opencodeChat").get<string>("providerID") ?? "opencode-go"
+      const model = slash > 0 ? modelID.slice(slash + 1) : modelID
+      try {
+        await bridge.prompt(sid, { parts, providerID, modelID: model, agent })
+      } catch (err) {
+        this.busy = false
+        this.postChips() // mantém os chips
+        throw err
+      }
+      for (const i of items) this.chips.delete(i.chip.id)
+      this.postChips()
+    } catch (err) {
+      this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  private async openFile(raw: string): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return
+    // Remove "@" inicial e sufixo "#L..".
+    const p = raw.trim().replace(/^@/, "").replace(/#L.*$/, "")
+    if (p === "") return
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const norm = (s: string): string => (process.platform === "win32" ? s.toLowerCase() : s)
+    const inside = folders.some((f) => {
+      const rel = path.relative(norm(f.uri.fsPath), norm(target.fsPath))
+      return !rel.startsWith("..") && !path.isAbsolute(rel)
+    })
+    if (!inside) {
+      this.post({ type: "error", message: "Caminho fora do projeto." })
+      return
+    }
+    const doc = await vscode.workspace.openTextDocument(target)
+    await vscode.window.showTextDocument(doc)
+  }
+
+  // ---------- Eventos do servidor ----------
+
+  private onEvent(ev: BridgeEvent): void {
+    if (ev.kind === "disconnected") {
+      this.post({ type: "status", state: "error", message: "Ligação perdida, a reconectar…" })
+      return
+    }
+    if (ev.kind === "connected") {
+      void this.resync()
+      return
+    }
+    const sid = ev.kind === "permission" ? ev.request.sessionID : ev.sessionID
+    // Eventos sem sessão só valem enquanto está ocupado.
+    if (sid === undefined ? !this.busy : sid !== this.sessionID) return
+    if (ev.kind === "status") this.busy = ev.state === "busy"
+    this.forward(ev)
+  }
+
+  private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {
+    switch (ev.kind) {
+      case "part":
+        return this.post({ type: "partUpdate", part: ev.part })
+      case "delta":
+        return this.post({
+          type: "partDelta",
+          partID: ev.partID,
+          messageID: ev.messageID,
+          partType: ev.partType,
+          delta: ev.delta,
+        })
+      case "permission":
+        return this.post({ type: "permission", request: ev.request })
+      case "permissionResolved":
+        return this.post({ type: "permissionResolved", permissionID: ev.permissionID })
+      case "status":
+        return this.post({ type: "status", state: ev.state })
+      case "error":
+        return this.post({ type: "error", message: ev.message })
+    }
+  }
+}

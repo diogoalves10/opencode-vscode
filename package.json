@@ -1,0 +1,185 @@
+{
+    "name":  "opencode-chat",
+    "displayName":  "OpenCode Chat (privado)",
+    "description":  "Chat na sidebar do VS Code para o OpenCode CLI v1 (opencode serve), com modelos do OpenCode Go.",
+    "version":  "0.2.0",
+    "publisher":  "local",
+    "private":  true,
+    "license":  "UNLICENSED",
+    "engines":  {
+                    "vscode":  "^1.96.0"
+                },
+    "categories":  [
+                       "AI",
+                       "Chat"
+                   ],
+    "main":  "./dist/extension.js",
+    "activationEvents":  [
+                             "onView:opencodeChat.view"
+                         ],
+    "contributes":  {
+                        "viewsContainers":  {
+                                                "activitybar":  [
+                                                                    {
+                                                                        "id":  "opencodeChat",
+                                                                        "title":  "OpenCode",
+                                                                        "icon":  "media/icon.svg"
+                                                                    }
+                                                                ]
+                                            },
+                        "views":  {
+                                      "opencodeChat":  [
+                                                           {
+                                                               "type":  "webview",
+                                                               "id":  "opencodeChat.view",
+                                                               "name":  "Chat"
+                                                           }
+                                                       ]
+                                  },
+                        "commands":  [
+                                         {
+                                             "command":  "opencodeChat.newSession",
+                                             "title":  "OpenCode: Nova sessÃ£o",
+                                             "icon":  "$(add)"
+                                         },
+                                         {
+                                             "command":  "opencodeChat.addSelection",
+                                             "title":  "OpenCode: Adicionar seleÃ§Ã£o ao chat"
+                                         },
+                                         {
+                                             "command":  "opencodeChat.addFile",
+                                             "title":  "OpenCode: Adicionar ficheiro ao chat"
+                                         },
+                                         {
+                                             "command":  "opencodeChat.restartServer",
+                                             "title":  "OpenCode: Reiniciar servidor"
+                                         },
+                                         {
+                                             "command":  "opencodeChat.showLogs",
+                                             "title":  "OpenCode: Ver logs"
+                                         }
+                                     ],
+                        "menus":  {
+                                      "view/title":  [
+                                                         {
+                                                             "command":  "opencodeChat.newSession",
+                                                             "when":  "view == opencodeChat.view",
+                                                             "group":  "navigation"
+                                                         }
+                                                     ],
+                                      "editor/context":  [
+                                                             {
+                                                                 "command":  "opencodeChat.addSelection",
+                                                                 "when":  "editorHasSelection",
+                                                                 "group":  "opencode@1"
+                                                             },
+                                                             {
+                                                                 "command":  "opencodeChat.addFile",
+                                                                 "group":  "opencode@2"
+                                                             }
+                                                         ]
+                                  },
+                        "keybindings":  [
+                                            {
+                                                "command":  "opencodeChat.addSelection",
+                                                "key":  "ctrl+alt+k",
+                                                "when":  "editorTextFocus \u0026\u0026 editorHasSelection"
+                                            }
+                                        ],
+                        "configuration":  {
+                                              "title":  "OpenCode Chat",
+                                              "properties":  {
+                                                                 "opencodeChat.binaryPath":  {
+                                                                                                 "type":  "string",
+                                                                                                 "default":  "opencode",
+                                                                                                 "description":  "Caminho do executÃ¡vel do OpenCode CLI v1 (1.19.x)."
+                                                                                             },
+                                                                 "opencodeChat.port":  {
+                                                                                           "type":  "number",
+                                                                                           "default":  4096,
+                                                                                           "description":  "Porta do opencode serve (sÃ³ em 127.0.0.1)."
+                                                                                       },
+                                                                 "opencodeChat.providerID":  {
+                                                                                                 "type":  "string",
+                                                                                                 "default":  "opencode-go",
+                                                                                                 "description":  "Provider do OpenCode para os modelos."
+                                                                                             },
+                                                                 "opencodeChat.models":  {
+                                                                                             "type":  "array",
+                                                                                             "items":  {
+                                                                                                           "type":  "object",
+                                                                                                           "properties":  {
+                                                                                                                              "label":  {
+                                                                                                                                            "type":  "string"
+                                                                                                                                        },
+                                                                                                                              "modelID":  {
+                                                                                                                                              "type":  "string",
+                                                                                                                                              "description":  "provider/modelo, ex.: gateway/executor"
+                                                                                                                                          }
+                                                                                                                          },
+                                                                                                           "required":  [
+                                                                                                                            "label",
+                                                                                                                            "modelID"
+                                                                                                                        ]
+                                                                                                       },
+                                                                                             "default":  [
+                                                                                                             {
+                                                                                                                 "label":  "executor · proxy (perfil ativo)",
+                                                                                                                 "modelID":  "gateway/executor"
+                                                                                                             },
+                                                                                                             {
+                                                                                                                 "label":  "planner · proxy (perfil ativo)",
+                                                                                                                 "modelID":  "gateway/planner"
+                                                                                                             },
+                                                                                                             {
+                                                                                                                 "label":  "fast · proxy (perfil ativo)",
+                                                                                                                 "modelID":  "gateway/fast"
+                                                                                                             },
+                                                                                                             {
+                                                                                                                 "label":  "Muse Ember · proxy",
+                                                                                                                 "modelID":  "gateway/muse-ember"
+                                                                                                             },
+                                                                                                             {
+                                                                                                                 "label":  "minimax-m4 · Go direto",
+                                                                                                                 "modelID":  "opencode-go/minimax-m4"
+                                                                                                             },
+                                                                                                             {
+                                                                                                                 "label":  "kimi-k3.1-pro · Go direto",
+                                                                                                                 "modelID":  "opencode-go/kimi-k3.1-pro"
+                                                                                                             },
+                                                                                                             {
+                                                                                                                 "label":  "deepseek-v4.1-flash · Go direto",
+                                                                                                                 "modelID":  "opencode-go/deepseek-v4.1-flash"
+                                                                                                             }
+                                                                                                         ],
+                                                                                             "description":  "Modelos no seletor, no formato provider/modelo. \"gateway\" = proxy llm-gateway (requer o proxy a correr); \"opencode-go\" = Go direto. O primeiro é o predefinido."
+                                                                                         },
+                                                                 "opencodeChat.defaultAgent":  {
+                                                                                                   "type":  "string",
+                                                                                                   "enum":  [
+                                                                                                                "build",
+                                                                                                                "plan"
+                                                                                                            ],
+                                                                                                   "default":  "build",
+                                                                                                   "description":  "Agente predefinido: build (edita) ou plan (sÃ³ planeia)."
+                                                                                               }
+                                                             }
+                                          }
+                    },
+    "scripts":  {
+                    "build":  "node esbuild.mjs",
+                    "watch":  "node esbuild.mjs --watch",
+                    "typecheck":  "tsc --noEmit",
+                    "package":  "npm run typecheck \u0026\u0026 npm run build \u0026\u0026 vsce package --no-dependencies --allow-missing-repository --skip-license"
+                },
+    "dependencies":  {
+                         "@opencode-ai/sdk":  "1.19.6"
+                     },
+    "devDependencies":  {
+                            "@types/node":  "20.19.43",
+                            "@types/vscode":  "1.96.0",
+                            "@vscode/vsce":  "4.1.1",
+                            "esbuild":  "0.28.2",
+                            "typescript":  "7.0.2"
+                        }
+}

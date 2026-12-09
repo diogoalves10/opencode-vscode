@@ -1,0 +1,86 @@
+/**
+ * Contrato de mensagens entre o webview (media/chat.js) e a extensão (src/chatView.ts).
+ * Fonte única de verdade: os dois lados seguem estes tipos.
+ * O webview é JS puro, por isso os nomes dos campos têm de bater exatamente.
+ */
+
+export type AgentName = "build" | "plan"
+
+export interface ModelOption {
+  label: string
+  modelID: string
+}
+
+/** Peça de contexto anexada à próxima mensagem (seleção ou ficheiro). */
+export interface ContextChip {
+  id: string
+  /** Texto curto mostrado no chip, ex.: "src/a.ts#L10-20". */
+  label: string
+  kind: "selection" | "file"
+}
+
+/** Vista simplificada de uma part do OpenCode, pronta a desenhar. */
+export type UiPart =
+  | { id: string; messageID: string; type: "text"; text: string }
+  | { id: string; messageID: string; type: "reasoning"; text: string }
+  | {
+      id: string
+      messageID: string
+      type: "tool"
+      tool: string
+      status: "pending" | "running" | "completed" | "error"
+      title?: string
+      /** Input da tool em JSON compacto, truncado a 2000 chars. */
+      input?: string
+      /** Output ou erro, truncado a 4000 chars. */
+      output?: string
+    }
+  | { id: string; messageID: string; type: "patch"; files: string[] }
+  | {
+      id: string
+      messageID: string
+      type: "step-finish"
+      cost?: number
+      tokens?: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+    }
+
+export interface PermissionRequest {
+  id: string
+  sessionID: string
+  /** Tipo de permissão do OpenCode, ex.: "edit", "bash", "webfetch". */
+  type: string
+  title: string
+  /** Detalhe extra (comando, ficheiro), já em texto. */
+  detail?: string
+}
+
+// ---------- Webview -> Extensão ----------
+export type FromWebview =
+  | { type: "ready" }
+  | { type: "send"; text: string; modelID: string; agent: AgentName }
+  | { type: "abort" }
+  | { type: "newSession" }
+  | { type: "removeChip"; id: string }
+  | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
+  | { type: "openFile"; path: string }
+
+// ---------- Extensão -> Webview ----------
+export type ToWebview =
+  | {
+      type: "init"
+      models: ModelOption[]
+      defaultModelID: string
+      defaultAgent: AgentName
+    }
+  | { type: "status"; state: "starting" | "ready" | "busy" | "idle" | "error"; message?: string }
+  | { type: "sessionReset"; sessionID: string }
+  /** Mensagem do utilizador, mostrada logo ao enviar. */
+  | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }
+  /** Cria ou substitui uma part (identificada por part.id). */
+  | { type: "partUpdate"; part: UiPart }
+  /** Acrescenta texto a uma part text/reasoning em streaming. */
+  | { type: "partDelta"; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
+  | { type: "permission"; request: PermissionRequest }
+  | { type: "permissionResolved"; permissionID: string }
+  | { type: "chips"; chips: ContextChip[] }
+  | { type: "error"; message: string }

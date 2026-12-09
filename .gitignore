@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.vsix
+harness/.tmp/
+harness/runs/*.json
+harness/runs/*.log
+test/e2e/.work/
