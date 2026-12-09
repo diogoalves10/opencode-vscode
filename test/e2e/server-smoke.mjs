@@ -1,8 +1,34 @@
 /**
- * Teste e2e (T06): sobe o OpenCode de verdade (`opencode serve`) sobre uma
- * cópia da fixture, pede a `gateway/muse-ember` (agente `build`) para criar
- * `hello.txt`, aprova as permissões com `once` e verifica no fim que o
- * ficheiro existe e que houve pelo menos uma part `tool`.
+ * Teste e2e (T06/T06b): sobe o OpenCode de verdade (`opencode serve`) sobre
+ * uma cópia da fixture, pede a `gateway/muse-ember` (agente `build`) para
+ * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
+ * o ficheiro existe e que houve pelo menos uma part `tool`.
+ *
+ * Dois cenários sequenciais, cada um com servidor, sessão e pasta `.work`
+ * próprios (o servidor do primeiro é parado antes do segundo arrancar):
+ *   1. base (T06) — config por omissão; aprova qualquer permissão que chegue,
+ *      mas não exige nenhuma;
+ *   2. permissões (T06b) — arranca com `OPENCODE_CONFIG_CONTENT` a obrigar
+ *      `edit`/`bash` a `"ask"` e exige ver o pedido de permissão (`permission.updated`
+ *      no SDK 1.19.6, `permission.asked` no binário instalado — ver abaixo),
+ *      responder `once` com sucesso, ver o `permission.replied` correspondente
+ *      e o ficheiro criado. Em T06 este caminho nunca foi exercitado porque o
+ *      servidor não pediu permissões.
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os dois;
+ * `--permissions` corre só o segundo.
+ *
+ * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
+ * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
+ * `JSON.stringify(config)`, e o formato `{permission:{edit,bash}}` com
+ * `"ask"|"allow"|"deny"` é o tipo `Config.permission` em `types.gen.d.ts`.
+ * Por isso basta a variável de ambiente — não é preciso `opencode.json`.
+ *
+ * Os eventos de permissão têm duas formas consoante o servidor: o SDK 1.19.6
+ * declara `permission.updated`/`permission.replied` (`{permissionID,response}`),
+ * mas o binário aqui instalado emite `permission.asked`/`permission.replied`
+ * (`{requestID,reply}`, forma lida nos tipos v2 do pacote do SDK, só para
+ * leitura — a extensão continua a usar só o SDK v1). Este script aceita as
+ * duas e responde pelo endpoint correspondente de cada uma.
  *
  * Não faz parte de `npm test` (custa pedidos e precisa do proxy a correr):
  * corre com `npm run test:e2e`. Sai com 0 se passar e 1 se falhar.
@@ -24,7 +50,7 @@ import * as net from "node:net"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createOpencodeClient } from "@opencode-ai/sdk"
-import { errText, toPermissionRequest, toUiPart } from "../../src/core/events.ts"
+import { errText, safeJson, toPermissionRequest, toUiPart, truncate } from "../../src/core/events.ts"
 import { parseModelID } from "../../src/core/model.ts"
 
 const HOST = "127.0.0.1"
@@ -36,6 +62,10 @@ const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
 const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
 const BINARY = process.env.OPENCODE_BIN || "opencode"
+// Confirmado no SDK 1.19.6: `OPENCODE_CONFIG_CONTENT` é a config em JSON que
+// `dist/server.js` passa por env ao `opencode serve`, e `permission.edit`/
+// `permission.bash` aceitam "ask" (tipo `Config` em `types.gen.d.ts`).
+const PERMISSIONS_CONFIG_CONTENT = JSON.stringify({ permission: { edit: "ask", bash: "ask" } })
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtureDir = path.join(here, "fixture")
@@ -108,6 +138,16 @@ async function stopServer(proc) {
   }
 }
 
+/** Espera (best-effort) que a porta fique livre, para o cenário seguinte a reusar. */
+async function waitForPortFree(port) {
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if (!(await portInUse(port))) return
+    await sleep(300)
+  }
+  log(`aviso: a porta ${port} ainda está em uso depois de parar o servidor`)
+}
+
 function prepareWorkDir() {
   if (!fs.existsSync(fixtureDir)) throw new Error(`Fixture em falta: ${fixtureDir}`)
   // Um hello.txt na fixture tornaria a verificação um falso positivo.
@@ -124,7 +164,7 @@ function prepareWorkDir() {
 }
 
 /** Arranca `opencode serve` na pasta dada e resolve quando /global/health responde (como src/server.ts). */
-async function startServer(workDir) {
+async function startServer(workDir, configContent) {
   if (await portInUse(PORT)) {
     throw new Error(`A porta ${PORT} já está em uso por outro processo. Liberta-a ou define OPENCODE_E2E_PORT.`)
   }
@@ -138,11 +178,16 @@ async function startServer(workDir) {
   const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(resolved)
   const proc = spawn(useShell ? `"${resolved}"` : resolved, args, {
     cwd: workDir,
-    env: { ...process.env, OPENCODE_SERVER_PASSWORD: password },
+    env: {
+      ...process.env,
+      OPENCODE_SERVER_PASSWORD: password,
+      ...(configContent ? { OPENCODE_CONFIG_CONTENT: configContent } : {}),
+    },
     windowsHide: true,
     shell: useShell,
   })
   log(`a arrancar: ${resolved} serve --port ${PORT} (cwd: ${workDir})`)
+  if (configContent) log(`OPENCODE_CONFIG_CONTENT: ${configContent}`)
 
   proc.stdout?.on("data", (d) => process.stdout.write(`[server] ${d}`))
   proc.stderr?.on("data", (d) => {
@@ -194,9 +239,10 @@ async function startServer(workDir) {
 let currentProc
 let currentAbort
 
-async function run() {
+async function runScenario(scenario) {
+  log(`=== cenário ${scenario.name} ===`)
   const workDir = prepareWorkDir()
-  const { proc, baseUrl, auth } = await startServer(workDir)
+  const { proc, baseUrl, auth } = await startServer(workDir, scenario.configContent)
   currentProc = proc
 
   const client = createOpencodeClient({ baseUrl, headers: { Authorization: auth } })
@@ -207,6 +253,10 @@ async function run() {
   const roles = new Map() // messageID -> role, para descartar parts do utilizador (como na bridge)
   const toolParts = new Map() // partID -> nome da tool (UiPart.type === "tool")
   const replied = new Set() // permissionIDs já respondidos, para não responder duas vezes
+  const permissionAsked = new Set() // IDs com permission.updated/permission.asked nesta sessão
+  const permissionAnswered = new Set() // permissionIDs respondidos com "once" sem erro
+  const permissionReplied = new Map() // permissionID/requestID -> response/reply, de permission.replied
+  const seenEventTypes = new Set() // tipos de evento já anunciados no log (diagnóstico)
   let eventError
 
   let settleIdle
@@ -220,16 +270,34 @@ async function run() {
     rejectIdle(err instanceof Error ? err : new Error(String(err)))
   }
 
-  async function replyPermission(request) {
+  // transport "updated": endpoint v1 do SDK. transport "asked": endpoint atual
+  // POST /permission/{requestID}/reply {reply} (confirmado nos tipos do pacote).
+  async function replyPermission(request, transport = "updated") {
     if (replied.has(request.id)) return
     replied.add(request.id)
     log(`permissão ${request.type} (${request.id}): ${request.detail ?? request.title} -> once`)
-    const res = await client.postSessionIdPermissionsPermissionId({
-      path: { id: request.sessionID, permissionID: request.id },
-      query,
-      body: { response: "once" },
-    })
-    if (res.error) throw new Error(`Não foi possível responder à permissão: ${errText(res.error)}`)
+    if (transport === "asked") {
+      const url = `${baseUrl}/permission/${encodeURIComponent(request.id)}/reply?directory=${encodeURIComponent(workDir)}`
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ reply: "once" }),
+      })
+      if (!res.ok) {
+        throw new Error(
+          `Não foi possível responder à permissão (HTTP ${res.status}): ${truncate(await res.text().catch(() => ""), 200)}`,
+        )
+      }
+    } else {
+      const res = await client.postSessionIdPermissionsPermissionId({
+        path: { id: request.sessionID, permissionID: request.id },
+        query,
+        body: { response: "once" },
+      })
+      if (res.error) throw new Error(`Não foi possível responder à permissão: ${errText(res.error)}`)
+    }
+    permissionAnswered.add(request.id)
+    log(`permissão ${request.id} aceite com once`)
   }
 
   // Liga ao SSE antes do prompt, para não perder permission.updated nem session.idle.
@@ -244,6 +312,21 @@ async function run() {
   const eventsDone = (async () => {
     for await (const ev of stream) {
       try {
+        if (!seenEventTypes.has(ev.type)) {
+          seenEventTypes.add(ev.type)
+          log(`evento: ${ev.type}`)
+        }
+        // Eventos de permissão com outro nome não cairiam em nenhum `case`:
+        // mostrar as properties ajuda a perceber a forma/como responder.
+        if (
+          ev.type.includes("permission") &&
+          ev.type !== "permission.updated" &&
+          ev.type !== "permission.replied" &&
+          !seenEventTypes.has(`${ev.type}#detail`)
+        ) {
+          seenEventTypes.add(`${ev.type}#detail`)
+          log(`detalhe ${ev.type}: ${truncate(safeJson(ev.properties), 500)}`)
+        }
         switch (ev.type) {
           case "message.updated": {
             const info = ev.properties.info
@@ -264,12 +347,42 @@ async function run() {
             }
             break
           }
-          case "permission.updated":
+          case "permission.updated": {
             // Aprovamos tudo o que chegar, mas só as permissões desta sessão.
-            if (!sessionID || ev.properties.sessionID === sessionID) {
-              await replyPermission(toPermissionRequest(ev.properties)).catch((e) => fail(e))
+            const request = toPermissionRequest(ev.properties)
+            const ours = !sessionID || ev.properties.sessionID === sessionID
+            if (ours && sessionID) permissionAsked.add(request.id)
+            if (ours) {
+              log(`permission.updated: ${request.type} (${request.id}) — ${request.detail ?? request.title}`)
+              await replyPermission(request).catch((e) => fail(e))
             }
             break
+          }
+          case "permission.asked": {
+            // Forma do binário instalado: {id, sessionID, permission, patterns, metadata, always, tool?}.
+            const p = ev.properties
+            const ours = !sessionID || p.sessionID === sessionID
+            if (ours && sessionID) permissionAsked.add(p.id)
+            if (ours) {
+              const detail = Array.isArray(p.patterns) ? p.patterns.join(", ") : undefined
+              log(`permission.asked: ${p.permission} (${p.id}) — ${detail ?? p.id}`)
+              const request = { id: p.id, sessionID: p.sessionID, type: p.permission, title: p.permission, detail }
+              await replyPermission(request, "asked").catch((e) => fail(e))
+            }
+            break
+          }
+          case "permission.replied": {
+            const p = ev.properties
+            if (p.sessionID === sessionID) {
+              const id = p.permissionID ?? p.requestID
+              const response = p.response ?? p.reply
+              if (id) {
+                permissionReplied.set(id, response)
+                log(`permission.replied: ${id} (${response})`)
+              }
+            }
+            break
+          }
           case "session.idle":
             if (ev.properties.sessionID === sessionID) {
               log("session.idle recebido")
@@ -301,7 +414,7 @@ async function run() {
   })
 
   try {
-    const created = await client.session.create({ body: { title: "e2e smoke (T06)" }, query })
+    const created = await client.session.create({ body: { title: scenario.title }, query })
     if (created.error || !created.data) {
       throw new Error(`Não foi possível criar a sessão: ${errText(created.error)}`)
     }
@@ -356,11 +469,39 @@ async function run() {
   }
 
   if (toolParts.size === 0) problems.push("nenhuma part tool observada nos eventos convertidos")
+
+  if (scenario.requirePermission) {
+    if (permissionAsked.size === 0) {
+      problems.push(
+        "nenhum permission.updated/permission.asked observado: a config com edit/bash \"ask\" não fez efeito (OPENCODE_CONFIG_CONTENT)?",
+      )
+    }
+    if (permissionAnswered.size === 0) {
+      problems.push("nenhuma permissão foi respondida com \"once\" com sucesso")
+    }
+    if (permissionReplied.size === 0) {
+      problems.push("nenhum permission.replied observado para esta sessão")
+    } else if (![...permissionReplied.keys()].some((id) => permissionAnswered.has(id))) {
+      problems.push("permission.replied não corresponde a nenhuma permissão respondida com \"once\"")
+    }
+  }
+
   if (problems.length) throw new Error(problems.join("\n  - "))
 
   log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
   log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
-  log(`PASS — pasta de trabalho em ${workDir}`)
+  if (scenario.requirePermission) {
+    log(
+      `permissões: ${permissionAsked.size} pedido(s) (permission.updated/asked), ${permissionAnswered.size} respondida(s) com once, ${permissionReplied.size} permission.replied (${[...permissionReplied.entries()].map(([id, r]) => `${id}=${r}`).join(", ")})`,
+    )
+  }
+  log(`PASS — cenário ${scenario.name} · pasta de trabalho em ${workDir}`)
+
+  // Parar já no sucesso: o cenário seguinte (se houver) volta a usar a mesma
+  // porta. Em erro, quem pára é o `finally` no fim do ficheiro.
+  await stopServer(proc)
+  if (currentProc === proc) currentProc = undefined
+  await waitForPortFree(PORT)
 }
 
 // Sem isto, Ctrl+C deixaria o `opencode serve` órfão a correr na porta.
@@ -375,8 +516,27 @@ for (const [signal, code] of [
   })
 }
 
+const SCENARIOS = [
+  { name: "base (T06)", title: "e2e smoke (T06)", requirePermission: false },
+  {
+    name: "permissões (T06b)",
+    title: "e2e permissions (T06b)",
+    requirePermission: true,
+    configContent: PERMISSIONS_CONFIG_CONTENT,
+  },
+]
+
 try {
-  await run()
+  const args = process.argv.slice(2)
+  const unknown = args.filter((a) => a !== "--permissions")
+  if (unknown.length) {
+    throw new Error(
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions]`,
+    )
+  }
+  const scenarios = args.includes("--permissions") ? SCENARIOS.filter((s) => s.requirePermission) : SCENARIOS
+  for (const scenario of scenarios) await runScenario(scenario)
+  log(`PASS — ${scenarios.length} cenário(s) concluído(s)`)
 } catch (err) {
   console.error(`[e2e] FAIL: ${errText(err)}`)
   process.exitCode = 1

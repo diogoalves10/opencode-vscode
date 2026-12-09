@@ -69,6 +69,13 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 - `npm run test:e2e` corre os dois cenários.
 - **Aceite quando:** o orquestrador corre `npm run test:e2e` e os dois cenários passam.
 
+### T07 Permissões do servidor real (crítico, encontrado pelo e2e T06b)
+- O `opencode` 1.19.6 instalado emite `permission.asked` com `{id, sessionID, permission, patterns, metadata, always, tool?}` e `permission.replied` com `{sessionID?, requestID, reply}`. A bridge só trata `permission.updated` / `permission.replied {permissionID, response}`, por isso os pedidos nunca aparecem no chat e a sessão fica presa.
+- Em `src/core/events.ts`, cria conversores puros e tolerantes às duas formas: `toPermissionRequestAny(props)` (v1 `permission.updated` e `permission.asked`; `type` = `permission` ou `type`; `title` construído a partir de `permission`, `patterns` e `metadata.filepath` quando não existir; `detail` = `patterns` juntos ou `metadata.command`) e `permissionReplied(props)` → `{ sessionID?, permissionID }` (`permissionID` ou `requestID`).
+- Em `OpencodeBridge.mapEvent`, trata `permission.asked` em `mapUntyped` e aceita as duas formas de `permission.replied`. A resposta continua a usar o endpoint v1 (`postSessionIdPermissionsPermissionId`), que o e2e T06b provou funcionar.
+- Testes unitários com os payloads reais do log do e2e (`harness/runs/T06b-*.log` ou o relatório T06b), incluindo o `metadata.diff`, que tem de ser truncado.
+- **Aceite quando:** os testes e as gates passam, e o orquestrador confirma com o e2e de permissões que a conversão da extensão produz um `PermissionRequest` válido (o e2e usa `src/core/events.ts`).
+
 ## Fase 2: paridade com o Claude Code
 
 ### T10 Sessões: lista, retomar, persistir
@@ -157,6 +164,6 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
 
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
