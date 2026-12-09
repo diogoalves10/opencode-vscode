@@ -3,7 +3,7 @@
  * e o controlador da vista (src/chatView.ts).
  */
 import type * as vscode from "vscode"
-import type { AgentName, PermissionRequest, UiPart } from "./protocol"
+import type { AgentName, PermissionRequest, SessionSummary, UiPart } from "./protocol"
 
 /** Parts aceites no prompt (subconjunto de TextPartInput / FilePartInput do SDK v1). */
 export type PromptPart =
@@ -43,6 +43,16 @@ export interface IOpencodeServer extends vscode.Disposable {
 /** Cliente de alto nível sobre o SDK v1. Implementado em src/opencodeClient.ts. */
 export interface IOpencodeBridge extends vscode.Disposable {
   createSession(title?: string): Promise<string>
+  /** Sessões do projecto (sem filhas), a mais recente primeiro. */
+  listSessions(): Promise<SessionSummary[]>
+  /** Apaga a sessão e todos os seus dados no servidor. */
+  deleteSession(sessionID: string): Promise<void>
+  /**
+   * Valida que a sessão existe no servidor e devolve o seu resumo.
+   * É a validação usada ao retomar/trocar de sessão: o servidor não tem um
+   * "switch", quem guarda a sessão activa é o `ChatViewProvider`.
+   */
+  switchSession(sessionID: string): Promise<SessionSummary>
   /** Envia o prompt sem bloquear (prompt_async). Resolve quando o servidor aceita o pedido. */
   prompt(sessionID: string, args: PromptArgs): Promise<void>
   abort(sessionID: string): Promise<void>

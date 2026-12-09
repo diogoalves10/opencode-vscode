@@ -44,6 +44,14 @@ export type UiPart =
       tokens?: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
     }
 
+/** Resumo de uma sessão do servidor, para a lista de sessões. */
+export interface SessionSummary {
+  id: string
+  title: string
+  /** Última actividade em ms (epoch); 0 quando desconhecida. */
+  updatedAt: number
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -60,6 +68,8 @@ export type FromWebview =
   | { type: "send"; text: string; modelID: string; agent: AgentName }
   | { type: "abort" }
   | { type: "newSession" }
+  /** Botão "Sessões": a extensão lista as sessões (`listSessions` da bridge) num QuickPick para retomar/apagar. */
+  | { type: "listSessions" }
   | { type: "removeChip"; id: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
   /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */

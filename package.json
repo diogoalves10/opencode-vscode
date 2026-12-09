@@ -43,6 +43,11 @@
         "icon": "$(add)"
       },
       {
+        "command": "opencodeChat.showSessions",
+        "title": "OpenCode: Sessões",
+        "icon": "$(history)"
+      },
+      {
         "command": "opencodeChat.addSelection",
         "title": "OpenCode: Adicionar seleção ao chat"
       },
@@ -63,6 +68,11 @@
       "view/title": [
         {
           "command": "opencodeChat.newSession",
+          "when": "view == opencodeChat.view",
+          "group": "navigation"
+        },
+        {
+          "command": "opencodeChat.showSessions",
           "when": "view == opencodeChat.view",
           "group": "navigation"
         }

@@ -7,11 +7,15 @@ import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
 import { isInsideFolders, parseFileRef } from "./core/paths"
 import { PendingPermissions } from "./core/permissions"
+import { sessionListItems } from "./core/sessions"
 import type { AgentName, FromWebview, ModelOption, ToWebview } from "./protocol"
 
 type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
 
 const DEFAULT_MODELS: ModelOption[] = [{ label: "executor · proxy", modelID: "gateway/executor" }]
+
+/** Chave em `workspaceState` onde se guarda a sessão activa, para a repor ao reabrir o VS Code. */
+const ACTIVE_SESSION_KEY = "opencodeChat.activeSessionID"
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -96,6 +100,137 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.busy = false
     this.post({ type: "sessionReset", sessionID: sid })
     this.post({ type: "status", state: "ready" })
+  }
+
+  /**
+   * QuickPick de sessões (comando "Sessões" e botão homónimo): Enter retoma a
+   * sessão escolhida; o botão de apagar de cada item pede confirmação e apaga.
+   */
+  async showSessions(): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+      const sessions = await bridge.listSessions()
+      if (this.bridge !== bridge) return
+      if (sessions.length === 0) {
+        void vscode.window.showInformationMessage("Não há sessões para mostrar.")
+        return
+      }
+      type SessionPickItem = vscode.QuickPickItem & { sessionID: string }
+      const deleteButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("trash"),
+        tooltip: "Apagar sessão",
+      }
+      const picker = vscode.window.createQuickPick<SessionPickItem>()
+      picker.title = "Sessões"
+      picker.placeholder = "Escolhe uma sessão para retomar, ou apaga com o ícone de apagar"
+      picker.matchOnDescription = true
+      picker.items = sessionListItems(sessions, this.sessionID).map((entry) => ({
+        label: entry.label,
+        description: entry.description,
+        detail: entry.detail,
+        sessionID: entry.sessionID,
+        buttons: [deleteButton],
+      }))
+      picker.onDidAccept(() => {
+        const selected = picker.selectedItems[0]
+        picker.hide()
+        if (selected) void this.switchSession(selected.sessionID)
+      })
+      picker.onDidTriggerItemButton((ev) => {
+        if (ev.button.tooltip !== deleteButton.tooltip) return
+        const item = ev.item
+        picker.hide()
+        void this.deleteSession(item.sessionID, item.label).then((deleted) => {
+          if (deleted) void vscode.window.showInformationMessage("Sessão apagada.")
+        })
+      })
+      picker.onDidHide(() => picker.dispose())
+      picker.show()
+    } catch (err) {
+      this.reportError(err, "listar sessões falhou")
+    }
+  }
+
+  /** Retoma outra sessão: valida-a no servidor, repõe o histórico e guarda-a como activa. */
+  async switchSession(sessionID: string): Promise<void> {
+    try {
+      if (sessionID === this.sessionID && this.bridge) {
+        await vscode.commands.executeCommand("opencodeChat.view.focus")
+        return
+      }
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const current = this.sessionID
+      if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+      // Como em newSession: sair de uma sessão ocupada pára-a, para não ficar
+      // a correr invisível (com pedidos de permissão sem ninguém para responder).
+      if (current && this.busy) {
+        try {
+          await bridge.abort(current)
+        } catch (err) {
+          this.output.appendLine(`[chat] abort falhou: ${errorMessage(err)}`)
+        }
+      }
+      await bridge.switchSession(sessionID)
+      if (this.bridge !== bridge) return
+      this.setSessionID(sessionID)
+      this.busy = false
+      this.post({ type: "sessionReset", sessionID })
+      this.post({ type: "status", state: "ready" })
+      await this.replayHistory(bridge, sessionID)
+      if (this.bridge !== bridge || this.sessionID !== sessionID) return
+      await this.resync()
+      await vscode.commands.executeCommand("opencodeChat.view.focus")
+    } catch (err) {
+      this.reportError(err, "mudar de sessão falhou")
+    }
+  }
+
+  /**
+   * Apaga uma sessão, com confirmação. Se era a activa, cria uma sessão nova
+   * a seguir (e o `setSessionID` dela substitui a guardada no workspaceState).
+   * Devolve false se for cancelado ou falhar.
+   */
+  async deleteSession(sessionID: string, title?: string): Promise<boolean> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+      const label = title ?? (await bridge.listSessions()).find((s) => s.id === sessionID)?.title ?? sessionID
+      if (this.bridge !== bridge) return false
+      const confirm = await vscode.window.showWarningMessage(`Apagar a sessão "${label}"?`, { modal: true }, "Apagar")
+      if (confirm !== "Apagar") return false
+      const wasActive = this.sessionID === sessionID
+      await bridge.deleteSession(sessionID)
+      if (this.bridge !== bridge) return true
+      if (wasActive) {
+        // Sessão nova em vez de newSession(): a activa acabou de ser apagada
+        // (abortá-la falharia) e a bridge continua a mesma.
+        try {
+          const sid = await bridge.createSession()
+          if (this.bridge === bridge) {
+            this.busy = false
+            this.setSessionID(sid)
+            this.post({ type: "sessionReset", sessionID: sid })
+            this.post({ type: "status", state: "ready" })
+          }
+        } catch (err) {
+          this.reportError(err, "criar sessão após apagar a activa falhou")
+        }
+      }
+      return true
+    } catch (err) {
+      this.reportError(err, "apagar sessão falhou")
+      return false
+    }
+  }
+
+  private reportError(err: unknown, context: string): void {
+    const message = errorMessage(err)
+    this.output.appendLine(`[chat] ${context}: ${message}`)
+    this.post({ type: "error", message })
   }
 
   async restart(): Promise<void> {
@@ -185,6 +320,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return
       case "newSession":
         return this.newSession()
+      case "listSessions":
+        return this.showSessions()
       case "removeChip":
         this.chips.delete(msg.id)
         this.postChips()
@@ -263,6 +400,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /**
+   * Sessão inicial da ligação: a guardada no `workspaceState` quando ainda
+   * existe no servidor (validada com `switchSession`), senão uma nova.
+   */
+  private async resolveInitialSession(bridge: IOpencodeBridge): Promise<{ sessionID: string; restored: boolean }> {
+    const saved = this.context.workspaceState.get<string>(ACTIVE_SESSION_KEY)
+    if (saved) {
+      try {
+        await bridge.switchSession(saved)
+        return { sessionID: saved, restored: true }
+      } catch (err) {
+        this.output.appendLine(
+          `[chat] sessão guardada indisponível (${errorMessage(err)}), a criar uma nova`,
+        )
+      }
+    }
+    return { sessionID: await bridge.createSession(), restored: false }
+  }
+
   private ensureConnected(): Promise<void> {
     if (this.bridge && this.sessionID) {
       if (this.server.running) return Promise.resolve()
@@ -290,7 +446,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       created.subscribe((ev) => {
         if (this.bridge === created) this.onEvent(ev)
       })
-      const sid = await created.createSession()
+      const initial = await this.resolveInitialSession(created)
+      const sid = initial.sessionID
       if (gen !== this.generation) {
         created.dispose()
         return
@@ -300,6 +457,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.busy = false
       this.post({ type: "sessionReset", sessionID: sid })
       this.post({ type: "status", state: "ready" })
+      if (initial.restored) {
+        // Sessão guardada reposta (reabrir o VS Code / reiniciar o servidor):
+        // o histórico repõe-se já a seguir ao reset, que o apagaria.
+        await this.replayHistory(created, sid)
+        if (this.bridge !== created || this.sessionID !== sid) return
+        await this.resync()
+      }
     } catch (err) {
       if (gen !== this.generation) {
         bridge?.dispose()
@@ -320,10 +484,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.busy = false
   }
 
-  /** Muda a sessão activa e, com ela, as permissões pendentes guardadas (as da sessão anterior caem). */
+  /**
+   * Muda a sessão activa e, com ela, as permissões pendentes guardadas (as da
+   * sessão anterior caem). Uma sessão definida fica também guardada no
+   * `workspaceState` para ser reposta ao reabrir; `undefined` (dispose da
+   * bridge) não apaga a guardada — só uma sessão nova a substitui.
+   */
   private setSessionID(sid: string | undefined): void {
     this.sessionID = sid
     this.pending.setSession(sid)
+    if (sid !== undefined) void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sid)
   }
 
   /** Volta a enviar ao webview as permissões ainda pendentes da sessão activa. */

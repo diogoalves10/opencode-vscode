@@ -10,7 +10,8 @@ import {
   toPermissionRequestAny,
   toUiPart,
 } from "./core/events"
-import type { PermissionRequest, UiPart } from "./protocol"
+import { toSessionSummaries, toSessionSummary } from "./core/sessions"
+import type { PermissionRequest, SessionSummary, UiPart } from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
 
@@ -43,6 +44,25 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.session.create({ body: title ? { title } : {}, query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível criar a sessão: ${errText(res.error)}`)
     return res.data.id
+  }
+
+  async listSessions(): Promise<SessionSummary[]> {
+    const res = await this.client.session.list({ query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível listar as sessões: ${errText(res.error)}`)
+    return toSessionSummaries(res.data)
+  }
+
+  async deleteSession(sessionID: string): Promise<void> {
+    const res = await this.client.session.delete({ path: { id: sessionID }, query: this.query })
+    if (res.error) throw new Error(`Não foi possível apagar a sessão: ${errText(res.error)}`)
+  }
+
+  async switchSession(sessionID: string): Promise<SessionSummary> {
+    const res = await this.client.session.get({ path: { id: sessionID }, query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível retomar a sessão: ${errText(res.error)}`)
+    const summary = toSessionSummary(res.data)
+    if (!summary) throw new Error(`Sessão não encontrada: ${sessionID}`)
+    return summary
   }
 
   async prompt(sessionID: string, args: PromptArgs): Promise<void> {

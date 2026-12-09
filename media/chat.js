@@ -220,7 +220,11 @@
   newBtn.type = "button"
   newBtn.title = "Nova sessão"
   newBtn.addEventListener("click", () => post({ type: "newSession" }))
-  header.append(statusWrap, modelSel, agentWrap, newBtn)
+  const sessionsBtn = h("button", "icon-btn", "Sessões")
+  sessionsBtn.type = "button"
+  sessionsBtn.title = "Sessões"
+  sessionsBtn.addEventListener("click", () => post({ type: "listSessions" }))
+  header.append(statusWrap, modelSel, agentWrap, sessionsBtn, newBtn)
 
   const list = h("div", "messages")
   list.setAttribute("role", "log")

@@ -24,6 +24,7 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.commands.registerCommand("opencodeChat.newSession", () => provider.newSession()),
+    vscode.commands.registerCommand("opencodeChat.showSessions", () => provider.showSessions()),
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),
     vscode.commands.registerCommand("opencodeChat.addFile", (uri?: vscode.Uri) => addFile(provider, uri)),
     vscode.commands.registerCommand("opencodeChat.restartServer", () => provider.restart()),
