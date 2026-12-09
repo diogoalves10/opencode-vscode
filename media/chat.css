@@ -180,6 +180,30 @@ pre.err { color: var(--vscode-errorForeground); }
 .chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-x { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 4px; line-height: 1.2; }
 
+/* menu de slash commands */
+.slash-menu {
+  flex: none; max-height: 240px; overflow-y: auto;
+  background: var(--vscode-dropdown-background, var(--vscode-editor-background));
+  border-top: 1px solid var(--vscode-panel-border);
+  padding: 4px;
+}
+.slash-item {
+  display: flex; gap: 8px; align-items: baseline; width: 100%;
+  background: transparent; border: 0; border-radius: 2px;
+  color: var(--vscode-foreground); padding: 3px 6px; cursor: pointer; text-align: left;
+}
+.slash-item.active {
+  background: var(--vscode-list-activeSelectionBackground, var(--vscode-button-background));
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-button-foreground));
+}
+.slash-name { font-family: var(--vscode-editor-font-family, monospace); flex: none; }
+.slash-desc {
+  color: var(--vscode-descriptionForeground); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.slash-item.active .slash-desc { color: inherit; opacity: 0.85; }
+.slash-empty { color: var(--vscode-descriptionForeground); padding: 3px 6px; }
+
 /* rodapé */
 .footer {
   position: sticky; bottom: 0; flex: none;

@@ -4,11 +4,27 @@
   const vscode = acquireVsCodeApi()
   const saved = vscode.getState() || {}
 
+  // Cópia dos incorporados de src/core/slash.ts, até a extensão enviar a lista.
+  const BUILTIN_SLASH_COMMANDS = [
+    { name: "new", description: "Nova sessão", source: "builtin" },
+    { name: "sessions", description: "Listar sessões", source: "builtin" },
+    { name: "compact", description: "Resumir a sessão (compactar contexto)", source: "builtin" },
+    { name: "model", description: "Escolher o modelo", source: "builtin" },
+    { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
+    { name: "build", description: "Mudar para o agente build", source: "builtin" },
+    { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
+    { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
+    { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
+  ]
+
   const S = {
     models: [],
     model: saved.model || "",
     agent: saved.agent || "",
     busy: false,
+    slashCommands: BUILTIN_SLASH_COMMANDS.map((c) => ({ ...c })),
+    slashIndex: 0,
+    slashDismissedFor: null,
     parts: new Map(), // partID -> { part, el }
     blocks: new Map(), // messageID -> elemento do bloco
     permissions: new Map(), // permissionID -> elemento
@@ -34,6 +50,25 @@
   }
   function esc(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+  }
+
+  // ---------- slash commands (duplica src/core/slash.ts: JS puro sem imports) ----------
+  function slashFold(s) {
+    return String(s || "")
+      .normalize("NFD")
+      .replace(/\p{M}/gu, "")
+      .toLowerCase()
+  }
+  function slashMenuQuery(text) {
+    if (!text.startsWith("/") || /\s/.test(text)) return undefined
+    return text.slice(1)
+  }
+  function filterSlashCommands(commands, query) {
+    const q = slashFold((query || "").trim().replace(/^\//, ""))
+    if (!q) return commands.slice()
+    const byPrefix = commands.filter((c) => slashFold(c.name).startsWith(q))
+    if (byPrefix.length > 0) return byPrefix
+    return commands.filter((c) => slashFold(c.name).includes(q) || slashFold(c.description).includes(q))
   }
 
   // ---------- markdown seguro ----------
@@ -229,6 +264,9 @@
   const list = h("div", "messages")
   list.setAttribute("role", "log")
   const chipsRow = h("div", "chips hidden")
+  const slashMenu = h("div", "slash-menu hidden")
+  slashMenu.setAttribute("role", "listbox")
+  slashMenu.setAttribute("aria-label", "Slash commands")
   const footer = h("div", "footer")
   const input = h("textarea", "input")
   input.rows = 2
@@ -237,7 +275,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, list, chipsRow, footer)
+  app.append(header, list, chipsRow, slashMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -265,14 +303,82 @@
       sendBtn.disabled = !input.value.trim()
     }
   }
+  function sendSlash(name, args) {
+    post({ type: "slash", name, args: args || "", modelID: S.model, agent: S.agent || "build" })
+    input.value = ""
+    S.slashIndex = 0
+    S.slashDismissedFor = null
+    autosize()
+    updateSend()
+    renderSlashMenu()
+  }
   function send() {
     const text = input.value.trim()
-    if (!text || S.busy) return
+    if (!text) return
+    // Texto começado por "/" fora do menu vai como slash (a extensão decide;
+    // comandos que precisam de agente idle são recusados lá). "/" sozinho
+    // não envia nada.
+    if (text.startsWith("/")) {
+      if (text === "/") return
+      const m = /^\/([^\s]*)(?:\s+([\s\S]*))?$/.exec(text)
+      if (m) {
+        sendSlash(m[1], (m[2] || "").trim())
+        return
+      }
+    }
+    if (S.busy) return
     post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
     input.value = ""
     autosize()
     updateSend()
   }
+
+  // ---------- menu de slash commands ----------
+  function slashFiltered() {
+    const q = slashMenuQuery(input.value)
+    if (q === undefined || S.slashDismissedFor === input.value) return null
+    return filterSlashCommands(S.slashCommands, q)
+  }
+  function renderSlashMenu() {
+    const items = slashFiltered()
+    if (!items) {
+      slashMenu.classList.add("hidden")
+      slashMenu.textContent = ""
+      return
+    }
+    if (S.slashIndex >= items.length) S.slashIndex = Math.max(0, items.length - 1)
+    if (S.slashIndex < 0) S.slashIndex = 0
+    slashMenu.textContent = ""
+    if (!items.length) {
+      slashMenu.append(h("div", "slash-empty", "Sem comandos correspondentes"))
+      slashMenu.classList.remove("hidden")
+      return
+    }
+    items.forEach((c, i) => {
+      const item = h("button", "slash-item" + (i === S.slashIndex ? " active" : ""))
+      item.type = "button"
+      item.setAttribute("role", "option")
+      item.setAttribute("aria-selected", String(i === S.slashIndex))
+      item.dataset.slashName = c.name
+      item.append(h("span", "slash-name", "/" + c.name), h("span", "slash-desc", c.description || ""))
+      slashMenu.append(item)
+    })
+    slashMenu.classList.remove("hidden")
+  }
+  function chooseSlash() {
+    const items = slashFiltered()
+    if (!items || !items.length) return false
+    const c = items[Math.min(S.slashIndex, items.length - 1)]
+    sendSlash(c.name, "")
+    return true
+  }
+  // mousedown (não click) com preventDefault: escolhe sem perder o foco do input.
+  slashMenu.addEventListener("mousedown", (e) => {
+    const item = e.target.closest ? e.target.closest(".slash-item") : null
+    if (!item) return
+    e.preventDefault()
+    sendSlash(item.dataset.slashName || "", "")
+  })
   function autosize() {
     input.style.height = "auto"
     input.style.height = Math.min(input.scrollHeight, 160) + "px"
@@ -281,9 +387,35 @@
   input.addEventListener("input", () => {
     autosize()
     updateSend()
+    S.slashIndex = 0
+    if (S.slashDismissedFor !== null && input.value !== S.slashDismissedFor) S.slashDismissedFor = null
+    renderSlashMenu()
   })
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    if (e.isComposing) return
+    const menuVisible = !slashMenu.classList.contains("hidden")
+    if (menuVisible && e.key === "Escape") {
+      e.preventDefault()
+      S.slashDismissedFor = input.value
+      renderSlashMenu()
+      return
+    }
+    const items = slashFiltered()
+    if (menuVisible && items && items.length && !e.shiftKey) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault()
+        const dir = e.key === "ArrowDown" ? 1 : -1
+        S.slashIndex = (S.slashIndex + dir + items.length) % items.length
+        renderSlashMenu()
+        return
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault()
+        chooseSlash()
+        return
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
       send()
     }
@@ -582,7 +714,22 @@
         S.blocks.clear()
         S.permissions.clear()
         S.dirty.clear()
-        list.append(h("div", "separator", "Nova sessão"))
+        list.append(h("div", "separator", m.label || "Nova sessão"))
+        break
+      case "slashCommands":
+        if (Array.isArray(m.commands) && m.commands.length) {
+          S.slashCommands = m.commands
+          S.slashIndex = 0
+          renderSlashMenu()
+        }
+        break
+      case "agentChanged":
+        setAgent(m.agent)
+        break
+      case "modelChanged":
+        S.model = m.modelID || S.model
+        if (S.models.some((o) => o.modelID === S.model)) modelSel.value = S.model
+        saveState()
         break
       case "userMessage":
         userMessage(m)

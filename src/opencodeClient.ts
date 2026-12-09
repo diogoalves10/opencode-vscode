@@ -1,6 +1,6 @@
 import { createOpencodeClient, type Event, type OpencodeClient, type Part } from "@opencode-ai/sdk"
 import type * as vscode from "vscode"
-import type { BridgeEvent, IOpencodeBridge, PromptArgs } from "./bridgeTypes"
+import type { BridgeEvent, CommandArgs, IOpencodeBridge, PromptArgs } from "./bridgeTypes"
 import {
   classifyRetry,
   errText,
@@ -10,8 +10,9 @@ import {
   toPermissionRequestAny,
   toUiPart,
 } from "./core/events"
+import { sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
-import type { PermissionRequest, SessionSummary, UiPart } from "./protocol"
+import type { PermissionRequest, SessionSummary, SlashCommandOption, UiPart } from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
 
@@ -65,6 +66,61 @@ export class OpencodeBridge implements IOpencodeBridge {
     return summary
   }
 
+  async listCommands(): Promise<SlashCommandOption[]> {
+    const res = await this.client.command.list({ query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível listar os comandos: ${errText(res.error)}`)
+    return toProjectSlashCommands(res.data)
+  }
+
+  async summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void> {
+    this.activeModelLabel = `${providerID}/${modelID}`
+    const res = await this.client.session.summarize({
+      path: { id: sessionID },
+      query: this.query,
+      body: { providerID, modelID },
+    })
+    if (res.error) throw new Error(`Não foi possível resumir a sessão: ${errText(res.error)}`)
+  }
+
+  async revertSession(sessionID: string, messageID: string): Promise<void> {
+    const res = await this.client.session.revert({
+      path: { id: sessionID },
+      query: this.query,
+      body: { messageID },
+    })
+    if (res.error) throw new Error(`Não foi possível desfazer a mensagem: ${errText(res.error)}`)
+  }
+
+  async unrevertSession(sessionID: string): Promise<void> {
+    const res = await this.client.session.unrevert({ path: { id: sessionID }, query: this.query })
+    if (res.error) throw new Error(`Não foi possível refazer a mensagem: ${errText(res.error)}`)
+  }
+
+  async initSession(sessionID: string, providerID: string, modelID: string, messageID: string): Promise<void> {
+    this.activeModelLabel = `${providerID}/${modelID}`
+    const res = await this.client.session.init({
+      path: { id: sessionID },
+      query: this.query,
+      body: { providerID, modelID, messageID },
+    })
+    if (res.error) throw new Error(`Não foi possível criar o AGENTS.md: ${errText(res.error)}`)
+  }
+
+  async runCommand(sessionID: string, args: CommandArgs): Promise<void> {
+    if (args.model) this.activeModelLabel = args.model
+    const res = await this.client.session.command({
+      path: { id: sessionID },
+      query: this.query,
+      body: {
+        command: args.command,
+        arguments: args.arguments,
+        ...(args.agent ? { agent: args.agent } : {}),
+        ...(args.model ? { model: args.model } : {}),
+      },
+    })
+    if (res.error) throw new Error(`Não foi possível executar o comando: ${errText(res.error)}`)
+  }
+
   async prompt(sessionID: string, args: PromptArgs): Promise<void> {
     // O ChatViewProvider passa o modelo em uso nestes args; guardamos o rótulo para a mensagem de quota.
     this.activeModelLabel = `${args.providerID}/${args.modelID}`
@@ -116,8 +172,19 @@ export class OpencodeBridge implements IOpencodeBridge {
   ): Promise<Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }>> {
     const res = await this.client.session.messages({ path: { id: sessionID }, query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível carregar o histórico: ${errText(res.error)}`)
+    // O servidor não filtra as mensagens revertidas no GET messages (só marca
+    // revert.messageID na sessão): sem o corte, o histórico repunha o desfeito.
+    // Se a leitura da sessão falhar, mostra tudo como antes.
+    let revertMessageID: string | undefined
+    try {
+      const sess = await this.client.session.get({ path: { id: sessionID }, query: this.query })
+      if (!sess.error && sess.data) revertMessageID = sess.data.revert?.messageID
+    } catch {
+      revertMessageID = undefined
+    }
+    const visible = sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
     const out: Array<{ role: "user"; id: string; text: string } | { role: "assistant"; parts: UiPart[] }> = []
-    for (const m of res.data) {
+    for (const m of visible) {
       this.roles.set(m.info.id, m.info.role)
       if (m.info.role === "user") {
         const text = m.parts

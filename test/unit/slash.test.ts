@@ -1,0 +1,215 @@
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import {
+  BUILTIN_SLASH_COMMANDS,
+  filterSlashCommands,
+  findModelOption,
+  lastUserMessageID,
+  parseSlash,
+  slashCommandOptions,
+  slashMenuQuery,
+  sliceBeforeRevert,
+  toProjectSlashCommands,
+  toServerMessageID,
+} from "../../src/core/slash.ts"
+import type { ModelOption, SlashCommandOption } from "../../src/protocol.ts"
+
+function option(name: string, description: string, source: "builtin" | "project"): SlashCommandOption {
+  return { name, description, source }
+}
+
+// ---------- parseSlash ----------
+
+test("parseSlash: texto sem / inicial não é comando", () => {
+  assert.equal(parseSlash("olá"), undefined)
+  assert.equal(parseSlash(""), undefined)
+  assert.equal(parseSlash("compact"), undefined)
+  assert.equal(parseSlash("diz /compact"), undefined)
+  assert.equal(parseSlash(" /compact"), undefined)
+})
+
+test("parseSlash: cada incorporado tem a sua espécie, sem argumentos", () => {
+  const cases: Array<[string, string]> = [
+    ["/new", "new"],
+    ["/sessions", "sessions"],
+    ["/compact", "compact"],
+    ["/model", "model"],
+    ["/plan", "plan"],
+    ["/build", "build"],
+    ["/undo", "undo"],
+    ["/redo", "redo"],
+    ["/init", "init"],
+  ]
+  for (const [text, kind] of cases) {
+    assert.deepEqual(parseSlash(text), { name: text.slice(1), args: "", kind })
+  }
+})
+
+test("parseSlash: argumentos são o resto da linha, aparados nas pontas", () => {
+  assert.deepEqual(parseSlash("/model  gateway/executor  "), {
+    name: "model",
+    args: "gateway/executor",
+    kind: "model",
+  })
+  assert.deepEqual(parseSlash("/compact agora  por favor"), {
+    name: "compact",
+    args: "agora  por favor",
+    kind: "compact",
+  })
+  assert.deepEqual(parseSlash("/rever tudo\nsegunda linha"), {
+    name: "rever",
+    args: "tudo\nsegunda linha",
+    kind: "command",
+  })
+})
+
+test("parseSlash: caixa do nome não importa para incorporados, mas fica guardada", () => {
+  assert.deepEqual(parseSlash("/NEW"), { name: "NEW", args: "", kind: "new" })
+  assert.deepEqual(parseSlash("/Compact x"), { name: "Compact", args: "x", kind: "compact" })
+})
+
+test("parseSlash: / sozinho é unknown; outro nome é command do projeto", () => {
+  assert.deepEqual(parseSlash("/"), { name: "", args: "", kind: "unknown" })
+  assert.deepEqual(parseSlash("/meu-comando faz isto"), {
+    name: "meu-comando",
+    args: "faz isto",
+    kind: "command",
+  })
+})
+
+// ---------- slashMenuQuery ----------
+
+test("slashMenuQuery: aberto só com uma palavra começada por /", () => {
+  assert.equal(slashMenuQuery("/"), "")
+  assert.equal(slashMenuQuery("/ne"), "ne")
+  assert.equal(slashMenuQuery("/new extra"), undefined)
+  assert.equal(slashMenuQuery("/new\n"), undefined)
+  assert.equal(slashMenuQuery("olá"), undefined)
+  assert.equal(slashMenuQuery(""), undefined)
+})
+
+// ---------- comandos do projeto ----------
+
+test("toProjectSlashCommands: converte a forma do SDK e ordena por nome", () => {
+  const out = toProjectSlashCommands([
+    { name: "rever", description: "Revê o diff", template: "revê $ARGUMENTS", agent: "build" },
+    { name: "/testar", description: "Corre os testes" },
+    { name: "ajuda" },
+  ])
+  assert.deepEqual(out, [
+    option("ajuda", "Comando do projeto", "project"),
+    option("rever", "Revê o diff", "project"),
+    option("testar", "Corre os testes", "project"),
+  ])
+})
+
+test("toProjectSlashCommands: descarta inválidos, incorporados e repetidos", () => {
+  const out = toProjectSlashCommands([
+    { name: "new", description: "Do projeto" },
+    { name: "/PLAN" },
+    { name: "rever", description: "Primeira" },
+    { name: "REVER", description: "Segunda" },
+    { name: "" },
+    { name: 42 },
+    { description: "sem nome" },
+    "lixo",
+    null,
+  ])
+  assert.deepEqual(out, [option("rever", "Primeira", "project")])
+})
+
+test("toProjectSlashCommands: não-lista vale por lista vazia; descrição é limpa e truncada", () => {
+  assert.deepEqual(toProjectSlashCommands(undefined), [])
+  assert.deepEqual(toProjectSlashCommands({ name: "x" }), [])
+  const long = toProjectSlashCommands([{ name: "x", description: "  " + "a".repeat(150) + "  " }])
+  assert.equal(long[0].description.length, 121)
+  assert.ok(long[0].description.endsWith("…"))
+})
+
+test("slashCommandOptions: incorporados primeiro, projeto depois, sem duplicados", () => {
+  const out = slashCommandOptions([
+    option("compact", "Do projeto", "project"),
+    option("rever", "Revê", "project"),
+    option("REVER", "Outra vez", "project"),
+  ])
+  assert.deepEqual(
+    out.slice(0, BUILTIN_SLASH_COMMANDS.length).map((c) => c.name),
+    BUILTIN_SLASH_COMMANDS.map((c) => c.name),
+  )
+  assert.deepEqual(out[out.length - 1], option("rever", "Revê", "project"))
+  assert.equal(out.filter((c) => c.name.toLowerCase() === "compact").length, 1)
+})
+
+// ---------- filtro do menu ----------
+
+test("filterSlashCommands: vazio mostra todos; prefixo e caixa ignorados", () => {
+  const commands = slashCommandOptions([option("rever", "Revê o diff", "project")])
+  assert.equal(filterSlashCommands(commands, "").length, commands.length)
+  assert.deepEqual(filterSlashCommands(commands, "ne").map((c) => c.name), ["new"])
+  assert.deepEqual(filterSlashCommands(commands, "SESS").map((c) => c.name), ["sessions"])
+  assert.deepEqual(filterSlashCommands(commands, "/pla").map((c) => c.name), ["plan"])
+})
+
+test("filterSlashCommands: procura na descrição sem diacríticos; sem casos devolve vazio", () => {
+  const commands = slashCommandOptions([option("rever", "Revê o diff", "project")])
+  assert.deepEqual(filterSlashCommands(commands, "sessoes").map((c) => c.name), ["sessions"])
+  assert.deepEqual(filterSlashCommands(commands, "diff").map((c) => c.name), ["rever"])
+  assert.deepEqual(filterSlashCommands(commands, "zzz"), [])
+})
+
+// ---------- auxiliares do undo/redo ----------
+
+test("lastUserMessageID: última do utilizador com id, ou undefined", () => {
+  assert.equal(
+    lastUserMessageID([
+      { role: "user", id: "u1" },
+      { role: "assistant" },
+      { role: "user", id: "u2" },
+      { role: "assistant" },
+    ]),
+    "u2",
+  )
+  assert.equal(lastUserMessageID([{ role: "assistant" }, { role: "user" }]), undefined)
+  assert.equal(lastUserMessageID([]), undefined)
+})
+
+test("sliceBeforeRevert: corta na mensagem revertida, sem mexer na entrada", () => {
+  const msgs = [{ id: "u1" }, { id: "a1" }, { id: "u2" }, { id: "a2" }]
+  assert.deepEqual(sliceBeforeRevert(msgs, "u2", (m) => m.id).map((m) => m.id), ["u1", "a1"])
+  assert.deepEqual(sliceBeforeRevert(msgs, undefined, (m) => m.id), msgs)
+  assert.deepEqual(sliceBeforeRevert(msgs, "inexistente", (m) => m.id), msgs)
+  assert.equal(msgs.length, 4)
+})
+
+// ---------- /model <texto> ----------
+
+const MODELS: ModelOption[] = [
+  { label: "executor · proxy", modelID: "gateway/executor" },
+  { label: "Muse Ember · proxy", modelID: "gateway/muse-ember" },
+  { label: "mini · Go", modelID: "opencode-go/minimax-m4" },
+]
+
+test("findModelOption: exato por modelID e por rótulo, depois inclusão", () => {
+  assert.equal(findModelOption(MODELS, "gateway/muse-ember")?.modelID, "gateway/muse-ember")
+  assert.equal(findModelOption(MODELS, "Mini · go")?.modelID, "opencode-go/minimax-m4")
+  assert.equal(findModelOption(MODELS, "ember")?.modelID, "gateway/muse-ember")
+  assert.equal(findModelOption(MODELS, "minimax")?.modelID, "opencode-go/minimax-m4")
+})
+
+test("toServerMessageID: formato msg_ + 26 alfanuméricos, a partir do UUID sem traços", () => {
+  // O UUID que o servidor real rejeitou no /init (sem o msg_), via e2e.
+  const id = toServerMessageID("00000000-0000-1000-0000-000000000001")
+  assert.equal(id, "msg_00000000000010000000000000")
+  assert.match(id, /^msg_[0-9a-zA-Z]{26}$/)
+  assert.equal(toServerMessageID("00000000000010000000000000"), id)
+  assert.notEqual(
+    toServerMessageID("11111111-2222-3333-4444-555555555555"),
+    toServerMessageID("99999999-8888-7777-6666-555555555555"),
+  )
+})
+
+test("findModelOption: sem correspondência (ou texto vazio) devolve undefined", () => {
+  assert.equal(findModelOption(MODELS, "nao-existe"), undefined)
+  assert.equal(findModelOption(MODELS, "  "), undefined)
+  assert.equal(findModelOption([], "x"), undefined)
+})

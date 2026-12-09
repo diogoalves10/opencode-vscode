@@ -3,7 +3,7 @@
  * e o controlador da vista (src/chatView.ts).
  */
 import type * as vscode from "vscode"
-import type { AgentName, PermissionRequest, SessionSummary, UiPart } from "./protocol"
+import type { AgentName, PermissionRequest, SessionSummary, SlashCommandOption, UiPart } from "./protocol"
 
 /** Parts aceites no prompt (subconjunto de TextPartInput / FilePartInput do SDK v1). */
 export type PromptPart =
@@ -15,6 +15,15 @@ export interface PromptArgs {
   providerID: string
   modelID: string
   agent: AgentName
+}
+
+/** Argumentos de um comando do projeto (`session.command` do SDK v1). */
+export interface CommandArgs {
+  command: string
+  arguments: string
+  agent?: AgentName
+  /** `"provider/modelo"`, como o campo `model` do SDK v1. */
+  model?: string
 }
 
 /** Eventos do servidor, já filtrados e convertidos para o formato da UI. */
@@ -53,6 +62,18 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * "switch", quem guarda a sessão activa é o `ChatViewProvider`.
    */
   switchSession(sessionID: string): Promise<SessionSummary>
+  /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
+  listCommands(): Promise<SlashCommandOption[]>
+  /** `/compact`: resume a sessão com o modelo dado (`session.summarize`). */
+  summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void>
+  /** `/undo`: reverte a partir da mensagem dada (`session.revert`); repõe ficheiros do projeto inteiro. */
+  revertSession(sessionID: string, messageID: string): Promise<void>
+  /** `/redo`: repõe as mensagens revertidas (`session.unrevert`); repõe ficheiros do projeto inteiro. */
+  unrevertSession(sessionID: string): Promise<void>
+  /** `/init`: cria/atualiza o `AGENTS.md` (`session.init`); `messageID` tem de ser `msg_`+26. */
+  initSession(sessionID: string, providerID: string, modelID: string, messageID: string): Promise<void>
+  /** Comando do projeto (`session.command`); a resposta chega por eventos SSE. */
+  runCommand(sessionID: string, args: CommandArgs): Promise<void>
   /** Envia o prompt sem bloquear (prompt_async). Resolve quando o servidor aceita o pedido. */
   prompt(sessionID: string, args: PromptArgs): Promise<void>
   abort(sessionID: string): Promise<void>

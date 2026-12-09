@@ -5,6 +5,13 @@ import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "
 import type { ChipWithPart } from "./context"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
+import {
+  findModelOption,
+  lastUserMessageID,
+  parseSlash,
+  slashCommandOptions,
+  toServerMessageID,
+} from "./core/slash"
 import { isInsideFolders, parseFileRef } from "./core/paths"
 import { PendingPermissions } from "./core/permissions"
 import { sessionListItems } from "./core/sessions"
@@ -315,6 +322,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return this.onReady()
       case "send":
         return this.send(msg.text, msg.modelID, msg.agent)
+      case "slash":
+        return this.slash(msg.name, msg.args, msg.modelID, msg.agent)
       case "abort":
         if (this.bridge && this.sessionID) await this.bridge.abort(this.sessionID)
         return
@@ -346,22 +355,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       await this.replayHistory(this.bridge, this.sessionID)
       this.postChips()
       this.postPendingPermissions()
+      void this.postSlashCommands()
       await this.resync()
       return
     }
     await this.ensureConnected()
   }
 
+  private modelOptions(): ModelOption[] {
+    const models = vscode.workspace.getConfiguration("opencodeChat").get<ModelOption[]>("models") ?? []
+    return models.length > 0 ? models : DEFAULT_MODELS
+  }
+
   private initMessage(): ToWebview {
-    const cfg = vscode.workspace.getConfiguration("opencodeChat")
-    const models = cfg.get<ModelOption[]>("models") ?? []
-    const list = models.length > 0 ? models : DEFAULT_MODELS
+    const list = this.modelOptions()
     return {
       type: "init",
       models: list,
       defaultModelID: list[0].modelID,
-      defaultAgent: cfg.get<AgentName>("defaultAgent") ?? "build",
+      defaultAgent: vscode.workspace.getConfiguration("opencodeChat").get<AgentName>("defaultAgent") ?? "build",
     }
+  }
+
+  /** Lista completa do menu de slash commands para o webview; falha só fica no canal de saída. */
+  private async postSlashCommands(): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) return
+    try {
+      const project = await bridge.listCommands()
+      if (this.bridge !== bridge) return
+      this.post({ type: "slashCommands", commands: slashCommandOptions(project) })
+    } catch (err) {
+      this.output.appendLine(`[chat] listar comandos falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** `"provider/modelo"` do input, com o provider configurado como reserva. */
+  private parseModel(modelID: string): { providerID: string; modelID: string } {
+    const fallbackProviderID =
+      vscode.workspace.getConfiguration("opencodeChat").get<string>("providerID") ?? "opencode-go"
+    return parseModelID(modelID, fallbackProviderID)
   }
 
   // ---------- Ligação ao servidor ----------
@@ -457,6 +490,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.busy = false
       this.post({ type: "sessionReset", sessionID: sid })
       this.post({ type: "status", state: "ready" })
+      void this.postSlashCommands()
       if (initial.restored) {
         // Sessão guardada reposta (reabrir o VS Code / reiniciar o servidor):
         // o histórico repõe-se já a seguir ao reset, que o apagaria.
@@ -519,9 +553,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.busy = true
       this.post({ type: "status", state: "busy" })
       // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
-      const fallbackProviderID =
-        vscode.workspace.getConfiguration("opencodeChat").get<string>("providerID") ?? "opencode-go"
-      const parsed = parseModelID(modelID, fallbackProviderID)
+      const parsed = this.parseModel(modelID)
       try {
         await bridge.prompt(sid, { parts, providerID: parsed.providerID, modelID: parsed.modelID, agent })
       } catch (err) {
@@ -533,6 +565,158 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.postChips()
     } catch (err) {
       this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  /**
+   * Slash commands (T11). `/new`/`/sessions` reusam T10; `/plan`/`/build` só
+   * respondem `agentChanged`; `/model` abre um QuickPick (ou escolhe pelos
+   * argumentos). Os restantes exigem sessão idle e os que geram resposta
+   * mostram a invocação e deixam-na chegar por eventos.
+   */
+  private async slash(name: string, args: string, modelID: string, agent: AgentName): Promise<void> {
+    const parsed = parseSlash(`/${name}${args ? ` ${args}` : ""}`)
+    if (!parsed || parsed.kind === "unknown") {
+      this.post({ type: "error", message: `Comando desconhecido: /${name}` })
+      return
+    }
+    switch (parsed.kind) {
+      case "new":
+        return this.newSession()
+      case "sessions":
+        return this.showSessions()
+      case "plan":
+        this.post({ type: "agentChanged", agent: "plan" })
+        return
+      case "build":
+        this.post({ type: "agentChanged", agent: "build" })
+        return
+      case "model":
+        return this.pickModel(parsed.args)
+      default:
+        return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
+    }
+  }
+
+  private async pickModel(args: string): Promise<void> {
+    const models = this.modelOptions()
+    if (args.trim()) {
+      const found = findModelOption(models, args)
+      if (!found) {
+        this.post({ type: "error", message: `Modelo não encontrado: ${args.trim()}` })
+        return
+      }
+      this.post({ type: "modelChanged", modelID: found.modelID })
+      return
+    }
+    const pick = await vscode.window.showQuickPick(
+      models.map((m) => ({ label: m.label, description: m.modelID, modelID: m.modelID })),
+      { title: "Modelo", placeHolder: "Escolhe um modelo" },
+    )
+    if (pick) this.post({ type: "modelChanged", modelID: pick.modelID })
+  }
+
+  /**
+   * Confirmação modal de `/undo` e `/redo`: o revert/unrevert do OpenCode
+   * repõem ficheiros do projeto inteiro a partir de snapshots e podem apagar
+   * alterações feitas fora do agente (incidente T06c/T11).
+   */
+  private async confirmRevertRedo(action: string): Promise<boolean> {
+    const confirm = await vscode.window.showWarningMessage(
+      "Isto repõe ficheiros do projeto para o estado desse ponto. Alterações feitas depois, incluindo as tuas, podem perder-se.",
+      { modal: true },
+      action,
+    )
+    return confirm === action
+  }
+
+  private async serverSlash(
+    name: string,
+    args: string,
+    kind: "compact" | "undo" | "redo" | "init" | "command",
+    modelID: string,
+    agent: AgentName,
+  ): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const invocation = `/${name}${args ? ` ${args}` : ""}`
+      const parsed = this.parseModel(modelID || this.modelOptions()[0].modelID)
+
+      if (kind === "undo") {
+        const targetID = lastUserMessageID(await bridge.history(sid))
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        if (!targetID) {
+          this.post({ type: "error", message: "Não há mensagem para desfazer." })
+          return
+        }
+        if (!(await this.confirmRevertRedo("Desfazer"))) return
+        await bridge.revertSession(sid, targetID)
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem desfeita" })
+        await this.replayHistory(bridge, sid)
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        await this.resync()
+        return
+      }
+      if (kind === "redo") {
+        if (!(await this.confirmRevertRedo("Refazer"))) return
+        await bridge.unrevertSession(sid)
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
+        await this.replayHistory(bridge, sid)
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        await this.resync()
+        return
+      }
+
+      if (kind === "command") {
+        const project = await bridge.listCommands()
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        const found = project.find((c) => c.name.toLowerCase() === name.toLowerCase())
+        if (!found) {
+          this.post({ type: "error", message: `Comando desconhecido: /${name}` })
+          return
+        }
+        this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
+        this.busy = true
+        this.post({ type: "status", state: "busy" })
+        await bridge.runCommand(sid, {
+          command: found.name,
+          arguments: args,
+          agent,
+          model: `${parsed.providerID}/${parsed.modelID}`,
+        })
+        if (this.bridge === bridge && this.sessionID === sid) await this.resync()
+        return
+      }
+
+      // compact / init: mostram a invocação; a resposta chega por eventos.
+      this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
+      this.busy = true
+      this.post({ type: "status", state: "busy" })
+      if (kind === "compact") {
+        await bridge.summarizeSession(sid, parsed.providerID, parsed.modelID)
+      } else {
+        // O servidor exige messageID "msg_"+26 no session.init (um UUID puro
+        // é rejeitado); ver toServerMessageID em src/core/slash.ts.
+        await bridge.initSession(sid, parsed.providerID, parsed.modelID, toServerMessageID(randomUUID()))
+      }
+      if (this.bridge === bridge && this.sessionID === sid) await this.resync()
+    } catch (err) {
+      this.busy = false
+      this.output.appendLine(`[chat] comando /${name} falhou: ${errorMessage(err)}`)
       this.post({ type: "error", message: errorMessage(err) })
       this.post({ type: "status", state: "error", message: errorMessage(err) })
     }

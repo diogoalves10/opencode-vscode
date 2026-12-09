@@ -44,6 +44,13 @@ export type UiPart =
       tokens?: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
     }
 
+/** Opção do menu de slash commands (`/` no input): incorporado ou do projeto (`GET /command`). */
+export interface SlashCommandOption {
+  name: string
+  description: string
+  source: "builtin" | "project"
+}
+
 /** Resumo de uma sessão do servidor, para a lista de sessões. */
 export interface SessionSummary {
   id: string
@@ -66,6 +73,8 @@ export interface PermissionRequest {
 export type FromWebview =
   | { type: "ready" }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
+  /** Slash command confirmado no input: `name` sem `/`, `args` é o resto da linha. */
+  | { type: "slash"; name: string; args: string; modelID: string; agent: AgentName }
   | { type: "abort" }
   | { type: "newSession" }
   /** Botão "Sessões": a extensão lista as sessões (`listSessions` da bridge) num QuickPick para retomar/apagar. */
@@ -86,7 +95,12 @@ export type ToWebview =
       defaultAgent: AgentName
     }
   | { type: "status"; state: "starting" | "ready" | "busy" | "idle" | "error"; message?: string }
-  | { type: "sessionReset"; sessionID: string }
+  /** `label` é o texto do separador (omissão mantém "Nova sessão"); usado pelo `/undo`/`/redo`. */
+  | { type: "sessionReset"; sessionID: string; label?: string }
+  /** Lista completa do menu de slash commands (incorporados + projeto), para o webview filtrar. */
+  | { type: "slashCommands"; commands: SlashCommandOption[] }
+  | { type: "agentChanged"; agent: AgentName }
+  | { type: "modelChanged"; modelID: string }
   /** Mensagem do utilizador, mostrada logo ao enviar. */
   | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }
   /** Cria ou substitui uma part (identificada por part.id). */

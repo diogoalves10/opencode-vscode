@@ -1,0 +1,243 @@
+/**
+ * Lógica pura dos slash commands (sem imports de `vscode`, testável em Node):
+ * parsing de `/comando argumentos`, catálogo de comandos incorporados,
+ * conversão dos comandos do projeto vindos de `GET /command` do SDK v1,
+ * filtragem do menu e dois auxiliares do `/undo`/`/redo` (última mensagem do
+ * utilizador e mensagens visíveis antes de um revert).
+ *
+ * Só importa tipos do protocolo: um import de valor sem extensão não
+ * resolveria quando o Node corre os testes `.ts` como ESM.
+ */
+import type { ModelOption, SlashCommandOption } from "../protocol"
+
+/** O que um slash command faz: um incorporado, um comando do projeto ou nenhum reconhecido. */
+export type SlashKind =
+  | "new"
+  | "sessions"
+  | "compact"
+  | "model"
+  | "plan"
+  | "build"
+  | "undo"
+  | "redo"
+  | "init"
+  | "command"
+  | "unknown"
+
+/** Resultado de `parseSlash`: nome tal como foi escrito (sem `/`), resto da linha e espécie. */
+export interface ParsedSlash {
+  name: string
+  args: string
+  kind: SlashKind
+}
+
+/** Nome (minúsculas, sem `/`) -> espécie, para os comandos incorporados. */
+const BUILTIN_KINDS: Record<string, SlashKind> = {
+  new: "new",
+  sessions: "sessions",
+  compact: "compact",
+  model: "model",
+  plan: "plan",
+  build: "build",
+  undo: "undo",
+  redo: "redo",
+  init: "init",
+}
+
+/** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
+export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
+  { name: "new", description: "Nova sessão", source: "builtin" },
+  { name: "sessions", description: "Listar sessões", source: "builtin" },
+  { name: "compact", description: "Resumir a sessão (compactar contexto)", source: "builtin" },
+  { name: "model", description: "Escolher o modelo", source: "builtin" },
+  { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
+  { name: "build", description: "Mudar para o agente build", source: "builtin" },
+  { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
+  { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
+  { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
+]
+
+const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"
+const DESCRIPTION_MAX = 120
+
+/** Espécie de um nome incorporado (sem `/`, qualquer caixa) ou `undefined` se não for incorporado. */
+export function builtinSlashKind(name: string): SlashKind | undefined {
+  return BUILTIN_KINDS[name.trim().replace(/^\//, "").toLowerCase()]
+}
+
+/**
+ * Analisa um texto de slash command: só conta quando começa por `/` (sem
+ * espaços à frente). O nome é a primeira palavra, tal como foi escrita; os
+ * argumentos são o resto da linha, com as pontas aparadas (o interior fica
+ * como está). Sem nome (`"/"`) a espécie é `"unknown"`; um nome que não seja
+ * incorporado é `"command"` — quem chama confirma contra os comandos do
+ * projeto, porque o parser não conhece essa lista. A caixa do nome não
+ * importa para os incorporados (`"/NEW"` é `new`).
+ */
+export function parseSlash(text: string): ParsedSlash | undefined {
+  if (!text.startsWith("/")) return undefined
+  const m = /^\/([^\s]*)(?:\s+([\s\S]*))?$/.exec(text)
+  if (!m) return undefined
+  const name = m[1]
+  const args = (m[2] ?? "").trim()
+  const builtin = builtinSlashKind(name)
+  const kind: SlashKind = builtin ?? (name === "" ? "unknown" : "command")
+  return { name, args, kind }
+}
+
+/**
+ * Fragmento que o utilizador está a escrever para o menu, ou `undefined`
+ * quando o menu deve estar fechado: só enquanto o texto é uma única palavra
+ * começada por `/` (um espaço — argumentos a começar — fecha o menu).
+ * `"/"` devolve `""` (menu aberto com todos os comandos).
+ */
+export function slashMenuQuery(text: string): string | undefined {
+  if (!text.startsWith("/") || /\s/.test(text)) return undefined
+  return text.slice(1)
+}
+
+/** Minúsculas sem diacríticos, para filtrar "sessoes" sobre "sessões". */
+function fold(s: string): string {
+  return s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
+}
+
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+}
+
+/** Nome limpo de um comando: sem espaços nas pontas nem `/` inicial; vazio se não for utilizável. */
+function cleanName(v: unknown): string {
+  if (typeof v !== "string") return ""
+  return v.trim().replace(/^\//, "").trim()
+}
+
+function cleanDescription(v: unknown): string {
+  if (typeof v !== "string") return PROJECT_DESCRIPTION_FALLBACK
+  const cleaned = v.trim().replace(/\s+/g, " ")
+  if (!cleaned) return PROJECT_DESCRIPTION_FALLBACK
+  return cleaned.length > DESCRIPTION_MAX ? cleaned.slice(0, DESCRIPTION_MAX) + "…" : cleaned
+}
+
+/**
+ * Converte a lista de `GET /command` (`{name, description?, template, …}` do
+ * SDK v1) em opções do projeto: descarta entradas sem nome utilizável e as
+ * que colidem com um incorporado (o incorporado ganha — é ele que o parser
+ * reconhece), fica com a primeira de cada nome repetido (caixa ignorada) e
+ * ordena por nome. Entrada que não seja uma lista vale por lista vazia.
+ */
+export function toProjectSlashCommands(raw: unknown): SlashCommandOption[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: SlashCommandOption[] = []
+  for (const item of raw) {
+    const rec = asRecord(item)
+    const name = rec ? cleanName(rec.name) : ""
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (BUILTIN_KINDS[key] !== undefined || seen.has(key)) continue
+    seen.add(key)
+    out.push({ name, description: cleanDescription(rec?.description), source: "project" })
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name, "pt-PT"))
+}
+
+/**
+ * Lista completa do menu: incorporados primeiro (na ordem do catálogo), depois
+ * os do projeto já convertidos — sem duplicar nomes de incorporados nem
+ * repetidos, por ordem de nome. Devolve objectos novos, nunca os de entrada.
+ */
+export function slashCommandOptions(project: readonly SlashCommandOption[]): SlashCommandOption[] {
+  const builtinNames = new Set(BUILTIN_SLASH_COMMANDS.map((c) => c.name.toLowerCase()))
+  const seen = new Set<string>()
+  const extra: SlashCommandOption[] = []
+  for (const item of project) {
+    const name = cleanName(item?.name)
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (builtinNames.has(key) || seen.has(key)) continue
+    seen.add(key)
+    extra.push({ name, description: cleanDescription(item.description), source: "project" })
+  }
+  extra.sort((a, b) => a.name.localeCompare(b.name, "pt-PT"))
+  return [...BUILTIN_SLASH_COMMANDS.map((c) => ({ ...c })), ...extra]
+}
+
+/**
+ * Filtra o menu pelo fragmento escrito (sem `/`): primeiro os nomes com esse
+ * prefixo; se nenhum começa assim, os nomes ou descrições que o contêm
+ * algures — tudo sem caixa nem diacríticos. O primeiro nível evita que
+ * "sess" também traga os comandos cuja descrição menciona "sessão".
+ * Fragmento vazio devolve a lista toda, por esta ordem.
+ */
+export function filterSlashCommands(
+  commands: readonly SlashCommandOption[],
+  query: string,
+): SlashCommandOption[] {
+  const q = fold(query.trim().replace(/^\//, ""))
+  if (!q) return [...commands]
+  const byPrefix = commands.filter((c) => fold(c.name).startsWith(q))
+  if (byPrefix.length > 0) return byPrefix
+  return commands.filter((c) => fold(c.name).includes(q) || fold(c.description).includes(q))
+}
+
+/**
+ * Última mensagem do utilizador de um histórico já convertido (as do
+ * assistente não trazem `id` nesse formato), ou `undefined` se não houver
+ * nenhuma. É o alvo do `/undo`.
+ */
+export function lastUserMessageID(
+  messages: readonly { role: string; id?: string }[],
+): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === "user" && m.id) return m.id
+  }
+  return undefined
+}
+
+/**
+ * Mensagens visíveis antes de um revert: tudo antes da primeira com o
+ * `revert.messageID` da sessão (essa e as seguintes estão desfeitas; o
+ * `/redo` repõe-as todas ao limpar o revert). Sem revert, ou se a mensagem
+ * não estiver na lista, devolve a lista toda. Procura por posição, não
+ * compara ids como texto. Não mexe na lista de entrada.
+ */
+export function sliceBeforeRevert<T>(
+  items: readonly T[],
+  revertMessageID: string | undefined,
+  idOf: (item: T) => string,
+): T[] {
+  if (!revertMessageID) return [...items]
+  const idx = items.findIndex((item) => idOf(item) === revertMessageID)
+  return idx < 0 ? [...items] : items.slice(0, idx)
+}
+
+/**
+ * ID de mensagem no formato que o servidor aceita no `session.init`:
+ * `"msg_"` + 26 caracteres alfanuméricos (a forma dos IDs reais, ex.:
+ * `msg_00000000000000000000000000`). Um UUID puro é rejeitado com
+ * `Expected a string starting with "msg"` (confirmado no servidor real
+ * pelo cenário slash do e2e). A partir de um UUID: os primeiros 26
+ * caracteres alfanuméricos dele, sem os traços.
+ */
+export function toServerMessageID(uuid: string): string {
+  return `msg_${uuid.replace(/[^0-9a-zA-Z]/g, "").slice(0, 26)}`
+}
+
+/**
+ * Modelo de `/model <texto>`: exato por `modelID` ou rótulo primeiro, depois
+ * por inclusão nos dois (caixa e diacríticos ignorados). `undefined` se
+ * nenhum modelo corresponder — ou se o texto vier vazio.
+ */
+export function findModelOption(
+  models: readonly ModelOption[],
+  query: string,
+): ModelOption | undefined {
+  const q = fold(query.trim())
+  if (!q) return undefined
+  return (
+    models.find((m) => fold(m.modelID) === q) ??
+    models.find((m) => fold(m.label) === q) ??
+    models.find((m) => fold(m.modelID).includes(q) || fold(m.label).includes(q))
+  )
+}

@@ -4,8 +4,8 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Dois cenários sequenciais, cada um com servidor, sessão e pasta de
- * trabalho própria (o servidor do primeiro é parado antes do segundo
+ * Três cenários sequenciais, cada um com servidor, sessão e pasta de
+ * trabalho própria (o servidor de um cenário é parado antes do seguinte
  * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
  * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
  * como projeto e um `session.unrevert` (incidente T11) repôs um snapshot do
@@ -19,9 +19,21 @@
  *      no SDK 1.19.6, `permission.asked` no binário instalado — ver abaixo),
  *      responder `once` com sucesso, ver o `permission.replied` correspondente
  *      e o ficheiro criado. Em T06 este caminho nunca foi exercitado porque o
- *      servidor não pediu permissões.
- * Pára no primeiro cenário que falhar. Sem argumentos corre os dois;
- * `--permissions` corre só o segundo.
+ *      servidor não pediu permissões;
+ *   3. slash (T11) — exercita no servidor real os endpoints dos slash
+ *      commands da bridge, com os mesmos argumentos de `src/opencodeClient.ts`
+ *      e a conversão de `src/core/slash.ts`, numa sessão nova com
+ *      `gateway/muse-ember`: a) `GET /command` sem erro; b) dois prompts
+ *      ("Responde só: um"/"dois"), cada um até `session.idle`; c) `/undo`
+ *      (`session.revert` da última mensagem do utilizador; `session.get`
+ *      mostra `revert.messageID` e o histórico cortado com `sliceBeforeRevert`
+ *      tem 1 só mensagem do utilizador); d) `/redo` (`session.unrevert`; o
+ *      revert desaparece); e) `/compact` (`session.summarize` com o modelo
+ *      em uso, até idle, sem erro); f) `/init` (`session.init` com
+ *      `messageID = toServerMessageID(randomUUID())`, como o chatView —
+ *      um UUID puro é rejeitado pelo servidor; cria o `AGENTS.md`).
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os três;
+ * `--permissions` corre só o segundo, `--slash` só o terceiro.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -39,9 +51,10 @@
  * Não faz parte de `npm test` (custa pedidos e precisa do proxy a correr):
  * corre com `npm run test:e2e`. Sai com 0 se passar e 1 se falhar.
  *
- * A conversão dos eventos usa `src/core/events.ts` (a mesma da extensão),
- * importado diretamente: o Node 24 corre `.ts` sem compilar e esse módulo
- * só tem imports de tipo. O arranque do servidor espelha
+ * A conversão dos eventos usa `src/core/events.ts` (a mesma da extensão) e o
+ * cenário slash usa `src/core/slash.ts`, importados diretamente: o Node 24
+ * corre `.ts` sem compilar e esses módulos só têm imports de tipo. O arranque
+ * do servidor espelha
  * `src/server.ts` (binário real no Windows, Basic auth, `/global/health`,
  * matar a árvore de processos).
  *
@@ -50,7 +63,7 @@
  * OPENCODE_E2E_TIMEOUT_MS (180000).
  */
 import { execFile, execFileSync, spawn } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import * as fs from "node:fs"
 import * as net from "node:net"
 import * as os from "node:os"
@@ -67,6 +80,12 @@ import {
   truncate,
 } from "../../src/core/events.ts"
 import { parseModelID } from "../../src/core/model.ts"
+import {
+  lastUserMessageID,
+  sliceBeforeRevert,
+  toProjectSlashCommands,
+  toServerMessageID,
+} from "../../src/core/slash.ts"
 
 const HOST = "127.0.0.1"
 const PORT = Number(process.env.OPENCODE_E2E_PORT || 4097)
@@ -295,6 +314,7 @@ async function runScenario(scenario) {
 
   // Estado visto nos eventos já convertidos por src/core/events.ts.
   let sessionID
+  let slashResults // resultados do cenário slash (T11), para a verificação e o resumo
   const roles = new Map() // messageID -> role, para descartar parts do utilizador (como na bridge)
   const toolParts = new Map() // partID -> nome da tool (UiPart.type === "tool")
   const replied = new Set() // permissionIDs já respondidos, para não responder duas vezes
@@ -304,15 +324,77 @@ async function runScenario(scenario) {
   const seenEventTypes = new Set() // tipos de evento já anunciados no log (diagnóstico)
   let eventError
 
-  let settleIdle
-  let rejectIdle
-  const idlePromise = new Promise((resolve, reject) => {
-    settleIdle = resolve
-    rejectIdle = reject
-  })
-  idlePromise.catch(() => undefined) // é aguardado depois do prompt; evitar rejeição não tratada até lá
+  // Esperas por session.idle reutilizáveis (o cenário slash faz seis, uma por
+  // ação): cada ação arma um waiter ANTES de despoletar a geração, para o
+  // evento não escapar entre o pedido e a espera. Um `fail` rejeita os
+  // waiters atuais e fica guardado para os seguintes.
+  let idleWaiters = []
+  let idleFailure
+  function armIdle() {
+    if (idleFailure) {
+      const p = Promise.reject(idleFailure)
+      p.catch(() => undefined)
+      return p
+    }
+    let resolveWaiter
+    let rejectWaiter
+    const p = new Promise((resolve, reject) => {
+      resolveWaiter = resolve
+      rejectWaiter = reject
+    })
+    p.catch(() => undefined) // tratado ao aguardar; evita rejeição não tratada entretanto
+    idleWaiters.push({ resolve: resolveWaiter, reject: rejectWaiter })
+    return p
+  }
+  function settleIdle() {
+    const waiters = idleWaiters
+    idleWaiters = []
+    for (const w of waiters) w.resolve()
+  }
   const fail = (err) => {
-    rejectIdle(err instanceof Error ? err : new Error(String(err)))
+    const e = err instanceof Error ? err : new Error(String(err))
+    idleFailure ??= e
+    const waiters = idleWaiters
+    idleWaiters = []
+    for (const w of waiters) w.reject(e)
+  }
+  async function awaitIdle(idleP, label, timeoutMs = TIMEOUT_MS) {
+    let timer
+    try {
+      await Promise.race([
+        idleP,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`${label}: session.idle não chegou em ${timeoutMs / 1000}s.`)),
+            timeoutMs,
+          )
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+    log(`${label}: idle recebido`)
+  }
+  // Para summarize/init, cujo endpoint pode responder já depois de a geração
+  // acabar (o idle passou durante a chamada) ou nem emitir session.idle:
+  // espera o evento OU o estado idle em session.status, o que chegar primeiro.
+  async function waitSettled(idleP, label, timeoutMs = TIMEOUT_MS) {
+    const viaEvent = idleP.then(() => "evento session.idle")
+    const viaStatus = (async () => {
+      await sleep(1000) // graça: dar tempo a que a geração arranque antes de ler o estado
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const res = await client.session.status({ query })
+        if (!res.error && res.data) {
+          const st = res.data[sessionID]
+          if (!st || st.type === "idle") return "estado idle (session.status)"
+        }
+        await sleep(500)
+      }
+      throw new Error(`${label}: a sessão não chegou a idle em ${timeoutMs / 1000}s.`)
+    })()
+    const via = await Promise.race([viaEvent, viaStatus])
+    log(`${label}: idle por ${via}`)
   }
 
   // transport "updated": endpoint v1 do SDK. transport "asked": endpoint atual
@@ -458,6 +540,139 @@ async function runScenario(scenario) {
     if (!abortCtl.signal.aborted) fail(e)
   })
 
+  /**
+   * Cenário slash (T11): exercita no servidor real os endpoints que a bridge
+   * usa para `/compact`, `/undo`, `/redo`, `/init` e a lista de comandos do
+   * projeto (`src/opencodeClient.ts`), com a conversão de `src/core/slash.ts`.
+   * Cada passo lança com a mensagem do servidor se ele responder com erro.
+   */
+  async function runSlashSteps(providerID, modelID) {
+    const results = {}
+    const fetchMessages = async (label) => {
+      const res = await client.session.messages({ path: { id: sessionID }, query })
+      if (res.error || !res.data) {
+        throw new Error(`${label}: não foi possível ler as mensagens: ${errText(res.error)}`)
+      }
+      return res.data
+    }
+    // Forma do histórico convertido da bridge (a do utilizador tem `id`, a do
+    // assistente não) para usar lastUserMessageID como o `/undo` da extensão.
+    const asHistory = (raw) =>
+      raw.map((m) => (m.info.role === "user" ? { role: "user", id: m.info.id } : { role: "assistant" }))
+    const userCount = (raw) => raw.filter((m) => m.info.role === "user").length
+    const fetchSession = async (label) => {
+      const res = await client.session.get({ path: { id: sessionID }, query })
+      if (res.error || !res.data) throw new Error(`${label}: session.get falhou: ${errText(res.error)}`)
+      return res.data
+    }
+
+    // a) GET /command: client.command.list + toProjectSlashCommands, como listCommands.
+    const listed = await client.command.list({ query })
+    if (listed.error || !listed.data) {
+      throw new Error(`slash a) GET /command falhou: ${errText(listed.error)}`)
+    }
+    const project = toProjectSlashCommands(listed.data)
+    results.commandList = { raw: listed.data.length, project: project.map((c) => c.name) }
+    log(
+      `slash a) GET /command: ${listed.data.length} comando(s) crus, ${project.length} do projeto (${project.map((c) => c.name).join(", ") || "nenhum"})`,
+    )
+
+    // b) Dois prompts seguidos, cada um até idle (promptAsync como na bridge).
+    for (const text of ["Responde só: um", "Responde só: dois"]) {
+      const idleP = armIdle()
+      const sent = await client.session.promptAsync({
+        path: { id: sessionID },
+        query,
+        body: {
+          model: { providerID, modelID },
+          agent: AGENT,
+          parts: [{ type: "text", text }],
+        },
+      })
+      if (sent.error) throw new Error(`slash b) prompt "${text}" falhou: ${errText(sent.error)}`)
+      await awaitIdle(idleP, `slash b) prompt "${text}"`)
+    }
+    const before = await fetchMessages("slash b/c)")
+    results.beforeUndo = { total: before.length, user: userCount(before) }
+    log(`slash b) histórico: ${before.length} mensagens (${results.beforeUndo.user} do utilizador)`)
+
+    // c) /undo: session.revert da última mensagem do utilizador (bridge.revertSession);
+    //    session.get mostra revert.messageID e o corte (sliceBeforeRevert, como
+    //    bridge.history) deixa 1 só mensagem do utilizador.
+    const targetID = lastUserMessageID(asHistory(before))
+    if (!targetID) throw new Error("slash c) nenhuma mensagem do utilizador no histórico para reverter.")
+    const rev = await client.session.revert({
+      path: { id: sessionID },
+      query,
+      body: { messageID: targetID },
+    })
+    if (rev.error) throw new Error(`slash c) session.revert(${targetID}) falhou: ${errText(rev.error)}`)
+    const revertID = (await fetchSession("slash c)")).revert?.messageID
+    if (revertID !== targetID) {
+      throw new Error(
+        `slash c) revert.messageID devia ser ${targetID}, é ${revertID ?? "(sem revert na sessão)"}`,
+      )
+    }
+    const rawAfter = await fetchMessages("slash c)")
+    const visible = sliceBeforeRevert(rawAfter, revertID, (m) => m.info.id)
+    results.undo = {
+      targetID,
+      rawTotal: rawAfter.length,
+      rawUser: userCount(rawAfter),
+      visibleTotal: visible.length,
+      visibleUser: userCount(visible),
+    }
+    log(
+      `slash c) revert de ${targetID} confirmado em session.get; mensagens cruas ${rawAfter.length} (${results.undo.rawUser} do utilizador) -> cortado ${visible.length} (${results.undo.visibleUser} do utilizador)`,
+    )
+    if (results.undo.visibleUser !== 1) {
+      throw new Error(
+        `slash c) o histórico cortado devia ter 1 mensagem do utilizador, tem ${results.undo.visibleUser}.`,
+      )
+    }
+
+    // d) /redo: session.unrevert (sem corpo, como na bridge); o revert desaparece.
+    const unrev = await client.session.unrevert({ path: { id: sessionID }, query })
+    if (unrev.error) throw new Error(`slash d) session.unrevert falhou: ${errText(unrev.error)}`)
+    const restoredRevert = (await fetchSession("slash d)")).revert?.messageID
+    if (restoredRevert) {
+      throw new Error(`slash d) o revert devia ter desaparecido, mas revert.messageID é ${restoredRevert}.`)
+    }
+    const rawRestored = await fetchMessages("slash d)")
+    results.redo = { total: rawRestored.length, user: userCount(rawRestored) }
+    log(
+      `slash d) unrevert ok, revert desaparecido; histórico ${rawRestored.length} mensagens (${results.redo.user} do utilizador)`,
+    )
+
+    // e) /compact: session.summarize com o modelo em uso (bridge.summarizeSession) até idle.
+    const compactIdle = armIdle()
+    const sum = await client.session.summarize({
+      path: { id: sessionID },
+      query,
+      body: { providerID, modelID },
+    })
+    if (sum.error) throw new Error(`slash e) session.summarize falhou: ${errText(sum.error)}`)
+    await waitSettled(compactIdle, "slash e) /compact (summarize)")
+
+    // f) /init: session.init com os mesmos argumentos da bridge
+    //    (o chatView passa toServerMessageID(randomUUID()); um UUID puro é
+    //    rejeitado: 'Expected a string starting with "msg"').
+    const initIdle = armIdle()
+    const messageID = toServerMessageID(randomUUID())
+    const init = await client.session.init({
+      path: { id: sessionID },
+      query,
+      body: { providerID, modelID, messageID },
+    })
+    if (init.error) {
+      throw new Error(`slash f) session.init (messageID=${messageID}) falhou: ${errText(init.error)}`)
+    }
+    await waitSettled(initIdle, "slash f) /init")
+    results.initMessageID = messageID
+    log(`slash f) session.init ok (messageID=${messageID})`)
+    return results
+  }
+
   try {
     const created = await client.session.create({ body: { title: scenario.title }, query })
     if (created.error || !created.data) {
@@ -467,55 +682,56 @@ async function runScenario(scenario) {
     log(`sessão criada: ${sessionID}`)
 
     const { providerID, modelID } = parseModelID(MODEL, "opencode-go")
-    log(`a enviar prompt com ${providerID}/${modelID} (agente ${AGENT}): ${PROMPT}`)
-    const sent = await client.session.promptAsync({
-      path: { id: sessionID },
-      query,
-      body: {
-        model: { providerID, modelID },
-        agent: AGENT,
-        parts: [{ type: "text", text: PROMPT }],
-      },
-    })
-    if (sent.error) throw new Error(`Não foi possível enviar a mensagem: ${errText(sent.error)}`)
+    if (scenario.slash) {
+      slashResults = await runSlashSteps(providerID, modelID)
+    } else {
+      log(`a enviar prompt com ${providerID}/${modelID} (agente ${AGENT}): ${PROMPT}`)
+      const idleP = armIdle()
+      const sent = await client.session.promptAsync({
+        path: { id: sessionID },
+        query,
+        body: {
+          model: { providerID, modelID },
+          agent: AGENT,
+          parts: [{ type: "text", text: PROMPT }],
+        },
+      })
+      if (sent.error) throw new Error(`Não foi possível enviar a mensagem: ${errText(sent.error)}`)
 
-    log(`a aguardar session.idle (timeout ${TIMEOUT_MS / 1000}s)…`)
-    let timer
-    try {
-      await Promise.race([
-        idlePromise,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`session.idle não chegou em ${TIMEOUT_MS / 1000}s.`)),
-            TIMEOUT_MS,
-          )
-        }),
-      ])
-    } finally {
-      clearTimeout(timer)
+      log(`a aguardar session.idle (timeout ${TIMEOUT_MS / 1000}s)…`)
+      await awaitIdle(idleP, "prompt principal")
     }
   } finally {
     abortCtl.abort()
     await Promise.race([eventsDone.catch(() => undefined), sleep(3000)])
   }
 
-  // Verificação (passo 5 do plano).
+  // Verificação (passo 5 do plano; no cenário slash, o AGENTS.md do /init).
+  // Os passos a)-f) do slash já lançaram em erro; aqui fica o rasto em disco.
   const problems = []
   if (eventError) problems.push(`erro durante a sessão: ${eventError}`)
-
-  const helloPath = path.join(workDir, "hello.txt")
   let content
-  if (!fs.existsSync(helloPath)) {
-    problems.push(`hello.txt não existe em ${workDir}`)
+
+  if (scenario.slash) {
+    const agentsPath = path.join(workDir, "AGENTS.md")
+    if (!fs.existsSync(agentsPath)) {
+      problems.push(`AGENTS.md não existe em ${workDir} depois do /init`)
+    } else if (!fs.readFileSync(agentsPath, "utf8").trim()) {
+      problems.push("AGENTS.md está vazio depois do /init")
+    }
   } else {
-    content = fs.readFileSync(helloPath, "utf8")
-    const normalized = content.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
-    if (!normalized.includes("ola")) problems.push(`hello.txt não contém "ola": ${JSON.stringify(content.slice(0, 200))}`)
+    const helloPath = path.join(workDir, "hello.txt")
+    if (!fs.existsSync(helloPath)) {
+      problems.push(`hello.txt não existe em ${workDir}`)
+    } else {
+      content = fs.readFileSync(helloPath, "utf8")
+      const normalized = content.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+      if (!normalized.includes("ola")) problems.push(`hello.txt não contém "ola": ${JSON.stringify(content.slice(0, 200))}`)
+    }
+
+    if (toolParts.size === 0) problems.push("nenhuma part tool observada nos eventos convertidos")
   }
-
-  if (toolParts.size === 0) problems.push("nenhuma part tool observada nos eventos convertidos")
-
-  if (scenario.requirePermission) {
+  if (!scenario.slash && scenario.requirePermission) {
     if (permissionAsked.size === 0) {
       problems.push(
         "nenhum permission.updated/permission.asked observado: a config com edit/bash \"ask\" não fez efeito (OPENCODE_CONFIG_CONTENT)?",
@@ -533,12 +749,27 @@ async function runScenario(scenario) {
 
   if (problems.length) throw new Error(problems.join("\n  - "))
 
-  log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
-  log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
-  if (scenario.requirePermission) {
+  if (scenario.slash) {
+    const r = slashResults ?? {}
     log(
-      `permissões: ${permissionAsked.size} pedido(s) (permission.updated/asked), ${permissionAnswered.size} respondida(s) com once, ${permissionReplied.size} permission.replied (${[...permissionReplied.entries()].map(([id, r]) => `${id}=${r}`).join(", ")})`,
+      `slash a) GET /command: ${r.commandList?.raw} comando(s) crus -> ${r.commandList?.project?.length ?? "?"} do projeto (${r.commandList?.project?.join(", ") || "nenhum"})`,
     )
+    log(`slash b) prompts feitos; histórico com ${r.beforeUndo?.total} mensagens (${r.beforeUndo?.user} do utilizador)`)
+    log(
+      `slash c) undo de ${r.undo?.targetID}: cruas ${r.undo?.rawTotal} (${r.undo?.rawUser} do utilizador) -> cortado ${r.undo?.visibleTotal} (${r.undo?.visibleUser} do utilizador)`,
+    )
+    log(`slash d) redo: revert desaparecido; histórico com ${r.redo?.total} mensagens (${r.redo?.user} do utilizador)`)
+    log(
+      `slash e/f) /compact e /init sem erro (messageID do /init: ${r.initMessageID}); AGENTS.md criado em ${workDir}`,
+    )
+  } else {
+    log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
+    log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
+    if (scenario.requirePermission) {
+      log(
+        `permissões: ${permissionAsked.size} pedido(s) (permission.updated/asked), ${permissionAnswered.size} respondida(s) com once, ${permissionReplied.size} permission.replied (${[...permissionReplied.entries()].map(([id, r]) => `${id}=${r}`).join(", ")})`,
+      )
+    }
   }
   log(`PASS — cenário ${scenario.name} · pasta de trabalho em ${workDir}`)
 
@@ -569,17 +800,27 @@ const SCENARIOS = [
     requirePermission: true,
     configContent: PERMISSIONS_CONFIG_CONTENT,
   },
+  { name: "slash (T11)", title: "e2e slash (T11)", slash: true },
 ]
 
 try {
   const args = process.argv.slice(2)
-  const unknown = args.filter((a) => a !== "--permissions")
+  const unknown = args.filter((a) => a !== "--permissions" && a !== "--slash")
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--slash]`,
     )
   }
-  const scenarios = args.includes("--permissions") ? SCENARIOS.filter((s) => s.requirePermission) : SCENARIOS
+  const onlyPermissions = args.includes("--permissions")
+  const onlySlash = args.includes("--slash")
+  const scenarios =
+    onlyPermissions && onlySlash
+      ? SCENARIOS.filter((s) => s.requirePermission || s.slash)
+      : onlyPermissions
+        ? SCENARIOS.filter((s) => s.requirePermission)
+        : onlySlash
+          ? SCENARIOS.filter((s) => s.slash)
+          : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)
   log(`PASS — ${scenarios.length} cenário(s) concluído(s)`)
 } catch (err) {
