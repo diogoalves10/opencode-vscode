@@ -86,6 +86,34 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.restartServer", () => provider.restart()),
     vscode.commands.registerCommand("opencodeChat.showLogs", () => output.show()),
   )
+
+  // Comandos de teste (T30, `test:integration`): só existem quando a
+  // variável de ambiente OPENCODE_CHAT_TEST é exactamente "1" — que só o
+  // runner dos testes de integração define (em `extensionTestsEnv`, ver
+  // `test/integration/run.mjs`); o ambiente do utilizador nunca a define,
+  // por isso em uso normal nem são registados. Não estão no
+  // `package.json` (sem título na paleta): servem só para a suite dentro
+  // do VS Code de teste arrancar o servidor e enviar um prompt pela
+  // extensão, recebendo de volta a sessão e as parts do assistente.
+  if (process.env.OPENCODE_CHAT_TEST === "1") {
+    context.subscriptions.push(
+      vscode.commands.registerCommand("opencodeChat._test.ensureServer", () =>
+        provider.testEnsureConnected(),
+      ),
+      vscode.commands.registerCommand("opencodeChat._test.sendPrompt", (args?: unknown) => {
+        const input = (args ?? {}) as { text?: unknown; modelID?: unknown; agent?: unknown }
+        const text = typeof input.text === "string" ? input.text : ""
+        const modelID = typeof input.modelID === "string" ? input.modelID : ""
+        if (!text.trim() || !modelID.trim()) {
+          throw new Error(
+            'opencodeChat._test.sendPrompt quer {text, modelID} não vazios (ex.: {text: "Responde só: ok", modelID: "gateway/muse-ember"}).',
+          )
+        }
+        const agent = input.agent === "plan" ? "plan" : "build"
+        return provider.testSendPrompt(text, modelID, agent)
+      }),
+    )
+  }
 }
 
 async function addSelection(provider: ChatViewProvider): Promise<void> {

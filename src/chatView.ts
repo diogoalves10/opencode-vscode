@@ -50,6 +50,7 @@ import type {
   PermissionRequest,
   ToWebview,
   UiFileChange,
+  UiPart,
   UiTodo,
 } from "./protocol"
 
@@ -70,6 +71,28 @@ function sleep(ms: number): Promise<void> {
 
 /** Espera máxima pela resposta da sessão temporária da mensagem de commit (T25). */
 const COMMIT_TIMEOUT_MS = 180_000
+
+/** Espera máxima do comando de teste interno pelo texto do assistente (T30). */
+const TEST_PROMPT_TIMEOUT_MS = 180_000
+
+/** Resultado de `testEnsureConnected` (T30): o servidor está de pé e há sessão. */
+export interface TestServerResult {
+  running: boolean
+  sessionID: string
+}
+
+/**
+ * Resultado de `testSendPrompt` (T30): as parts do assistente recebidas do
+ * servidor para o turno enviado (do histórico convertido pela bridge, já
+ * finais — não os deltas em streaming), o texto delas e se o servidor
+ * continuava de pé no fim.
+ */
+export interface TestPromptResult {
+  sessionID: string
+  text: string
+  parts: UiPart[]
+  serverRunning: boolean
+}
 
 export class ChatViewProvider
   implements vscode.WebviewViewProvider, vscode.TextDocumentContentProvider, vscode.Disposable
@@ -396,6 +419,99 @@ export class ChatViewProvider
       await sleep(1000)
     }
     throw new Error("A geração da mensagem de commit demorou demais (180 s).")
+  }
+
+  /**
+   * Só para os testes de integração (T30): liga (arrancando o servidor, se
+   * for preciso) e diz se ele ficou de pé, com a sessão activa. Sem ligação
+   * o `connect` engole o erro e só o posta — aqui lança-se, para o teste
+   * falhar com a causa visível em vez de passar à frente sem servidor.
+   * Só é chamado pelo comando interno `opencodeChat._test.ensureServer`,
+   * que só existe com `OPENCODE_CHAT_TEST=1` (ver `src/extension.ts`).
+   */
+  async testEnsureConnected(): Promise<TestServerResult> {
+    await this.ensureConnected()
+    const sid = this.sessionID
+    if (!this.bridge || !sid) {
+      throw new Error("Sem ligação ao servidor OpenCode (ver o canal de saída do OpenCode).")
+    }
+    return { running: this.server.running, sessionID: sid }
+  }
+
+  /**
+   * Só para os testes de integração (T30): envia um prompt pela mesma
+   * entrega do chat (`deliverPrompt` → `bridge.prompt`, com a bolha e o
+   * `busy` habituais, só sem chips nem fila) e espera pela resposta como o
+   * turno de commit: `idle` com texto do assistente no histórico. Devolve
+   * as parts finais desse turno lidas do histórico convertido pela bridge
+   * (as das mensagens do assistente depois da marca de antes do envio) e o
+   * texto das parts `text`. Timeout de 180 s; sessão que acaba ocupada e
+   * volta sem texto (ou 15 s sem sinal de ocupada, com três leituras
+   * vazias) falha já, sem esperar o timeout todo. Só é chamado pelo
+   * comando interno `opencodeChat._test.sendPrompt`, que só existe com
+   * `OPENCODE_CHAT_TEST=1` (ver `src/extension.ts`).
+   */
+  async testSendPrompt(
+    text: string,
+    modelID: string,
+    agent: AgentName = "build",
+  ): Promise<TestPromptResult> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) {
+      throw new Error("Sem ligação ao servidor OpenCode (ver o canal de saída do OpenCode).")
+    }
+    const before = await bridge.history(sid)
+    let baselineAssistants = 0
+    for (const h of before) {
+      if (h.role === "assistant") baselineAssistants++
+    }
+    const entry: QueuedSend = {
+      id: randomUUID(),
+      sessionID: sid,
+      text,
+      modelID,
+      agent,
+      chips: [],
+      parts: [{ type: "text", text }],
+    }
+    await this.deliverPrompt(bridge, sid, entry)
+    const started = Date.now()
+    let seenBusy = false
+    let emptyIdlePolls = 0
+    while (Date.now() - started < TEST_PROMPT_TIMEOUT_MS) {
+      const status = await bridge.getStatus(sid)
+      if (status === "busy") {
+        seenBusy = true
+        emptyIdlePolls = 0
+      } else {
+        const hist = await bridge.history(sid)
+        const parts: UiPart[] = []
+        let assistantsSeen = 0
+        for (const h of hist) {
+          if (h.role !== "assistant") continue
+          if (assistantsSeen++ < baselineAssistants) continue
+          parts.push(...h.parts)
+        }
+        const answerText = parts
+          .flatMap((p) => (p.type === "text" ? [p.text] : []))
+          .join("")
+        if (answerText.trim() !== "") {
+          return { sessionID: sid, text: answerText, parts, serverRunning: this.server.running }
+        }
+        if (seenBusy || Date.now() - started > 15_000) {
+          emptyIdlePolls++
+          if (emptyIdlePolls >= 3) {
+            throw new Error(
+              "O servidor terminou o turno sem texto do assistente. Vê o canal de saída do OpenCode.",
+            )
+          }
+        }
+      }
+      await sleep(1000)
+    }
+    throw new Error("A resposta do servidor demorou demais (180 s).")
   }
 
   /**

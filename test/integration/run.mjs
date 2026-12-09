@@ -1,0 +1,176 @@
+/**
+ * Runner dos testes de integração (T30): descarrega (ou reutiliza) um
+ * VS Code em `.vscode-test/` do repositório — o `cachePath` do
+ * `@vscode/test-electron`, já no `.gitignore` — e abre-o isolado:
+ *
+ * - a fixture é uma cópia de `test/e2e/fixture/` numa pasta temporária
+ *   FORA do git, `<os.tmpdir()>/opencode-vscode-int/<timestamp>/workspace`,
+ *   com a mesma guarda do e2e (T06c): se `git rev-parse --show-toplevel`
+ *   tiver sucesso nessa pasta, aborta antes de abrir o VS Code — dentro
+ *   de um repositório o OpenCode usaria a raiz do git como projeto;
+ * - `--user-data-dir` e `--extensions-dir` temporários na mesma raiz
+ *   `<timestamp>` (nada da instalação do utilizador vaza para o teste) e
+ *   `--disable-extensions`, para nenhuma extensão instalada — o Copilot
+ *   incluído — interferir;
+ * - esta pasta do repositório como `extensionDevelopmentPath` e
+ *   `test/integration/suite.js` como `extensionTestsPath` (a suite corre
+ *   dentro do anfitrião de extensões do VS Code de teste);
+ * - `OPENCODE_CHAT_TEST=1` só aqui, via `extensionTestsEnv`: é essa
+ *   variável que faz a extensão registar os comandos internos
+ *   `opencodeChat._test.*` (ver `src/extension.ts`). Fora deste runner a
+ *   variável não existe e os comandos nem são registados;
+ * - porta livre dedicada do servidor, escrita nas definições da fixture
+ *   (`.vscode/settings.json` de `opencodeChat.port`), para o teste não
+ *   colidir com um `opencode serve` que esteja a correr na 4096.
+ *
+ * A suite (`suite.js`) activa a extensão, confirma os comandos do
+ * `package.json` (incluindo o de commit e o inline chat), que o
+ * `opencodeChat.codeAction` do T23 está registado mas fora da paleta
+ * (`menus.commandPalette` com `when: "false"`), que o servidor arranca e
+ * que "Responde só: ok" com `gateway/muse-ember` devolve texto do
+ * assistente. Por isso precisa do proxy `llm-gateway` a correr e do
+ * `opencode` no PATH, como o e2e.
+ *
+ * Não faz parte de `npm test` (descarrega um VS Code e gasta pedidos):
+ * corre com `npm run test:integration`. Sai com 0 se passar e 1 se
+ * falhar. Em sucesso apaga a pasta temporária toda; em falha deixa-a
+ * (com user-data, extensões e logs do VS Code de teste) e diz onde ficou
+ * — `OPENCODE_INT_KEEP=1` deixa-a sempre. Variáveis opcionais:
+ * OPENCODE_INT_TIMEOUT_MS (900000 — guarda global do runner; a descarga
+ * do VS Code na primeira corrida é a parte lenta), OPENCODE_INT_KEEP.
+ */
+import { execFileSync } from "node:child_process"
+import * as fs from "node:fs"
+import * as net from "node:net"
+import * as os from "node:os"
+import * as path from "node:path"
+import { fileURLToPath } from "node:url"
+import { runTests } from "@vscode/test-electron"
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const repoRoot = path.resolve(here, "..", "..")
+const fixtureDir = path.join(repoRoot, "test", "e2e", "fixture")
+const suitePath = path.join(here, "suite.js")
+const cachePath = path.join(repoRoot, ".vscode-test")
+const TIMEOUT_MS = Number(process.env.OPENCODE_INT_TIMEOUT_MS || 900_000)
+
+const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+const intRoot = path.join(os.tmpdir(), "opencode-vscode-int", stamp)
+const workspaceDir = path.join(intRoot, "workspace")
+const userDataDir = path.join(intRoot, "user-data")
+const extensionsDir = path.join(intRoot, "extensions")
+
+function log(msg) {
+  console.log(`[integration] ${msg}`)
+}
+
+/** Guarda T06c: aborta se a pasta de trabalho estiver dentro de um repositório git. */
+function assertNotInsideGitRepo(workDir) {
+  let toplevel
+  try {
+    toplevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: workDir,
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim()
+  } catch {
+    return // fora de um repositório (ou sem git): o rev-parse falhou, pode continuar
+  }
+  throw new Error(
+    `A pasta da fixture de integração está dentro de um repositório git (${toplevel}): ${workDir}. ` +
+      `O OpenCode usa a raiz do git como projeto e pode repor/apagar ficheiros do repositório ` +
+      `(incidente T06c/T11). Define TMPDIR (no Windows: TEMP/TMP, é o que os.tmpdir() lê) para uma pasta fora de qualquer repositório e volta a correr.`,
+  )
+}
+
+/** Uma porta livre agora (o servidor da extensão a ocupa logo a seguir). */
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once("error", reject)
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address()
+      srv.close((err) => (err ? reject(err) : resolve(port)))
+    })
+  })
+}
+
+async function prepareFixture() {
+  if (!fs.existsSync(fixtureDir)) throw new Error(`Fixture em falta: ${fixtureDir}`)
+  if (!fs.existsSync(suitePath)) throw new Error(`Suite em falta: ${suitePath}`)
+  fs.mkdirSync(workspaceDir, { recursive: true })
+  // Antes de copiar a fixture e de abrir o VS Code (T06c).
+  try {
+    assertNotInsideGitRepo(workspaceDir)
+  } catch (err) {
+    fs.rmSync(intRoot, { recursive: true, force: true })
+    throw err
+  }
+  fs.cpSync(fixtureDir, workspaceDir, { recursive: true })
+  const port = await findFreePort()
+  const vscodeDir = path.join(workspaceDir, ".vscode")
+  fs.mkdirSync(vscodeDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(vscodeDir, "settings.json"),
+    `${JSON.stringify({ "opencodeChat.port": port }, null, 2)}\n`,
+    "utf8",
+  )
+  fs.mkdirSync(userDataDir, { recursive: true })
+  fs.mkdirSync(extensionsDir, { recursive: true })
+  log(`fixture em ${workspaceDir} (opencodeChat.port=${port})`)
+  return port
+}
+
+/** Apaga a pasta temporária sem falhar o teste se algo ficar bloqueado (Windows). */
+function removeBestEffort(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 })
+  } catch (err) {
+    log(`aviso: não consegui apagar ${dir}: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+let watchdog
+try {
+  const port = await prepareFixture()
+  log(`a arrancar o VS Code de teste (cachePath=${cachePath})…`)
+  watchdog = setTimeout(() => {
+    console.error(
+      `[integration] FAIL: timeout global de ${TIMEOUT_MS / 1000}s — a desligar sem esperar pelo VS Code de teste.`,
+    )
+    process.exit(1)
+  }, TIMEOUT_MS)
+
+  await runTests({
+    cachePath,
+    version: "stable",
+    reuseMachineInstall: false,
+    extensionDevelopmentPath: repoRoot,
+    extensionTestsPath: suitePath,
+    extensionTestsEnv: {
+      OPENCODE_CHAT_TEST: "1",
+      OPENCODE_INT_WORKSPACE: workspaceDir,
+      OPENCODE_INT_PORT: String(port),
+    },
+    launchArgs: [
+      workspaceDir,
+      "--disable-extensions",
+      `--user-data-dir=${userDataDir}`,
+      `--extensions-dir=${extensionsDir}`,
+    ],
+  })
+  clearTimeout(watchdog)
+  log("PASS — testes de integração concluídos")
+  if (process.env.OPENCODE_INT_KEEP === "1") {
+    log(`pasta temporária mantida (OPENCODE_INT_KEEP=1): ${intRoot}`)
+  } else {
+    removeBestEffort(intRoot)
+  }
+} catch (err) {
+  clearTimeout(watchdog)
+  console.error(`[integration] FAIL: ${err instanceof Error ? err.message : String(err)}`)
+  console.error(`[integration] pasta temporária mantida para diagnóstico: ${intRoot}`)
+  process.exitCode = 1
+}
+
