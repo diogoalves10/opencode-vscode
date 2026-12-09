@@ -58,6 +58,12 @@
     // e contagens chegam aqui — os conteúdos ficam na extensão.
     changes: [],
     changesOpen: true,
+    // Contexto implícito (T21): a sugestão do editor activo (ficheiro ou
+    // selecção) vem da extensão (`implicitContext`, substitui a anterior,
+    // `null` esconde); aqui só se pinta o chip esbatido e o clique pede a
+    // activação. Não entra no estado guardado da vista: a extensão volta a
+    // dizê-la ao arrancar/recriar.
+    implicitContext: null,
     // Última mensagem do utilizador (T18): o ↑ com o input vazio recupera-a.
     // Não se guarda no estado da vista; o histórico reposto volta a enchê-la.
     lastUserText: "",
@@ -376,6 +382,8 @@
   })
   redoWrap.append(redoText, redoBtn)
   const chipsRow = h("div", "chips hidden")
+  // Chip esbatido do contexto implícito (T21), por baixo dos chips explícitos.
+  const implicitRow = h("div", "chips implicit-row hidden")
   // Ficheiros alterados pela sessão, colapsável, por cima do input (T20).
   const changesWrap = h("div", "changes hidden")
   // Lista de tarefas do agente, colapsável, por cima do input (acima do rodapé).
@@ -397,7 +405,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, usageWrap, list, redoWrap, chipsRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -826,6 +834,35 @@
       }
       target.append(p)
     }
+  }
+
+  // ---------- contexto implícito (T21) ----------
+  // A sugestão vem da extensão (`implicitContext`): ficheiro activo, ou a
+  // selecção activa que o substitui. O chip é um botão esbatido — nada é
+  // enviado com a próxima mensagem enquanto não for clicado; o clique só
+  // pede a activação (`activateImplicitContext`, sem caminho nem texto) e a
+  // extensão responde com o chip explícito em `chips` e a sugestão a `null`.
+  function renderImplicitContext() {
+    const s = S.implicitContext
+    const valid =
+      s && typeof s.label === "string" && s.label && (s.kind === "file" || s.kind === "selection")
+    if (!valid) {
+      implicitRow.textContent = ""
+      implicitRow.classList.add("hidden")
+      return
+    }
+    implicitRow.textContent = ""
+    const btn = h("button", "chip implicit-chip " + s.kind)
+    btn.type = "button"
+    btn.title =
+      s.kind === "selection"
+        ? "Seleção no editor (contexto implícito) — clica para adicionar à próxima mensagem"
+        : "Ficheiro ativo (contexto implícito) — clica para adicionar à próxima mensagem"
+    btn.setAttribute("aria-label", "Adicionar contexto implícito: " + s.label)
+    btn.append(h("span", "chip-label", s.label), h("span", "implicit-hint", "+"))
+    btn.addEventListener("click", () => post({ type: "activateImplicitContext" }))
+    implicitRow.append(btn)
+    implicitRow.classList.remove("hidden")
   }
 
   // ---------- lista de tarefas ----------
@@ -1407,6 +1444,10 @@
       case "chips":
         renderChips(m.chips || [], chipsRow)
         chipsRow.classList.toggle("hidden", !(m.chips && m.chips.length))
+        break
+      case "implicitContext":
+        S.implicitContext = m.suggestion || null
+        renderImplicitContext()
         break
       case "mentionResults": {
         const query = typeof m.query === "string" ? m.query : null

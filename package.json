@@ -172,6 +172,11 @@
           ],
           "default": "build",
           "description": "Agente predefinido: build (edita) ou plan (só planeia)."
+        },
+        "opencodeChat.implicitContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Contexto implícito: sugere o ficheiro ativo (ou a seleção, que o substitui) como chip esbatido no chat; um clique adiciona-o à próxima mensagem."
         }
       }
     }

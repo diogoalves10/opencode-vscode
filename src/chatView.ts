@@ -2,9 +2,10 @@ import { randomBytes, randomUUID } from "node:crypto"
 import * as path from "node:path"
 import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
-import { fileToPart, type ChipWithPart } from "./context"
+import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
 import { PendingUserMessageIDs } from "./core/checkpoints"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
+import { ImplicitContextTracker } from "./core/implicitContext"
 import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
@@ -122,6 +123,18 @@ export class ChatViewProvider
   /** Avisos de mudança dos documentos virtuais `opencode-before:`/`opencode-patch:` (T20). */
   private readonly beforeEmitter = new vscode.EventEmitter<vscode.Uri>()
   readonly onDidChange = this.beforeEmitter.event.bind(this.beforeEmitter)
+  /**
+   * Sugestão de contexto implícito (T21): o rastreador puro guarda a última
+   * sugestão mostrada e diz quando ela muda (para não avisar o webview por
+   * cada movimento do cursor); `implicitItem` é o chip já construído dessa
+   * sugestão, pronto a activar com um clique — a selecção é lida do editor
+   * a cada actualização, por isso activar nunca manda texto velho.
+   */
+  private readonly implicitTracker = new ImplicitContextTracker()
+  private implicitItem: ChipWithPart | undefined
+  /** Subscrições do contexto implícito (editor activo, selecção, configuração). */
+  private readonly implicitSubs: vscode.Disposable[]
+
   /** Limites de `config.providers` da ligação actual; `undefined` enquanto não forem lidos. */
   private contextLimits: Record<string, number> | undefined
   private contextLimitsPromise: Promise<Record<string, number>> | undefined
@@ -141,6 +154,20 @@ export class ChatViewProvider
         message: "O servidor OpenCode terminou. Usa 'OpenCode: Reiniciar servidor'.",
       })
     })
+    // Contexto implícito (T21): trocar de editor ou de selecção recalcula a
+    // sugestão (a selecção substitui o ficheiro) e mudar a definição
+    // `opencodeChat.implicitContext` liga/desliga-a já, sem reabrir a vista.
+    // `refreshImplicitContext` só posta com a vista pronta; sem ela, guarda
+    // a sugestão para o `ready` a repôr.
+    this.implicitSubs = [
+      vscode.window.onDidChangeActiveTextEditor(() => this.refreshImplicitContext()),
+      vscode.window.onDidChangeTextEditorSelection(() => this.refreshImplicitContext()),
+      vscode.workspace.onDidChangeConfiguration((ev) => {
+        if (ev.affectsConfiguration("opencodeChat.implicitContext")) {
+          this.refreshImplicitContext(true)
+        }
+      }),
+    ]
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -166,6 +193,8 @@ export class ChatViewProvider
   async addChip(item: ChipWithPart): Promise<void> {
     this.chips.set(item.chip.id, item)
     this.postChips()
+    // Um chip explícito igual ao sugerido suprime o contexto implícito (T21).
+    this.refreshImplicitContext()
     await vscode.commands.executeCommand("opencodeChat.view.focus")
   }
 
@@ -337,6 +366,7 @@ export class ChatViewProvider
   dispose(): void {
     this.messageSub?.dispose()
     this.exitSub?.dispose()
+    for (const sub of this.implicitSubs) sub.dispose()
     this.beforeEmitter.dispose()
     this.disposeBridge()
   }
@@ -386,6 +416,66 @@ export class ChatViewProvider
 
   private postChips(): void {
     this.post({ type: "chips", chips: [...this.chips.values()].map((c) => c.chip) })
+  }
+
+  /** Definição `opencodeChat.implicitContext` (T21), ligada por defeito. */
+  private implicitContextEnabled(): boolean {
+    return vscode.workspace.getConfiguration("opencodeChat").get<boolean>("implicitContext") ?? true
+  }
+
+  /**
+   * Recalcula a sugestão de contexto implícito (T21) do editor activo e
+   * avisa o webview só quando ela muda (ou com `force`, ao repor a vista).
+   * Só um ficheiro do workspace entra: esquema que não `file` ou caminho
+   * fora das pastas abertas não gera sugestão nenhuma — nada que depois se
+   * pudesse anexar viola a guarda de caminhos. Sem vista pronta a sugestão
+   * fica guardada no rastreador e o `ready` repô-la-á; o chip a activar é
+   * reconstruído a cada leitura, para a selecção nunca sair velha.
+   */
+  private refreshImplicitContext(force = false): void {
+    const enabled = this.implicitContextEnabled()
+    const editor = vscode.window.activeTextEditor
+    const folders = vscode.workspace.workspaceFolders
+    const inside =
+      !!editor &&
+      !!folders &&
+      folders.length > 0 &&
+      isInsideFolders(
+        editor.document.uri.fsPath,
+        folders.map((f) => f.uri.fsPath),
+        process.platform,
+      )
+    const usable =
+      enabled && editor && editor.document.uri.scheme === "file" && inside ? editor : undefined
+    const candidate = usable ? implicitCandidateForEditor(usable) : null
+    const explicit = [...this.chips.values()].map((c) => c.chip)
+    const { suggestion, changed } = this.implicitTracker.update(candidate, enabled, explicit)
+    this.implicitItem =
+      suggestion && usable
+        ? suggestion.kind === "selection"
+          ? selectionToPart(usable)
+          : fileToPart(usable.document.uri)
+        : undefined
+    if ((changed || force) && this.view && this.webviewReady) {
+      this.post({ type: "implicitContext", suggestion })
+    }
+  }
+
+  /**
+   * Clique no chip esbatido (T21): activa a sugestão guardada, recalculada
+   * do editor já — o webview não manda caminho nem texto, por isso não há
+   * nada para validar do lado dele. Activar é meter o chip nos explícitos
+   * como qualquer `addFileChip`; o recálculo a seguir, já com ele anexado,
+   * esconde a sugestão. Sem sugestão (desligado, sem editor, ou já anexado)
+   * não faz nada.
+   */
+  private activateImplicitContext(): void {
+    this.refreshImplicitContext()
+    const item = this.implicitItem
+    if (!item) return
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+    this.refreshImplicitContext()
   }
 
   private async onMessage(msg: FromWebview): Promise<void> {
@@ -439,6 +529,11 @@ export class ChatViewProvider
       case "removeChip":
         this.chips.delete(msg.id)
         this.postChips()
+        // Tirado um chip explícito, a sugestão implícita pode voltar (T21).
+        this.refreshImplicitContext()
+        return
+      case "activateImplicitContext":
+        this.activateImplicitContext()
         return
       case "mentionQuery":
         return this.mentionQuery(msg.query)
@@ -483,11 +578,15 @@ export class ChatViewProvider
       this.postTodos()
       this.postFileChanges()
       this.postQueue()
+      // O editor activo pode ter mudado com a vista fechada: a sugestão
+      // implícita repõe-se já (T21), mesmo que igual à anterior.
+      this.refreshImplicitContext(true)
       void this.postSlashCommands()
       await this.resync()
       return
     }
     await this.ensureConnected()
+    this.refreshImplicitContext(true)
   }
 
   private modelOptions(): ModelOption[] {
@@ -572,9 +671,14 @@ export class ChatViewProvider
     const already = [...this.chips.values()].some(
       (c) => c.chip.kind === "file" && c.chip.label === item.chip.label,
     )
-    if (already) return
+    if (already) {
+      // Já anexado por outra via: a sugestão implícita igual também cai (T21).
+      this.refreshImplicitContext()
+      return
+    }
     this.chips.set(item.chip.id, item)
     this.postChips()
+    this.refreshImplicitContext()
   }
 
   /** `"provider/modelo"` do input, com o provider configurado como reserva. */
@@ -1010,6 +1114,9 @@ export class ChatViewProvider
         if (this.messageQueue.enqueue(entry)) {
           for (const i of items) this.chips.delete(i.chip.id)
           this.postChips()
+          // Os chips foram para a fila: a sugestão implícita volta para a
+          // mensagem seguinte à espera de um clique (T21).
+          this.refreshImplicitContext()
           this.postQueue()
           // Sem estar ocupado (fila que estava parada e foi retomada pelo
           // envio), a mais antiga arranca já; ocupado, é no-op e o próximo
@@ -1021,6 +1128,8 @@ export class ChatViewProvider
       await this.deliverPrompt(bridge, sid, entry)
       for (const i of items) this.chips.delete(i.chip.id)
       this.postChips()
+      // Os chips foram na mensagem: a sugestão implícita volta (T21).
+      this.refreshImplicitContext()
       // Mensagem nova depois de um revert: a conversa segue outro ramo e o
       // "Refazer" (T17) deixa de fazer sentido nesta vista.
       this.post({ type: "redoAvailable", available: false })

@@ -45,6 +45,22 @@ export function selectionToPart(editor: vscode.TextEditor): ChipWithPart {
   }
 }
 
+/**
+ * Rótulos do contexto implícito (T21) para o candidato de
+ * `src/core/implicitContext.ts`: o ficheiro do editor e, havendo selecção
+ * activa, a referência dela sem o `@` inicial. Quem decide (sugerir a
+ * selecção em vez do ficheiro, desligado, chip igual já anexado) é o núcleo
+ * puro; aqui só se lê o editor.
+ */
+export function implicitCandidateForEditor(editor: vscode.TextEditor): {
+  fileLabel: string
+  selectionLabel?: string
+} {
+  const fileLabel = relativePath(editor.document.uri)
+  if (editor.selection.isEmpty) return { fileLabel }
+  return { fileLabel, selectionLabel: formatSelectionRef(editor).slice(1) }
+}
+
 export function fileToPart(uri: vscode.Uri): ChipWithPart {
   const filename = relativePath(uri)
   return {

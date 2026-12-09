@@ -20,6 +20,20 @@ export interface ContextChip {
 }
 
 /**
+ * Sugestão de contexto implícito (T21): o ficheiro activo do editor — ou a
+ * selecção activa, que o substitui — mostrada como chip esbatido por cima
+ * do input. Não entra em nenhuma mensagem enquanto não for activada com um
+ * clique (`activateImplicitContext`), altura em que a extensão a converte
+ * num `ContextChip` explícito normal. Sem `id`: não é um chip anexado, é só
+ * a fotografia do editor naquele momento.
+ */
+export interface ImplicitContextSuggestion {
+  /** Texto curto mostrado, ex.: "src/a.ts" ou "src/a.ts#L10-20". */
+  label: string
+  kind: "selection" | "file"
+}
+
+/**
  * Resumo de uma tool usada pela sessão filha de um subagente (T16), para a
  * lista dentro do bloco colapsável da tool `task`. É a part tool da filha
  * reduzida ao nome/título/estado (sem input/output).
@@ -203,6 +217,14 @@ export type FromWebview =
   /** Botão "Sessões": a extensão lista as sessões (`listSessions` da bridge) num QuickPick para retomar/apagar. */
   | { type: "listSessions" }
   | { type: "removeChip"; id: string }
+  /**
+   * Clique no chip esbatido do contexto implícito (T21): a extensão activa a
+   * sugestão que ela própria tem guardada (ficheiro/selecção do editor
+   * activo) — o webview não manda caminho nem texto nenhum — e confirma com
+   * `chips` (o chip explícito) e `implicitContext` (`null` enquanto ele
+   * estiver anexado).
+   */
+  | { type: "activateImplicitContext" }
   /** Fragmento escrito depois de `@` no input (sem o `@`); a extensão responde com `mentionResults` para esta query. */
   | { type: "mentionQuery"; query: string }
   /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
@@ -297,6 +319,13 @@ export type ToWebview =
   /** Tokens da última resposta contra o limite do modelo e custo acumulado da sessão (T15); substitui o anterior. */
   | { type: "contextUsage"; usage: ContextUsage }
   | { type: "chips"; chips: ContextChip[] }
+  /**
+   * Sugestão de contexto implícito actual (T21); substitui a anterior e
+   * `null` esconde o chip esbatido. A extensão só a volta a enviar quando
+   * muda (ficheiro/selecção activos, chips explícitos, ou a definição
+   * `opencodeChat.implicitContext` desligada).
+   */
+  | { type: "implicitContext"; suggestion: ImplicitContextSuggestion | null }
   /** Sugestões do menu `@` para a query pedida (no máximo 20 caminhos relativos); o webview ignora respostas obsoletas. */
   | { type: "mentionResults"; query: string; files: string[] }
   | { type: "error"; message: string }

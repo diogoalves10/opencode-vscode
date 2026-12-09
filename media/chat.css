@@ -232,6 +232,14 @@ pre.err { color: var(--vscode-errorForeground); }
 .chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-x { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 4px; line-height: 1.2; }
 
+/* contexto implícito sugerido (T21): esbatido até ao clique que o activa */
+.implicit-chip {
+  border: 1px dashed var(--vscode-panel-border);
+  opacity: 0.55; cursor: pointer; padding: 0 6px 0 8px;
+}
+.implicit-chip:hover, .implicit-chip:focus-visible { opacity: 1; }
+.implicit-hint { font-weight: 700; padding-left: 2px; }
+
 /* menu de slash commands */
 .slash-menu {
   flex: none; max-height: 240px; overflow-y: auto;
