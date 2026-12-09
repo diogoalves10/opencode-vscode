@@ -25,6 +25,12 @@
     slashCommands: BUILTIN_SLASH_COMMANDS.map((c) => ({ ...c })),
     slashIndex: 0,
     slashDismissedFor: null,
+    mentionResults: [],
+    mentionResultsQuery: null,
+    mentionIndex: 0,
+    mentionTimer: 0,
+    mentionDismissedFor: null,
+    mentionPendingQuery: null,
     parts: new Map(), // partID -> { part, el }
     blocks: new Map(), // messageID -> elemento do bloco
     permissions: new Map(), // permissionID -> elemento
@@ -69,6 +75,26 @@
     const byPrefix = commands.filter((c) => slashFold(c.name).startsWith(q))
     if (byPrefix.length > 0) return byPrefix
     return commands.filter((c) => slashFold(c.name).includes(q) || slashFold(c.description).includes(q))
+  }
+
+  // ---------- menções @ (duplica src/core/mentions.ts: JS puro sem imports) ----------
+  const MENTION_DEBOUNCE_MS = 150
+  const MENTION_MAX_RESULTS = 20
+  function mentionAtCursor(text, caret) {
+    const at = Math.max(0, Math.min(caret, text.length))
+    let i = at - 1
+    while (i >= 0 && !/\s/.test(text[i]) && text[i] !== "@") i--
+    if (i < 0 || text[i] !== "@") return undefined
+    if (i > 0 && /[\w.@\/\\-]/.test(text[i - 1])) return undefined
+    let end = at
+    while (end < text.length && !/\s/.test(text[end])) end++
+    return { start: i, end, query: text.slice(i + 1, at) }
+  }
+  function removeMentionFragment(text, fragment) {
+    const before = text.slice(0, fragment.start)
+    let after = text.slice(fragment.end)
+    if (after.startsWith(" ") && (before.endsWith(" ") || before === "")) after = after.slice(1)
+    return before + after
   }
 
   // ---------- markdown seguro ----------
@@ -267,6 +293,9 @@
   const slashMenu = h("div", "slash-menu hidden")
   slashMenu.setAttribute("role", "listbox")
   slashMenu.setAttribute("aria-label", "Slash commands")
+  const mentionMenu = h("div", "mention-menu hidden")
+  mentionMenu.setAttribute("role", "listbox")
+  mentionMenu.setAttribute("aria-label", "Ficheiros")
   const footer = h("div", "footer")
   const input = h("textarea", "input")
   input.rows = 2
@@ -275,7 +304,7 @@
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
   footer.append(input, sendBtn)
-  app.append(header, list, chipsRow, slashMenu, footer)
+  app.append(header, list, chipsRow, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -308,6 +337,7 @@
     input.value = ""
     S.slashIndex = 0
     S.slashDismissedFor = null
+    resetMention()
     autosize()
     updateSend()
     renderSlashMenu()
@@ -329,6 +359,7 @@
     if (S.busy) return
     post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
     input.value = ""
+    resetMention()
     autosize()
     updateSend()
   }
@@ -341,7 +372,8 @@
   }
   function renderSlashMenu() {
     const items = slashFiltered()
-    if (!items) {
+    // O menu de slash e o de @ nunca estão abertos ao mesmo tempo.
+    if (!items || mentionActive()) {
       slashMenu.classList.add("hidden")
       slashMenu.textContent = ""
       return
@@ -379,6 +411,138 @@
     e.preventDefault()
     sendSlash(item.dataset.slashName || "", "")
   })
+
+  // ---------- menu de menções @ ----------
+  // Fragmento @… junto ao cursor; o menu só pede resultados à extensão
+  // (mentionQuery) depois do debounce e só mostra os da query atual.
+  function currentMention() {
+    const caret = input.selectionStart != null ? input.selectionStart : input.value.length
+    return mentionAtCursor(input.value, caret)
+  }
+  // Dispensado com Esc: não reabre enquanto o mesmo @ (mesmo start) for o
+  // fragmento junto ao cursor, mesmo que a query continue a crescer.
+  function mentionDismissed(fragment) {
+    return !!fragment && S.mentionDismissedFor === fragment.start
+  }
+  function mentionActive() {
+    const fragment = currentMention()
+    return !!fragment && !mentionDismissed(fragment) && slashFiltered() === null
+  }
+  function hideMentionMenu() {
+    mentionMenu.classList.add("hidden")
+    mentionMenu.textContent = ""
+  }
+  function clearMentionTimer() {
+    if (S.mentionTimer) {
+      clearTimeout(S.mentionTimer)
+      S.mentionTimer = 0
+    }
+  }
+  // Esquece tudo (enviar, escolher, mudar de sessão): uma resposta tardia já
+  // não encontra query pendente e é ignorada.
+  function resetMention() {
+    clearMentionTimer()
+    S.mentionPendingQuery = null
+    S.mentionResults = []
+    S.mentionResultsQuery = null
+    S.mentionIndex = 0
+    S.mentionDismissedFor = null
+    hideMentionMenu()
+  }
+  // Fecha sem esquecer os resultados: ao voltar o foco, a cache volta a
+  // mostrar se a query no cursor ainda for a mesma.
+  function closeMentionMenu() {
+    clearMentionTimer()
+    S.mentionPendingQuery = null
+    hideMentionMenu()
+  }
+  function updateMentionMenu() {
+    const fragment = currentMention()
+    if (!fragment || mentionDismissed(fragment) || slashFiltered() !== null) {
+      if (!fragment) {
+        // O @ desapareceu (apagado ou cursor fora dele): o próximo @ é novo.
+        S.mentionDismissedFor = null
+        S.mentionResults = []
+        S.mentionResultsQuery = null
+        S.mentionIndex = 0
+      }
+      clearMentionTimer()
+      S.mentionPendingQuery = null
+      hideMentionMenu()
+      return
+    }
+    if (S.mentionResultsQuery === fragment.query) {
+      renderMentionMenu()
+      return
+    }
+    if (S.mentionPendingQuery === fragment.query) return // a aguardar o debounce ou a resposta
+    clearMentionTimer()
+    S.mentionPendingQuery = fragment.query
+    S.mentionTimer = setTimeout(() => {
+      S.mentionTimer = 0
+      const now = currentMention()
+      if (!now || now.query !== S.mentionPendingQuery || mentionDismissed(now) || slashFiltered() !== null) return
+      post({ type: "mentionQuery", query: S.mentionPendingQuery })
+    }, MENTION_DEBOUNCE_MS)
+    hideMentionMenu()
+  }
+  function mentionItems() {
+    return S.mentionResults.slice(0, MENTION_MAX_RESULTS)
+  }
+  function renderMentionMenu() {
+    const fragment = currentMention()
+    // Só resultados da query atual, nunca com o menu de slash aberto.
+    if (!fragment || mentionDismissed(fragment) || slashFiltered() !== null || S.mentionResultsQuery !== fragment.query) {
+      hideMentionMenu()
+      return
+    }
+    const items = mentionItems()
+    if (S.mentionIndex >= items.length) S.mentionIndex = Math.max(0, items.length - 1)
+    if (S.mentionIndex < 0) S.mentionIndex = 0
+    mentionMenu.textContent = ""
+    if (!items.length) {
+      mentionMenu.append(h("div", "mention-empty", "Sem ficheiros correspondentes"))
+      mentionMenu.classList.remove("hidden")
+      return
+    }
+    items.forEach((path, i) => {
+      const item = h("button", "mention-item" + (i === S.mentionIndex ? " active" : ""))
+      item.type = "button"
+      item.setAttribute("role", "option")
+      item.setAttribute("aria-selected", String(i === S.mentionIndex))
+      item.dataset.filePath = path
+      item.append(h("span", "mention-path", path))
+      mentionMenu.append(item)
+    })
+    mentionMenu.classList.remove("hidden")
+  }
+  function chooseMention(path) {
+    const fragment = currentMention()
+    if (!fragment) return false
+    const items = mentionItems()
+    const file = path || items[Math.min(S.mentionIndex, items.length - 1)]
+    if (!file) return false
+    post({ type: "addFileChip", path: file })
+    input.value = removeMentionFragment(input.value, fragment)
+    resetMention()
+    input.focus()
+    try {
+      input.setSelectionRange(fragment.start, fragment.start)
+    } catch (e) {
+      // Sem seleção disponível: o cursor fica onde o textarea o puser.
+    }
+    autosize()
+    updateSend()
+    renderSlashMenu()
+    return true
+  }
+  // mousedown (não click) com preventDefault: escolhe sem perder o foco do input.
+  mentionMenu.addEventListener("mousedown", (e) => {
+    const item = e.target.closest ? e.target.closest(".mention-item") : null
+    if (!item) return
+    e.preventDefault()
+    chooseMention(item.dataset.filePath || "")
+  })
   function autosize() {
     input.style.height = "auto"
     input.style.height = Math.min(input.scrollHeight, 160) + "px"
@@ -390,9 +554,46 @@
     S.slashIndex = 0
     if (S.slashDismissedFor !== null && input.value !== S.slashDismissedFor) S.slashDismissedFor = null
     renderSlashMenu()
+    updateMentionMenu()
+  })
+  input.addEventListener("blur", () => closeMentionMenu())
+  input.addEventListener("focus", () => updateMentionMenu())
+  input.addEventListener("click", () => updateMentionMenu())
+  input.addEventListener("keyup", (e) => {
+    if (e.isComposing) return
+    // Mover o cursor (sem escrever) pode entrar/sair de um fragmento @…
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(e.key)) {
+      updateMentionMenu()
+    }
   })
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return
+    // Menu @ primeiro: nunca está aberto ao mesmo tempo que o de slash.
+    const mentionMenuVisible = !mentionMenu.classList.contains("hidden")
+    if (mentionMenuVisible && e.key === "Escape") {
+      e.preventDefault()
+      const fragment = currentMention()
+      if (fragment) S.mentionDismissedFor = fragment.start
+      clearMentionTimer()
+      S.mentionPendingQuery = null
+      hideMentionMenu()
+      return
+    }
+    const mentions = mentionItems()
+    if (mentionMenuVisible && mentions.length && !e.shiftKey) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault()
+        const dir = e.key === "ArrowDown" ? 1 : -1
+        S.mentionIndex = (S.mentionIndex + dir + mentions.length) % mentions.length
+        renderMentionMenu()
+        return
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault()
+        chooseMention()
+        return
+      }
+    }
     const menuVisible = !slashMenu.classList.contains("hidden")
     if (menuVisible && e.key === "Escape") {
       e.preventDefault()
@@ -714,6 +915,7 @@
         S.blocks.clear()
         S.permissions.clear()
         S.dirty.clear()
+        resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
         break
       case "slashCommands":
@@ -753,6 +955,27 @@
         renderChips(m.chips || [], chipsRow)
         chipsRow.classList.toggle("hidden", !(m.chips && m.chips.length))
         break
+      case "mentionResults": {
+        const query = typeof m.query === "string" ? m.query : null
+        if (query === null) break
+        const fragment = currentMention()
+        // Ignora respostas obsoletas: outra query já está pendente/atual, o
+        // menu foi fechado (enviar, foco, sessão) ou o fragmento dispensado.
+        if (!fragment || fragment.query !== query || S.mentionPendingQuery !== query) break
+        if (mentionDismissed(fragment) || slashFiltered() !== null) {
+          S.mentionPendingQuery = null
+          break
+        }
+        S.mentionResults = (Array.isArray(m.files) ? m.files.filter((f) => typeof f === "string") : []).slice(
+          0,
+          MENTION_MAX_RESULTS,
+        )
+        S.mentionResultsQuery = query
+        S.mentionPendingQuery = null
+        S.mentionIndex = 0
+        renderMentionMenu()
+        break
+      }
       case "error":
         notice("error-notice", m.message)
         break

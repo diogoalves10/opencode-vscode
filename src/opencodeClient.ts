@@ -10,6 +10,7 @@ import {
   toPermissionRequestAny,
   toUiPart,
 } from "./core/events"
+import { toMentionResults } from "./core/mentions"
 import { sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
 import type { PermissionRequest, SessionSummary, SlashCommandOption, UiPart } from "./protocol"
@@ -70,6 +71,13 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.command.list({ query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível listar os comandos: ${errText(res.error)}`)
     return toProjectSlashCommands(res.data)
+  }
+
+  async findFiles(query: string): Promise<string[]> {
+    // `find.files` do SDK v1 (GET /find/file): caminhos relativos do projeto.
+    const res = await this.client.find.files({ query: { ...this.query, query, dirs: "false" } })
+    if (res.error || !res.data) throw new Error(`Não foi possível procurar ficheiros: ${errText(res.error)}`)
+    return toMentionResults(res.data)
   }
 
   async summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void> {

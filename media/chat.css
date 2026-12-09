@@ -204,6 +204,28 @@ pre.err { color: var(--vscode-errorForeground); }
 .slash-item.active .slash-desc { color: inherit; opacity: 0.85; }
 .slash-empty { color: var(--vscode-descriptionForeground); padding: 3px 6px; }
 
+/* menu de menções @ */
+.mention-menu {
+  flex: none; max-height: 240px; overflow-y: auto;
+  background: var(--vscode-dropdown-background, var(--vscode-editor-background));
+  border-top: 1px solid var(--vscode-panel-border);
+  padding: 4px;
+}
+.mention-item {
+  display: flex; gap: 8px; align-items: baseline; width: 100%;
+  background: transparent; border: 0; border-radius: 2px;
+  color: var(--vscode-foreground); padding: 3px 6px; cursor: pointer; text-align: left;
+}
+.mention-item.active {
+  background: var(--vscode-list-activeSelectionBackground, var(--vscode-button-background));
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-button-foreground));
+}
+.mention-path {
+  font-family: var(--vscode-editor-font-family, monospace);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mention-empty { color: var(--vscode-descriptionForeground); padding: 3px 6px; }
+
 /* rodapé */
 .footer {
   position: sticky; bottom: 0; flex: none;

@@ -64,6 +64,8 @@ export interface IOpencodeBridge extends vscode.Disposable {
   switchSession(sessionID: string): Promise<SessionSummary>
   /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
   listCommands(): Promise<SlashCommandOption[]>
+  /** Ficheiros do projeto que correspondem à query (`find.files` do SDK v1), no máximo 20 caminhos relativos. */
+  findFiles(query: string): Promise<string[]>
   /** `/compact`: resume a sessão com o modelo dado (`session.summarize`). */
   summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void>
   /** `/undo`: reverte a partir da mensagem dada (`session.revert`); repõe ficheiros do projeto inteiro. */

@@ -80,6 +80,10 @@ export type FromWebview =
   /** Botão "Sessões": a extensão lista as sessões (`listSessions` da bridge) num QuickPick para retomar/apagar. */
   | { type: "listSessions" }
   | { type: "removeChip"; id: string }
+  /** Fragmento escrito depois de `@` no input (sem o `@`); a extensão responde com `mentionResults` para esta query. */
+  | { type: "mentionQuery"; query: string }
+  /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
+  | { type: "addFileChip"; path: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
   /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
@@ -110,4 +114,6 @@ export type ToWebview =
   | { type: "permission"; request: PermissionRequest }
   | { type: "permissionResolved"; permissionID: string }
   | { type: "chips"; chips: ContextChip[] }
+  /** Sugestões do menu `@` para a query pedida (no máximo 20 caminhos relativos); o webview ignora respostas obsoletas. */
+  | { type: "mentionResults"; query: string; files: string[] }
   | { type: "error"; message: string }

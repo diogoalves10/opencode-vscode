@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto"
 import * as path from "node:path"
 import * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
-import type { ChipWithPart } from "./context"
+import { fileToPart, type ChipWithPart } from "./context"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
 import {
@@ -335,6 +335,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.chips.delete(msg.id)
         this.postChips()
         return
+      case "mentionQuery":
+        return this.mentionQuery(msg.query)
+      case "addFileChip":
+        return this.addFileChip(msg.path)
       case "permissionReply":
         await this.bridge?.replyPermission(msg.sessionID, msg.permissionID, msg.response)
         return
@@ -388,6 +392,64 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     } catch (err) {
       this.output.appendLine(`[chat] listar comandos falhou: ${errorMessage(err)}`)
     }
+  }
+
+  /**
+   * Sugestões do menu `@` (`mentionQuery`): o debounce de 150 ms é do webview,
+   * por isso aqui só se responde à query pedida. Sem ligação (ou se a procura
+   * falhar) responde com a lista vazia — nunca um erro visível por tecla.
+   */
+  private async mentionQuery(query: string): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) {
+      this.post({ type: "mentionResults", query, files: [] })
+      return
+    }
+    try {
+      const files = await bridge.findFiles(query)
+      if (this.bridge !== bridge) return
+      this.post({ type: "mentionResults", query, files })
+    } catch (err) {
+      this.output.appendLine(`[chat] procurar ficheiros falhou: ${errorMessage(err)}`)
+      if (this.bridge === bridge) this.post({ type: "mentionResults", query, files: [] })
+    }
+  }
+
+  /**
+   * Ficheiro escolhido no menu `@` (`addFileChip`): vira chip com o mesmo
+   * formato de `fileToPart`, depois de confirmar que está dentro do
+   * workspace (como `openFile`) e existe. Um caminho já anexado como chip
+   * de ficheiro não se duplica.
+   */
+  private async addFileChip(raw: string): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return
+    const p = parseFileRef(raw).path
+    if (p === "") return
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+    )
+    if (!inside) {
+      this.post({ type: "error", message: "Caminho fora do projeto." })
+      return
+    }
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      this.post({ type: "error", message: `Ficheiro não encontrado: ${p}` })
+      return
+    }
+    const item = fileToPart(target)
+    const already = [...this.chips.values()].some(
+      (c) => c.chip.kind === "file" && c.chip.label === item.chip.label,
+    )
+    if (already) return
+    this.chips.set(item.chip.id, item)
+    this.postChips()
   }
 
   /** `"provider/modelo"` do input, com o provider configurado como reserva. */
