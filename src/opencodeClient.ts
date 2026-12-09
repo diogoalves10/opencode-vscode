@@ -1,7 +1,7 @@
 import { createOpencodeClient, type Event, type OpencodeClient, type Part } from "@opencode-ai/sdk"
 import type * as vscode from "vscode"
 import type { BridgeEvent, IOpencodeBridge, PromptArgs } from "./bridgeTypes"
-import { errText, toPermissionRequest, toUiPart } from "./core/events"
+import { classifyRetry, errText, quotaMessage, RATE_LIMIT_MESSAGE, toPermissionRequest, toUiPart } from "./core/events"
 import type { PermissionRequest, UiPart } from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
@@ -15,6 +15,8 @@ export class OpencodeBridge implements IOpencodeBridge {
   private readonly roles = new Map<string, "user" | "assistant">()
   /** Última mensagem de retry mostrada por sessão, para não repetir o aviso. */
   private readonly retryNotified = new Map<string, string>()
+  /** Rótulo "provider/modelo" do último prompt: o retry do SSE não traz o modelo, é preciso guardá-lo aqui. */
+  private activeModelLabel: string | undefined
   /** Tipo de cada part (partID -> type), para classificar os deltas. */
   private readonly partTypes = new Map<string, string>()
 
@@ -36,6 +38,8 @@ export class OpencodeBridge implements IOpencodeBridge {
   }
 
   async prompt(sessionID: string, args: PromptArgs): Promise<void> {
+    // O ChatViewProvider passa o modelo em uso nestes args; guardamos o rótulo para a mensagem de quota.
+    this.activeModelLabel = `${args.providerID}/${args.modelID}`
     const res = await this.client.session.promptAsync({
       path: { id: sessionID },
       query: this.query,
@@ -203,20 +207,22 @@ export class OpencodeBridge implements IOpencodeBridge {
 
   /**
    * O OpenCode repete em silêncio quando o provider falha. Mostra o motivo uma vez.
-   * Limite de quota: repetir não adianta durante horas, por isso cancela o pedido.
+   * Quota esgotada: repetir não adianta durante horas, cancela o pedido e diz qual o modelo.
+   * Limite por minuto (rate): não cancela; avisa uma vez e deixa a nova tentativa seguir.
+   * Outro erro: como antes, avisa uma vez com a tentativa e a mensagem.
    */
   private onRetry(
     sessionID: string,
     status: { attempt?: number; message?: string; action?: { reason?: string } },
   ): BridgeEvent[] {
     const msg = status.message ?? "erro do provider"
-    const quota = status.action?.reason === "account_rate_limit" || /usage limit/i.test(msg)
-    if (quota) {
+    const kind = classifyRetry(msg, status.action?.reason)
+    if (kind === "quota") {
       this.output.appendLine(`[retry] limite de quota, a cancelar: ${msg}`)
       this.abort(sessionID).catch((e: unknown) => this.output.appendLine(`[retry] abort falhou: ${errText(e)}`))
       this.retryNotified.delete(sessionID)
       return [
-        { kind: "error", sessionID, message: `Limite do OpenCode Go atingido. ${msg} Pedido cancelado.` },
+        { kind: "error", sessionID, message: quotaMessage(this.activeModelLabel, msg) },
         { kind: "status", sessionID, state: "idle" },
       ]
     }
@@ -224,7 +230,12 @@ export class OpencodeBridge implements IOpencodeBridge {
     this.retryNotified.set(sessionID, msg)
     this.output.appendLine(`[retry] tentativa ${status.attempt ?? "?"}: ${msg}`)
     return [
-      { kind: "error", sessionID, message: `A repetir (tentativa ${status.attempt ?? "?"}): ${msg}` },
+      {
+        kind: "error",
+        sessionID,
+        message:
+          kind === "rate" ? RATE_LIMIT_MESSAGE : `A repetir (tentativa ${status.attempt ?? "?"}): ${msg}`,
+      },
       { kind: "status", sessionID, state: "busy" },
     ]
   }

@@ -81,6 +81,52 @@ export function safeJson(v: unknown): string {
   }
 }
 
+/** Como tratar uma nova tentativa (retry) do provider: quota esgotada, limite por minuto ou outro erro. */
+export type RetryKind = "quota" | "rate" | "other"
+
+/**
+ * Classifica um retry a partir da mensagem e da razão (`action.reason`), se vier.
+ * A quota tem precedência: um `429` com "usage limit" é limite da conta, não
+ * um limite por minuto — repetir durante horas não adianta, por isso cancela.
+ * Sem "usage limit", `429`/`rate limit`/`Too Many Requests` é só ritmo: não cancela.
+ */
+export function classifyRetry(message: string, reason?: string): RetryKind {
+  const msg = (message ?? "").toLowerCase()
+  const rsn = (reason ?? "").toLowerCase()
+  if (
+    rsn.includes("account_rate_limit") ||
+    msg.includes("usage limit") ||
+    rsn.includes("usage limit") ||
+    msg.includes("gousagelimiterror") ||
+    rsn.includes("gousagelimiterror")
+  ) {
+    return "quota"
+  }
+  if (
+    msg.includes("429") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    rsn.includes("429") ||
+    rsn.includes("rate limit") ||
+    rsn.includes("too many requests")
+  ) {
+    return "rate"
+  }
+  return "other"
+}
+
+/** Aviso único para limite por minuto: a bridge mostra-o uma vez e deixa a nova tentativa seguir. */
+export const RATE_LIMIT_MESSAGE = "Limite por minuto, a repetir…"
+
+/**
+ * Mensagem de quota esgotada, com o modelo em uso (`provider/modelo`) quando se sabe.
+ * Sem rótulo conhecido, omite o parêntese em vez de inventar um provider.
+ */
+export function quotaMessage(modelLabel: string | undefined, message: string): string {
+  const who = modelLabel ? ` (${modelLabel})` : ""
+  return `Limite de quota atingido${who}: ${message} Pedido cancelado.`
+}
+
 /** Extrai uma mensagem curta de erros do SDK (objetos com name/data.message) ou Error. */
 export function errText(err: unknown): string {
   if (err instanceof Error) return err.message

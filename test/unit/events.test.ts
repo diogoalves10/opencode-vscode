@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { Part, Permission } from "@opencode-ai/sdk"
-import { errText, safeJson, toPermissionRequest, toUiPart, truncate } from "../../src/core/events.ts"
+import { classifyRetry, errText, quotaMessage, RATE_LIMIT_MESSAGE, safeJson, toPermissionRequest, toUiPart, truncate } from "../../src/core/events.ts"
 
 const base = { id: "p1", sessionID: "s1", messageID: "m1" }
 
@@ -20,6 +20,12 @@ function permission(extra: Partial<Permission> = {}): Permission {
     time: { created: 1 },
     ...extra,
   }
+}
+
+/** Estreita o resultado de `toUiPart` para a part tool, ou falha o teste. */
+function toolUi(ui: ReturnType<typeof toUiPart>): Extract<NonNullable<ReturnType<typeof toUiPart>>, { type: "tool" }> {
+  if (ui === undefined || ui === "delta" || ui.type !== "tool") assert.fail("esperava uma part tool")
+  return ui
 }
 
 // ---------- toUiPart ----------
@@ -68,13 +74,10 @@ test("toUiPart: tool com erro traz o erro como output e sem título", () => {
     tool: "bash",
     state: { status: "error", input: { command: "ls" }, error: "falhou", time: { start: 0, end: 1 } },
   }
-  const ui = toUiPart(part)
-  assert.equal(ui?.type, "tool")
-  if (ui?.type === "tool") {
-    assert.equal(ui.output, "falhou")
-    assert.equal(ui.title, undefined)
-    assert.equal(ui.status, "error")
-  }
+  const ui = toolUi(toUiPart(part))
+  assert.equal(ui.output, "falhou")
+  assert.equal(ui.title, undefined)
+  assert.equal(ui.status, "error")
 })
 
 test("toUiPart: tool pendente/correr sem output; correr mantém o título", () => {
@@ -83,7 +86,7 @@ test("toUiPart: tool pendente/correr sem output; correr mantém o título", () =
     type: "tool",
     callID: "c1",
     tool: "read",
-    state: { status: "pending", input: {} },
+    state: { status: "pending", input: {}, raw: "" },
   }
   const running: Part = {
     ...base,
@@ -92,10 +95,10 @@ test("toUiPart: tool pendente/correr sem output; correr mantém o título", () =
     tool: "read",
     state: { status: "running", input: {}, title: "A ler…", time: { start: 0 } },
   }
-  const p = toUiPart(pending)
-  const r = toUiPart(running)
-  if (p?.type === "tool") assert.deepEqual([p.output, p.title], [undefined, undefined])
-  if (r?.type === "tool") assert.deepEqual([r.output, r.title], [undefined, "A ler…"])
+  const p = toolUi(toUiPart(pending))
+  const r = toolUi(toUiPart(running))
+  assert.deepEqual([p.output, p.title], [undefined, undefined])
+  assert.deepEqual([r.output, r.title], [undefined, "A ler…"])
 })
 
 test("toUiPart: trunca input (2000) e output (4000) com reticências", () => {
@@ -113,8 +116,7 @@ test("toUiPart: trunca input (2000) e output (4000) com reticências", () => {
       time: { start: 0, end: 1 },
     },
   }
-  const ui = toUiPart(part)
-  if (ui?.type !== "tool") assert.fail("esperava uma part tool")
+  const ui = toolUi(toUiPart(part))
   assert.equal(ui.input?.length, 2001)
   assert.ok(ui.input?.endsWith("…"))
   assert.equal(ui.output?.length, 4001)
@@ -218,5 +220,61 @@ test("safeJson: objeto circular cai para String(v)", () => {
   const circular: Record<string, unknown> = {}
   circular["self"] = circular
   assert.equal(safeJson(circular), "[object Object]")
+})
+
+// ---------- classifyRetry / mensagens de limite ----------
+
+// Mensagem real do OpenCode Go (llm-gateway/logs/proxy.log), citada no plano da T03.
+const GO_USAGE_LIMIT = "OpenCode Go usage limit reached (5-hour, resets in 1h 4m)"
+
+test("classifyRetry: quota pela mensagem real do Go com 'usage limit'", () => {
+  assert.equal(classifyRetry(GO_USAGE_LIMIT), "quota")
+  assert.equal(classifyRetry(`GoUsageLimitError: ${GO_USAGE_LIMIT}`), "quota")
+  assert.equal(classifyRetry("USAGE LIMIT REACHED"), "quota")
+})
+
+test("classifyRetry: quota pelo nome GoUsageLimitError e pela razão account_rate_limit", () => {
+  assert.equal(classifyRetry("GoUsageLimitError"), "quota")
+  assert.equal(classifyRetry("pedido recusado", "account_rate_limit"), "quota")
+})
+
+test("classifyRetry: quota tem precedência sobre 429 (429 com 'usage limit' não é só ritmo)", () => {
+  assert.equal(classifyRetry(`429 Too Many Requests: ${GO_USAGE_LIMIT}`), "quota")
+  assert.equal(classifyRetry("429 Too Many Requests", "account_rate_limit"), "quota")
+})
+
+test("classifyRetry: rate para 429 / rate limit / Too Many Requests sem 'usage limit'", () => {
+  assert.equal(classifyRetry("429 Too Many Requests"), "rate")
+  assert.equal(classifyRetry("Rate limit exceeded, retry in 20s"), "rate")
+  assert.equal(classifyRetry("HTTP 429 from provider"), "rate")
+  assert.equal(classifyRetry("Too Many Requests", "provider_overloaded"), "rate")
+})
+
+test("classifyRetry: other para o resto (503, rede, mensagem vazia ou predefinida)", () => {
+  assert.equal(classifyRetry("503 Service Unavailable"), "other")
+  assert.equal(classifyRetry("connection reset by peer", "network_error"), "other")
+  assert.equal(classifyRetry("erro do provider"), "other")
+  assert.equal(classifyRetry(""), "other")
+})
+
+test("quotaMessage: inclui o modelo em uso e termina com 'Pedido cancelado.'", () => {
+  assert.equal(
+    quotaMessage("gateway/muse-ember", GO_USAGE_LIMIT),
+    `Limite de quota atingido (gateway/muse-ember): ${GO_USAGE_LIMIT} Pedido cancelado.`,
+  )
+  assert.equal(
+    quotaMessage("opencode-go/minimax-m4", GO_USAGE_LIMIT),
+    `Limite de quota atingido (opencode-go/minimax-m4): ${GO_USAGE_LIMIT} Pedido cancelado.`,
+  )
+})
+
+test("quotaMessage: sem modelo conhecido omite o parêntese", () => {
+  const expected = `Limite de quota atingido: ${GO_USAGE_LIMIT} Pedido cancelado.`
+  assert.equal(quotaMessage(undefined, GO_USAGE_LIMIT), expected)
+  assert.equal(quotaMessage("", GO_USAGE_LIMIT), expected)
+})
+
+test("RATE_LIMIT_MESSAGE: texto exato do aviso de limite por minuto", () => {
+  assert.equal(RATE_LIMIT_MESSAGE, "Limite por minuto, a repetir…")
 })
 
