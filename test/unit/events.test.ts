@@ -197,7 +197,7 @@ const ASKED_EDIT = {
   permission: "edit",
   patterns: ["hello.txt"],
   metadata: {
-    filepath: "test/e2e/.work/exemplo/hello.txt",
+    filepath: "e2e/exemplo/hello.txt",
     diff: ["--- a/hello.txt", "+++ b/hello.txt", "@@ -0,0 +1 @@", "+ola", ...Array.from({ length: 80 }, (_, i) => `+linha ${i}`)].join(
       "\n",
     ),
@@ -213,7 +213,7 @@ test("toPermissionRequestAny: permission.asked (edit/hello.txt do T06b) vira Per
     sessionID: "ses_e2e",
     type: "edit",
     // sem title no payload: constrói-se do tipo + metadata.filepath
-    title: "edit: test/e2e/.work/exemplo/hello.txt",
+    title: "edit: e2e/exemplo/hello.txt",
     // detail = patterns juntos; o diff não entra inteiro
     detail: "hello.txt",
   })

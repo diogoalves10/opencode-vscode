@@ -4,8 +4,14 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Dois cenários sequenciais, cada um com servidor, sessão e pasta `.work`
- * próprios (o servidor do primeiro é parado antes do segundo arrancar):
+ * Dois cenários sequenciais, cada um com servidor, sessão e pasta de
+ * trabalho própria (o servidor do primeiro é parado antes do segundo
+ * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
+ * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
+ * como projeto e um `session.unrevert` (incidente T11) repôs um snapshot do
+ * repositório inteiro. Por isso `prepareWorkDir` aborta — antes de arrancar
+ * o servidor — se `git rev-parse --show-toplevel` tiver sucesso na pasta de
+ * trabalho:
  *   1. base (T06) — config por omissão; aprova qualquer permissão que chegue,
  *      mas não exige nenhuma;
  *   2. permissões (T06b) — arranca com `OPENCODE_CONFIG_CONTENT` a obrigar
@@ -47,6 +53,7 @@ import { execFile, execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
 import * as net from "node:net"
+import * as os from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createOpencodeClient } from "@opencode-ai/sdk"
@@ -77,7 +84,9 @@ const PERMISSIONS_CONFIG_CONTENT = JSON.stringify({ permission: { edit: "ask", b
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtureDir = path.join(here, "fixture")
-const workRoot = path.join(here, ".work")
+// T06c: fora do repositório, sempre. Dentro do git o OpenCode usa a raiz do
+// repo como projeto — ver a guarda em prepareWorkDir/assertNotInsideGitRepo.
+const workRoot = path.join(os.tmpdir(), "opencode-vscode-e2e")
 
 function log(msg) {
   console.log(`[e2e] ${msg}`)
@@ -156,6 +165,26 @@ async function waitForPortFree(port) {
   log(`aviso: a porta ${port} ainda está em uso depois de parar o servidor`)
 }
 
+/** Guarda T06c: aborta se a pasta de trabalho estiver dentro de um repositório git. */
+function assertNotInsideGitRepo(workDir) {
+  let toplevel
+  try {
+    toplevel = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: workDir,
+      encoding: "utf8",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim()
+  } catch {
+    return // fora de um repositório (ou sem git): o rev-parse falhou, pode continuar
+  }
+  throw new Error(
+    `A pasta de trabalho e2e está dentro de um repositório git (${toplevel}): ${workDir}. ` +
+      `O OpenCode usa a raiz do git como projeto e pode repor/apagar ficheiros do repositório ` +
+      `(incidente T06c/T11). Define TMPDIR (no Windows: TEMP/TMP, é o que os.tmpdir() lê) para uma pasta fora de qualquer repositório e volta a correr.`,
+  )
+}
+
 function prepareWorkDir() {
   if (!fs.existsSync(fixtureDir)) throw new Error(`Fixture em falta: ${fixtureDir}`)
   // Um hello.txt na fixture tornaria a verificação um falso positivo.
@@ -166,6 +195,14 @@ function prepareWorkDir() {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-")
   let workDir = path.join(workRoot, stamp)
   for (let n = 2; fs.existsSync(workDir); n++) workDir = path.join(workRoot, `${stamp}-${n}`)
+  fs.mkdirSync(workDir, { recursive: true })
+  try {
+    // Antes de copiar a fixture e de arrancar o servidor (T06c).
+    assertNotInsideGitRepo(workDir)
+  } catch (err) {
+    fs.rmSync(workDir, { recursive: true, force: true })
+    throw err
+  }
   fs.cpSync(fixtureDir, workDir, { recursive: true })
   log(`fixture copiada para ${workDir}`)
   return workDir
