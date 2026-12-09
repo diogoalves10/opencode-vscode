@@ -23,7 +23,9 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 ## Atalhos e comandos
 
 - `Ctrl+Alt+K` com texto selecionado adiciona a seleção ao chat (`@path#L10-20`).
-- No menu de contexto do editor: "Adicionar seleção" e "Adicionar ficheiro".
+- `Ctrl+I` no editor abre uma caixa de chat inline: a instrução é enviada com a seleção atual como contexto (ou com o ficheiro inteiro, sem seleção) pelo agente `build` e, no fim, abre o diff do ficheiro alterado. O mesmo comando está no menu de contexto do editor ("Chat inline") e na paleta de comandos.
+  - Aviso de conflito: `Ctrl+I` também é o atalho do inline chat do Copilot. O nosso está registado apenas com o editor em foco e sem o inline chat visível (`editorTextFocus && !inlineChatVisible`), por isso não dispara enquanto o do Copilot está aberto — mas com o Copilot desligado, ou sem o inline dele aberto, os dois disputam a mesma tecla; nesse caso usa o comando pelo menu de contexto ou muda um dos atalhos nas Definições do teclado.
+- No menu de contexto do editor: "Adicionar seleção", "Adicionar ficheiro" e "Chat inline".
 - `OpenCode: Nova sessão`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`.
 
 ## Desenvolvimento

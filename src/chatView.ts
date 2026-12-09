@@ -6,6 +6,7 @@ import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithP
 import { PendingUserMessageIDs } from "./core/checkpoints"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { ImplicitContextTracker } from "./core/implicitContext"
+import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
 import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID } from "./core/model"
@@ -134,6 +135,15 @@ export class ChatViewProvider
   private implicitItem: ChipWithPart | undefined
   /** Subscrições do contexto implícito (editor activo, selecção, configuração). */
   private readonly implicitSubs: vscode.Disposable[]
+  /**
+   * Esperas do "abrir o diff no fim" dos envios inline (T22): cada envio
+   * entregue regista a sua (em `deliverPrompt`, a partir dos candidatos da
+   * mensagem) e a primeira fotografia do `session.diff` a seguir ao `idle`
+   * da volta resolve-a, abrindo esse ficheiro com o mesmo `viewFileDiff` do
+   * T20. Cai com a sessão (`setSessionID`), com a ligação e com os erros que
+   * cancelam a volta — ver `InlineDiffWaiter` em `src/core/inlineChat.ts`.
+   */
+  private readonly inlineDiff = new InlineDiffWaiter()
 
   /** Limites de `config.providers` da ligação actual; `undefined` enquanto não forem lidos. */
   private contextLimits: Record<string, number> | undefined
@@ -196,6 +206,62 @@ export class ChatViewProvider
     // Um chip explícito igual ao sugerido suprime o contexto implícito (T21).
     this.refreshImplicitContext()
     await vscode.commands.executeCommand("opencodeChat.view.focus")
+  }
+
+  /**
+   * Chat inline (T22, `Ctrl+I`): envia a instrução da caixa com o contexto
+   * já fotografado do editor (seleção ou ficheiro, `item`) pelo agente
+   * `build` e o modelo predefinido, sem tocar nos chips do input do chat.
+   * O contexto vai como part e como chip da bolha, para a conversa mostrar
+   * com o que a instrução foi escrita. Com o agente ocupado (ou fila à
+   * frente) entra na fila de T18 como qualquer envio manual — incluindo
+   * retomar uma fila pausada; a espera do diff só nasce quando a mensagem
+   * é mesmo entregue (`deliverPrompt`). No fim da volta, `resolveInlineDiff`
+   * abre o ficheiro com o `viewFileDiff` do T20, sem duplicar essa lógica.
+   * `candidates` são os caminhos do alvo (relativo do chip e absoluto do
+   * editor) para casar com o `file` que o servidor devolver no diff.
+   */
+  async sendInlineChat(
+    item: ChipWithPart,
+    instruction: string,
+    candidates: readonly string[],
+  ): Promise<void> {
+    const request = prepareInlineChat(instruction, item.chip.kind === "selection")
+    if (!request) return
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      const entry: QueuedSend = {
+        id: randomUUID(),
+        sessionID: sid,
+        text: request.text,
+        modelID: this.modelOptions()[0].modelID,
+        agent: request.agent,
+        chips: [item.chip],
+        parts: [item.part, { type: "text", text: request.text }],
+        // O rótulo da seleção traz `#L10-20`: para o casamento com o diff
+        // fica só o caminho (`parseFileRef`); o absoluto não tem sufixo.
+        inlineFileCandidates: candidates.map((c) => parseFileRef(c).path),
+      }
+      // Enviar à mão retoma a fila pausada, como no `send` (T18).
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+        if (this.messageQueue.enqueue(entry)) {
+          this.postQueue()
+          void this.drainQueue()
+        }
+        return
+      }
+      await this.deliverPrompt(bridge, sid, entry)
+      // Mensagem nova depois de um revert: o "Refazer" deixa de fazer sentido.
+      this.post({ type: "redoAvailable", available: false })
+    } catch (err) {
+      this.output.appendLine(`[chat] envio inline falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
   }
 
   async newSession(): Promise<void> {
@@ -797,6 +863,10 @@ export class ChatViewProvider
       // Reconstrói os "antes" contra o disco e publica a lista já com os
       // "Desfazer" desactivados onde o patch já não bate (T20).
       await this.refreshResolvedBefores(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      // Uma ressincronização a seguir ao `idle` do inline (T22) pode ser a
+      // fotografia que faltava para abrir o diff do ficheiro.
+      this.resolveInlineDiff(sid, files)
     } catch (err) {
       this.output.appendLine(`[chat] ler alterações falhou: ${errorMessage(err)}`)
     }
@@ -805,6 +875,26 @@ export class ChatViewProvider
   /** Volta a enviar ao webview a lista visível de alterações da sessão activa (T20). */
   private postFileChanges(): void {
     this.post({ type: "fileChanges", files: this.uiChanges() })
+  }
+
+  /**
+   * Resolve a espera do inline (T22) com uma fotografia nova das alterações
+   * desta sessão: se a volta já acabou (`idle` visto) e a fotografia traz o
+   * ficheiro-alvo, abre o diff dele pelo mesmo `viewFileDiff` do T20 — sem
+   * duplicar a reconstrução do "antes" nem os documentos virtuais. Volta
+   * sem alteração nesse ficheiro só fica registada no canal de saída.
+   */
+  private resolveInlineDiff(sessionID: string, files: readonly FileChange[]): void {
+    const decision = this.inlineDiff.takeOnDiff(sessionID, files)
+    if (!decision) return
+    if (decision.file) {
+      void this.viewFileDiff(decision.file).catch((err) => {
+        this.output.appendLine(`[chat] abrir diff do inline falhou: ${errorMessage(err)}`)
+        this.post({ type: "error", message: errorMessage(err) })
+      })
+    } else {
+      this.output.appendLine("[chat] inline: a volta não alterou o ficheiro; diff não aberto")
+    }
   }
 
   /** Lista para o webview: caminho/contagens e, onde o patch já não bate, `undoDisabled`. */
@@ -988,6 +1078,8 @@ export class ChatViewProvider
       // As mensagens em fila eram para a sessão anterior (T18): caem com ela.
       this.messageQueue.setSession(sid)
       this.postQueue()
+      // As esperas do diff do inline (T22) eram da sessão anterior: caem também.
+      this.inlineDiff.clear()
       // O uso (tokens/custo) é da sessão anterior: a nova recomeça do zero e
       // o histórico reposto volta a enchê-lo.
       this.usage.reset()
@@ -1149,6 +1241,11 @@ export class ChatViewProvider
    * Se o servidor recusar, descarta o provisório (nunca vai ter id real e
    * não pode roubar a associação da mensagem seguinte, T17), repõe `busy` a
    * falso e lança: quem chama mostra o erro.
+   *
+   * Um envio inline (T22, com `inlineFileCandidates`) regista aqui a espera
+   * do diff do ficheiro-alvo — é neste momento, e só nele, que a volta
+   * começa, mesmo que tenha esperado em fila; se o servidor recusar a
+   * entrega, a espera cancela-se com o resto.
    */
   private async deliverPrompt(bridge: IOpencodeBridge, sid: string, entry: QueuedSend): Promise<void> {
     const tempID = randomUUID()
@@ -1156,6 +1253,9 @@ export class ChatViewProvider
     this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
     this.busy = true
     this.post({ type: "status", state: "busy" })
+    const inlineWaitID = entry.inlineFileCandidates
+      ? this.inlineDiff.start(sid, entry.inlineFileCandidates)
+      : undefined
     // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
     const parsed = this.parseModel(entry.modelID)
     // A resposta que vem é deste modelo: é contra o limite dele que o
@@ -1170,6 +1270,7 @@ export class ChatViewProvider
       })
     } catch (err) {
       this.pendingUserMessages.discard(tempID)
+      if (inlineWaitID !== undefined) this.inlineDiff.cancel(inlineWaitID)
       this.busy = false
       throw err
     }
@@ -1768,6 +1869,9 @@ export class ChatViewProvider
       // provisórios pendentes já não podem ser associados com segurança
       // (o id real seguinte seria de outra mensagem), por isso a fila cai.
       this.pendingUserMessages.clear()
+      // As esperas do diff do inline (T22) não sobrevivem à queda: reabrir o
+      // diff por uma fotografia posterior seria fora do fim da volta.
+      this.inlineDiff.clear()
       this.post({ type: "status", state: "error", message: "Ligação perdida, a reconectar…" })
       return
     }
@@ -1788,12 +1892,23 @@ export class ChatViewProvider
     const pausesQueue =
       ev.kind === "error" &&
       shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError })
-    if (pausesQueue) this.messageQueue.pause()
+    if (pausesQueue) {
+      this.messageQueue.pause()
+      // A volta que este erro cancelou não abre diff nenhum no fim (T22):
+      // a espera mais antiga desta sessão cai já, antes do `idle` a seguir.
+      if (ev.kind === "error" && ev.sessionID) this.inlineDiff.dropOldest(ev.sessionID)
+    }
     this.forward(ev)
     if (pausesQueue) this.postQueue()
     // Ao passar a idle, a mensagem seguinte em fila é enviada (T18) — salvo
-    // fila pausada, que o `drainQueue` recusa drenar (revisão T18).
-    if (ev.kind === "status" && ev.state === "idle") void this.drainQueue()
+    // fila pausada, que o `drainQueue` recusa drenar (revisão T18). O `idle`
+    // marca também o fim da volta inline mais antiga (T22), antes do dreno:
+    // a espera dela resolve-se na fotografia do diff que a bridge pede
+    // neste mesmo `idle`, mesmo que o dreno já tenha entregue outra.
+    if (ev.kind === "status" && ev.state === "idle") {
+      this.inlineDiff.onIdle(ev.sessionID)
+      void this.drainQueue()
+    }
   }
 
   private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {
@@ -1842,6 +1957,9 @@ export class ChatViewProvider
         this.postFileChanges()
         for (const f of ev.files) this.fireBeforeChange(f.file)
         void this.refreshResolvedBefores(ev.sessionID)
+        // Fim da volta inline (T22): esta fotografia pode ser a que faltava
+        // para abrir o diff do ficheiro, pelo `viewFileDiff` do T20.
+        this.resolveInlineDiff(ev.sessionID, ev.files)
         return
       }
       case "error":

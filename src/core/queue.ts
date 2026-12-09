@@ -39,6 +39,13 @@ export interface QueuedSend {
   agent: AgentName
   chips: ContextChip[]
   parts: QueuedPromptPart[]
+  /**
+   * Candidatos de caminho do alvo quando a mensagem vem do chat inline
+   * (T22): só na extensão, nunca para o webview (`toQueuedMessage` não o
+   * projeta) — é com eles que, ao entregar a mensagem, se regista a espera
+   * do diff do ficheiro no fim da volta. Ausente nas mensagens do chat.
+   */
+  inlineFileCandidates?: string[]
 }
 
 /** Projeção de uma mensagem em fila para o webview: sem modelo, parts nem sessão. */

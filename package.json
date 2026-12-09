@@ -56,6 +56,10 @@
         "title": "OpenCode: Adicionar ficheiro ao chat"
       },
       {
+        "command": "opencodeChat.inlineChat",
+        "title": "OpenCode: Chat inline"
+      },
+      {
         "command": "opencodeChat.restartServer",
         "title": "OpenCode: Reiniciar servidor"
       },
@@ -86,6 +90,10 @@
         {
           "command": "opencodeChat.addFile",
           "group": "opencode@2"
+        },
+        {
+          "command": "opencodeChat.inlineChat",
+          "group": "opencode@3"
         }
       ]
     },
@@ -94,6 +102,11 @@
         "command": "opencodeChat.addSelection",
         "key": "ctrl+alt+k",
         "when": "editorTextFocus && editorHasSelection"
+      },
+      {
+        "command": "opencodeChat.inlineChat",
+        "key": "ctrl+i",
+        "when": "editorTextFocus && !inlineChatVisible"
       }
     ],
     "configuration": {
