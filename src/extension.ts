@@ -15,6 +15,7 @@ import {
   type TextRangeLike,
 } from "./core/codeActions"
 import { prepareInlineChat } from "./core/inlineChat"
+import { statusBarText, statusBarTooltip } from "./core/statusBar"
 import { isInsideFolders } from "./core/paths"
 import { OpencodeBridge } from "./opencodeClient"
 import { OpencodeServer } from "./server"
@@ -24,17 +25,30 @@ let server: OpencodeServer | undefined
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("OpenCode Chat")
   server = new OpencodeServer(output)
+  // Barra de estado (T26): estado do servidor e modelo activo, pintados do que
+  // o provider avisa; um clique foca o chat (comando gerado para a vista).
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
+  statusBar.command = "opencodeChat.view.focus"
+  statusBar.text = statusBarText({ activity: "off" })
+  statusBar.tooltip = statusBarTooltip({ activity: "off" })
+  statusBar.show()
   const provider = new ChatViewProvider(
     context,
     server,
     (baseUrl, password, directory) => new OpencodeBridge(baseUrl, password, directory, output),
     output,
+    (snapshot) => {
+      statusBar.text = statusBarText(snapshot)
+      statusBar.tooltip = statusBarTooltip(snapshot)
+      statusBar.show()
+    },
   )
 
   context.subscriptions.push(
     output,
     server,
     provider,
+    statusBar,
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),

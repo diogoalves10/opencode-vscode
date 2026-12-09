@@ -16,7 +16,8 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 - O seletor de modelo usa o formato `provider/modelo`:
   - `gateway/...`: passa pelo proxy `llm-gateway`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
   - `opencode-go/...`: vai direto ao OpenCode Go, sem proxy.
-  - Para mudar a lista, edita `opencodeChat.models`.
+  - A lista de modelos vem dos providers configurados no OpenCode; `opencodeChat.models` só filtra e ordena (modelos da lista que não existirem nos providers ficam de fora e são registados no canal de saída). Sem essa definição, aparecem todos os modelos dos providers.
+  - A barra de estado mostra o estado do servidor e o modelo activo; um clique foca o chat.
 - O provider `gateway` está definido em `~/.config/opencode/opencode.jsonc`. A key é lida de `llm-gateway\.gateway-key`.
 - O agente é `build` (edita ficheiros) ou `plan` (só planeia).
 

@@ -198,6 +198,14 @@ export interface PermissionRequest {
 // ---------- Webview -> Extensão ----------
 export type FromWebview =
   | { type: "ready" }
+  /**
+   * Modelo escolhido no seletor (T26): avisa a extensão, que assim sabe o
+   * modelo activo para a barra de estado. O webview manda isto ao trocar o
+   * seletor à mão e ao receber `init`/`models` com o modelo efectivo (o
+   * guardado no estado da vista quando existe na lista, senão o predefinido);
+   * a escolha continua guardada no estado da vista como antes (`S.model`).
+   */
+  | { type: "selectModel"; modelID: string }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
   /** Remover uma mensagem da fila (T18): a extensão tira-a e confirma com `queueChanged`. */
   | { type: "removeQueued"; id: string }
@@ -303,6 +311,15 @@ export type ToWebview =
       /** Modo de permissão actual da extensão em memória (`ask` em cada arranque; repõe-se ao recriar a vista). */
       mode: PermissionMode
     }
+  /**
+   * Lista de modelos actualizada (T26): os modelos de `config.providers` depois
+   * de filtrar/ordenar por `opencodeChat.models`, ou a lista recalculada ao
+   * mudar essa definição — substitui as opções do seletor sem tocar no resto
+   * do `init` (agente/modo/sessão). O webview mantém o modelo guardado quando
+   * ele existe na lista nova (senão o `defaultModelID`, o primeiro) e confirma
+   * com `selectModel`.
+   */
+  | { type: "models"; models: ModelOption[]; defaultModelID: string }
   | { type: "status"; state: "starting" | "ready" | "busy" | "idle" | "error"; message?: string }
   /** `label` é o texto do separador (omissão mantém "Nova sessão"); usado pelo `/undo`/`/redo` e pelos checkpoints (T17). Esconde a barra do "Refazer": um `redoAvailable` a seguir pode voltar a mostrá-la. */
   | { type: "sessionReset"; sessionID: string; label?: string }

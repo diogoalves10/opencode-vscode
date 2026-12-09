@@ -6,12 +6,25 @@ import type * as vscode from "vscode"
 import type { FileChange } from "./core/diff"
 import type {
   AgentName,
+  ModelOption,
   PermissionRequest,
   SessionSummary,
   SlashCommandOption,
   UiPart,
   UiTodo,
 } from "./protocol"
+
+/**
+ * Catálogo de modelos de uma ligação (T26; limites do T15): os modelos dos
+ * providers configurados no OpenCode e os limites de contexto (`limit.context`)
+ * por `"providerID/modelo"`, ambos da mesma leitura de `config.providers`.
+ */
+export interface ProviderCatalog {
+  /** Modelos dos providers configurados, por ordem dos providers (`toModelOptions`). */
+  models: ModelOption[]
+  /** Limites de contexto por `"providerID/modelo"` (`toContextLimits`). */
+  contextLimits: Record<string, number>
+}
 
 /** Parts aceites no prompt (subconjunto de TextPartInput / FilePartInput do SDK v1). */
 export type PromptPart =
@@ -104,10 +117,11 @@ export interface IOpencodeBridge extends vscode.Disposable {
   /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
   listCommands(): Promise<SlashCommandOption[]>
   /**
-   * Limites de contexto por `"providerID/modelo"` (`config.providers` do SDK
-   * v1, `limit.context` de cada modelo), para a percentagem do cabeçalho (T15).
+   * Modelos e limites de contexto de `config.providers` (SDK v1, uma só leitura
+   * por ligação): a lista do seletor (T26) e a percentagem do cabeçalho (T15)
+   * saem daqui — não há outra leitura de `config.providers` na extensão.
    */
-  modelContextLimits(): Promise<Record<string, number>>
+  providerCatalog(): Promise<ProviderCatalog>
   /** Ficheiros do projeto que correspondem à query (`find.files` do SDK v1), no máximo 20 caminhos relativos. */
   findFiles(query: string): Promise<string[]>
   /** `/compact`: resume a sessão com o modelo dado (`session.summarize`). */

@@ -1,7 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto"
 import * as path from "node:path"
 import * as vscode from "vscode"
-import type { BridgeEvent, IOpencodeBridge, IOpencodeServer, PromptPart } from "./bridgeTypes"
+import type {
+  BridgeEvent,
+  IOpencodeBridge,
+  IOpencodeServer,
+  PromptPart,
+  ProviderCatalog,
+} from "./bridgeTypes"
 import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
 import { PendingUserMessageIDs } from "./core/checkpoints"
 import {
@@ -17,7 +23,8 @@ import { ImplicitContextTracker } from "./core/implicitContext"
 import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
 import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
 import { safeExternalUrl } from "./core/links"
-import { parseModelID } from "./core/model"
+import { parseModelID, resolveModelOptions } from "./core/model"
+import type { ServerActivity, StatusBarSnapshot } from "./core/statusBar"
 import {
   findModelOption,
   hasUserMessage,
@@ -175,19 +182,35 @@ export class ChatViewProvider
    */
   private readonly inlineDiff = new InlineDiffWaiter()
 
-  /** Limites de `config.providers` da ligação actual; `undefined` enquanto não forem lidos. */
-  private contextLimits: Record<string, number> | undefined
-  private contextLimitsPromise: Promise<Record<string, number>> | undefined
+  /**
+   * Catálogo de `config.providers` da ligação actual (T26/T15): modelos dos
+   * providers e limites de contexto, de UMA leitura por ligação (`providerCatalog`
+   * da bridge, guardada na promessa `catalogPromise` enquanto corre). O
+   * resultado — também em falha, como vazio — cai com a ligação (`disposeBridge`).
+   */
+  private catalog: ProviderCatalog | undefined
+  private catalogPromise: Promise<ProviderCatalog> | undefined
+  /**
+   * Barra de estado (T26): actividade do servidor e modelo do seletor
+   * (`activeModelID`, o último `selectModel` do webview ou o escolhido por
+   * `/model`; o primeiro da lista enquanto nada foi escolhido nesta execução).
+   * Quem pinta é o `extension.ts`, através de `onStatusBar`.
+   */
+  private serverActivity: ServerActivity = "off"
+  private activeModelID: string | undefined
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly server: IOpencodeServer,
     private readonly makeBridge: MakeBridge,
     private readonly output: vscode.OutputChannel,
+    /** Barra de estado (T26): recebe cada mudança de actividade/modelo para o `extension.ts` a pintar. */
+    private readonly onStatusBar?: (snapshot: StatusBarSnapshot) => void,
   ) {
     this.exitSub = server.onUnexpectedExit((detail) => {
       this.output.appendLine(`[chat] servidor terminou: ${detail}`)
       this.disposeBridge()
+      this.setServerActivity("error")
       this.post({
         type: "status",
         state: "error",
@@ -206,8 +229,17 @@ export class ChatViewProvider
         if (ev.affectsConfiguration("opencodeChat.implicitContext")) {
           this.refreshImplicitContext(true)
         }
+        // `opencodeChat.models` só filtra/ordena os modelos já descobertos
+        // (T26): recalcula sem nova leitura dos providers e reenvia a lista.
+        if (ev.affectsConfiguration("opencodeChat.models")) {
+          this.onModelsConfigurationChanged()
+        }
       }),
     ]
+    // Barra de estado inicial (T26): desligado, com o primeiro modelo da lista
+    // actual como activo até o webview confirmar o guardado com `selectModel`.
+    this.activeModelID = this.modelOptions()[0].modelID
+    this.emitStatusBar()
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -436,6 +468,7 @@ export class ChatViewProvider
     if (this.bridge !== bridge) return
     this.setSessionID(sid)
     this.busy = false
+    this.setServerActivity("ready")
     this.post({ type: "sessionReset", sessionID: sid })
     this.post({ type: "status", state: "ready" })
   }
@@ -713,7 +746,13 @@ export class ChatViewProvider
     switch (msg.type) {
       case "ready":
         return this.onReady()
+      case "selectModel":
+        // Modelo do seletor (T26): alimenta a barra de estado; a escolha em
+        // si continua guardada no estado da vista, como hoje.
+        this.setActiveModel(msg.modelID)
+        return
       case "send":
+        this.setActiveModel(msg.modelID)
         return this.send(msg.text, msg.modelID, msg.agent)
       case "removeQueued":
         if (this.messageQueue.remove(msg.id)) this.postQueue()
@@ -733,6 +772,7 @@ export class ChatViewProvider
         }
         return
       case "slash":
+        this.setActiveModel(msg.modelID)
         return this.slash(msg.name, msg.args, msg.modelID, msg.agent)
       case "abort":
         // Parar (botão "Parar" ou `Esc` no input, T18) limpa também a fila:
@@ -792,9 +832,12 @@ export class ChatViewProvider
 
   private async onReady(): Promise<void> {
     this.webviewReady = true
-    this.post(this.initMessage())
-    this.flushQueue()
     if (this.bridge && this.sessionID) {
+      // Catálogo ainda a caminho (vista aberta durante a ligação): espera a
+      // mesma leitura em curso, para o `init` não sair com a lista provisória.
+      if (!this.catalog) await this.loadProviderCatalog(this.bridge)
+      this.post(this.initMessage())
+      this.flushQueue()
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
       // As bolhas voltam do histórico já com o id real (T17): os provisórios
@@ -813,13 +856,112 @@ export class ChatViewProvider
       await this.resync()
       return
     }
-    await this.ensureConnected()
+    // Sem ligação, liga-se primeiro (T26): o `connect` lê o catálogo de
+    // `config.providers`, e o primeiro `init` já traz os modelos dos
+    // providers — uma lista provisória primeiro faria o webview deitar fora
+    // o modelo guardado no estado da vista por não o encontrar nela.
+    try {
+      await this.ensureConnected()
+    } catch (err) {
+      // Só escapa da ligação o erro anterior ao try do `connect` (sem pasta
+      // aberta); os outros já foram registados e mostrados lá dentro.
+      this.output.appendLine(`[chat] erro: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+    }
+    this.post(this.initMessage())
+    this.flushQueue()
     this.refreshImplicitContext(true)
   }
 
+  /** `opencodeChat.models` e se foi o utilizador quem o definiu (não é o default do `package.json`). */
+  private configuredModels(): { models: ModelOption[]; userDefined: boolean } {
+    const cfg = vscode.workspace.getConfiguration("opencodeChat")
+    const inspected = cfg.inspect<ModelOption[]>("models")
+    return {
+      models: cfg.get<ModelOption[]>("models") ?? [],
+      userDefined:
+        inspected?.globalValue !== undefined ||
+        inspected?.workspaceValue !== undefined ||
+        inspected?.workspaceFolderValue !== undefined,
+    }
+  }
+
+  /**
+   * Modelos do seletor (T26): os de `config.providers` (catálogo da ligação),
+   * filtrados/ordenados por `opencodeChat.models` quando o utilizador o definiu
+   * (`resolveModelOptions` em `core/model.ts`). Antes da leitura do catálogo —
+   * ou se ela falhar — vale a lista configurada (o default do `package.json`),
+   * como antes; o primeiro é o predefinido, como hoje.
+   */
   private modelOptions(): ModelOption[] {
-    const models = vscode.workspace.getConfiguration("opencodeChat").get<ModelOption[]>("models") ?? []
-    return models.length > 0 ? models : DEFAULT_MODELS
+    const { models, userDefined } = this.configuredModels()
+    const resolved = resolveModelOptions(this.catalog?.models ?? [], models, userDefined).models
+    return resolved.length > 0 ? resolved : DEFAULT_MODELS
+  }
+
+  /** Reenvia a lista de modelos ao webview (catálogo lido ou definição mudada), sem tocar no resto do `init`. */
+  private postModels(): void {
+    const models = this.modelOptions()
+    this.post({ type: "models", models, defaultModelID: models[0].modelID })
+  }
+
+  /**
+   * Uma linha por modelo configurado que não existe nos providers (T26): fica
+   * de fora do seletor. Sem modelos descobertos, uma linha só para a reserva.
+   */
+  private logMissingConfiguredModels(): void {
+    const discovered = this.catalog?.models ?? []
+    if (discovered.length === 0) {
+      this.output.appendLine("[modelos] config.providers não devolveu modelos; a usar a lista configurada.")
+      return
+    }
+    const { models, userDefined } = this.configuredModels()
+    if (!userDefined) return
+    for (const missing of resolveModelOptions(discovered, models, userDefined).missing) {
+      this.output.appendLine(
+        `[modelos] modelo configurado não encontrado nos providers, fica de fora do seletor: ${missing.modelID}`,
+      )
+    }
+  }
+
+  /** Mudou `opencodeChat.models`: recalcula dos modelos já descobertos (sem nova leitura) e reenvia a lista. */
+  private onModelsConfigurationChanged(): void {
+    if ((this.catalog?.models.length ?? 0) > 0) this.logMissingConfiguredModels()
+    this.syncActiveModelWithList()
+    this.postModels()
+  }
+
+  /**
+   * Se o modelo activo da barra já não está na lista actual, acerta-o para o
+   * primeiro (o predefinido); o webview confirma depois com `selectModel`
+   * quando o modelo guardado dele existe na lista.
+   */
+  private syncActiveModelWithList(): void {
+    const models = this.modelOptions()
+    if (!this.activeModelID || !models.some((m) => m.modelID === this.activeModelID)) {
+      this.activeModelID = models[0].modelID
+      this.emitStatusBar()
+    }
+  }
+
+  // ---------- Barra de estado (T26) ----------
+
+  private emitStatusBar(): void {
+    this.onStatusBar?.({ activity: this.serverActivity, modelID: this.activeModelID })
+  }
+
+  private setServerActivity(activity: ServerActivity): void {
+    this.serverActivity = activity
+    this.emitStatusBar()
+  }
+
+  /** Modelo activo da barra: só um da lista actual; vazio ou desconhecido não mexe em nada. */
+  private setActiveModel(modelID: string): void {
+    const id = modelID.trim()
+    if (!id || this.activeModelID === id) return
+    if (!this.modelOptions().some((m) => m.modelID === id)) return
+    this.activeModelID = id
+    this.emitStatusBar()
   }
 
   private initMessage(): ToWebview {
@@ -957,6 +1099,7 @@ export class ChatViewProvider
       const perms = await bridge.pendingPermissions(sid)
       if (this.bridge !== bridge || this.sessionID !== sid) return
       this.busy = state === "busy"
+      this.setServerActivity(state === "busy" ? "busy" : "ready")
       this.post({ type: "status", state })
       // O SDK v1 devolve [] aqui; as pendentes vêm do mapa guardado nos eventos.
       for (const request of perms) this.pending.add(request)
@@ -1077,11 +1220,12 @@ export class ChatViewProvider
 
   /**
    * Envia ao webview o uso actual da sessão (T15): tokens da última resposta
-   * contra o limite do modelo em uso e custo acumulado. Os limites vêm de
-   * `config.providers` e são lidos uma vez por ligação; se ainda não
-   * estiverem (ou a leitura falhar), sai sem percentagem em vez de bloquear
-   * o `step-finish` que despoletou a chamada. A sessão/modelo são capturados
-   * já: uma leitura tardia não pode pintar o uso de outra sessão.
+   * contra o limite do modelo em uso e custo acumulado. Os limites vêm do
+   * catálogo de `config.providers`, lido uma vez por ligação (a mesma leitura
+   * dos modelos do seletor, T26); se ainda não estiver (ou a leitura falhar),
+   * sai sem percentagem em vez de bloquear o `step-finish` que despoletou a
+   * chamada. A sessão/modelo são capturados já: uma leitura tardia não pode
+   * pintar o uso de outra sessão.
    */
   private postUsage(): void {
     const bridge = this.bridge
@@ -1091,41 +1235,54 @@ export class ChatViewProvider
     const emit = (): void => {
       if (this.sessionID !== sid) return
       if (bridge && this.bridge !== bridge) return
-      const limit = contextLimitFor(this.contextLimits, modelID)
+      const limit = contextLimitFor(this.catalog?.contextLimits, modelID)
       this.post({ type: "contextUsage", usage: this.usage.snapshot(limit) })
     }
-    if (this.contextLimits) {
+    if (this.catalog) {
       emit()
       return
     }
-    void this.loadContextLimits(bridge).then(emit, emit)
+    void this.loadProviderCatalog(bridge).then(emit, emit)
   }
 
-  /** Lê (uma vez por ligação) os limites de contexto; falha fica no canal de saída e vale por limites vazios. */
-  private loadContextLimits(
+  /**
+   * Lê (uma vez por ligação) o catálogo de `config.providers` — modelos e
+   * limites da mesma resposta na bridge. Ao chegar: guarda-o, regista os
+   * configurados em falta e reenvia a lista de modelos ao webview. Falha fica
+   * no canal de saída e vale por catálogo vazio (a lista configurada e
+   * modelos sem percentagem, como antes); a promessa em curso é partilhada,
+   * por isso pedidos seguidos não repetem a leitura.
+   */
+  private loadProviderCatalog(
     bridge: IOpencodeBridge | undefined,
-  ): Promise<Record<string, number>> {
-    if (this.contextLimits) return Promise.resolve(this.contextLimits)
-    if (!bridge) return Promise.resolve({})
-    if (!this.contextLimitsPromise) {
-      this.contextLimitsPromise = bridge
-        .modelContextLimits()
+  ): Promise<ProviderCatalog> {
+    if (this.catalog) return Promise.resolve(this.catalog)
+    if (!bridge) return Promise.resolve({ models: [], contextLimits: {} })
+    if (!this.catalogPromise) {
+      this.catalogPromise = bridge
+        .providerCatalog()
         .then(
-          (limits) => {
-            if (this.bridge === bridge) this.contextLimits = limits
-            return limits
+          (catalog) => {
+            if (this.bridge === bridge) {
+              this.catalog = catalog
+              this.logMissingConfiguredModels()
+              this.syncActiveModelWithList()
+              this.postModels()
+            }
+            return catalog
           },
           (err: unknown) => {
-            this.output.appendLine(`[chat] limites de contexto falharam: ${errorMessage(err)}`)
-            if (this.bridge === bridge) this.contextLimits = {}
-            return {}
+            this.output.appendLine(`[chat] modelos/limites do servidor falharam: ${errorMessage(err)}`)
+            const empty: ProviderCatalog = { models: [], contextLimits: {} }
+            if (this.bridge === bridge) this.catalog = empty
+            return empty
           },
         )
         .finally(() => {
-          this.contextLimitsPromise = undefined
+          this.catalogPromise = undefined
         })
     }
-    return this.contextLimitsPromise
+    return this.catalogPromise
   }
 
   /**
@@ -1149,7 +1306,11 @@ export class ChatViewProvider
 
   private ensureConnected(): Promise<void> {
     if (this.bridge && this.sessionID) {
-      if (this.server.running) return Promise.resolve()
+      if (this.server.running) {
+        // Ligação concorrente ainda a ler o catálogo (bridge já posta):
+        // espera essa leitura para quem chama ver a lista real, não a reserva.
+        return this.catalogPromise ? this.catalogPromise.then(() => undefined) : Promise.resolve()
+      }
       this.disposeBridge()
     }
     if (!this.connecting) {
@@ -1167,6 +1328,7 @@ export class ChatViewProvider
     let bridge: IOpencodeBridge | undefined
     try {
       this.post({ type: "status", state: "starting" })
+      this.setServerActivity("starting")
       const { baseUrl, password } = await this.server.start(folder.uri.fsPath)
       if (gen !== this.generation) return
       const created = this.makeBridge(baseUrl, password, folder.uri.fsPath)
@@ -1185,6 +1347,12 @@ export class ChatViewProvider
       this.busy = false
       this.post({ type: "sessionReset", sessionID: sid })
       this.post({ type: "status", state: "ready" })
+      this.setServerActivity("ready")
+      // Modelos dos providers + limites (T26/T15): uma leitura por ligação,
+      // já no arranque, para o primeiro `init` trazer a lista real; falha só
+      // fica registada e a lista configurada continua a valer.
+      await this.loadProviderCatalog(created)
+      if (gen !== this.generation || this.bridge !== created) return
       void this.postSlashCommands()
       if (initial.restored) {
         // Sessão guardada reposta (reabrir o VS Code / reiniciar o servidor):
@@ -1200,6 +1368,7 @@ export class ChatViewProvider
       }
       bridge?.dispose()
       this.disposeBridge()
+      this.setServerActivity("error")
       this.output.appendLine(`[chat] falha ao ligar: ${errorMessage(err)}`)
       this.post({ type: "status", state: "error", message: errorMessage(err) })
     }
@@ -1209,11 +1378,12 @@ export class ChatViewProvider
     this.generation++
     this.bridge?.dispose()
     this.bridge = undefined
-    // Os limites lidos são deste servidor/ligação: a próxima ligação relê-os.
-    this.contextLimits = undefined
-    this.contextLimitsPromise = undefined
+    // O catálogo lido é deste servidor/ligação: a próxima ligação relê-o.
+    this.catalog = undefined
+    this.catalogPromise = undefined
     this.setSessionID(undefined)
     this.busy = false
+    this.setServerActivity("off")
   }
 
   /**
@@ -1508,6 +1678,8 @@ export class ChatViewProvider
   }
 
   private async pickModel(args: string): Promise<void> {
+    // Com ligação mas sem catálogo ainda, espera a leitura em curso (a mesma).
+    if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
     const models = this.modelOptions()
     if (args.trim()) {
       const found = findModelOption(models, args)
@@ -1515,6 +1687,7 @@ export class ChatViewProvider
         this.post({ type: "error", message: `Modelo não encontrado: ${args.trim()}` })
         return
       }
+      this.setActiveModel(found.modelID)
       this.post({ type: "modelChanged", modelID: found.modelID })
       return
     }
@@ -1522,7 +1695,10 @@ export class ChatViewProvider
       models.map((m) => ({ label: m.label, description: m.modelID, modelID: m.modelID })),
       { title: "Modelo", placeHolder: "Escolhe um modelo" },
     )
-    if (pick) this.post({ type: "modelChanged", modelID: pick.modelID })
+    if (pick) {
+      this.setActiveModel(pick.modelID)
+      this.post({ type: "modelChanged", modelID: pick.modelID })
+    }
   }
 
   /**
@@ -2286,17 +2462,23 @@ export class ChatViewProvider
       // As esperas do diff do inline (T22) não sobrevivem à queda: reabrir o
       // diff por uma fotografia posterior seria fora do fim da volta.
       this.inlineDiff.clear()
+      this.setServerActivity("reconnecting")
       this.post({ type: "status", state: "error", message: "Ligação perdida, a reconectar…" })
       return
     }
     if (ev.kind === "connected") {
+      // O resync acerta busy/ready pelo estado real da sessão; até lá, pronto.
+      this.setServerActivity(this.busy ? "busy" : "ready")
       void this.resync()
       return
     }
     const sid = ev.kind === "permission" ? ev.request.sessionID : ev.sessionID
     // Eventos sem sessão só valem enquanto está ocupado.
     if (sid === undefined ? !this.busy : sid !== this.sessionID) return
-    if (ev.kind === "status") this.busy = ev.state === "busy"
+    if (ev.kind === "status") {
+      this.busy = ev.state === "busy"
+      this.setServerActivity(ev.state === "busy" ? "busy" : "ready")
+    }
     // Erro de quota ou `session.error` pausa a fila (revisão T18) ANTES de
     // qualquer dreno: no caso da quota a bridge emite este erro e logo a
     // seguir um `idle` a cancelar o pedido, e drenar nesse `idle` mandava a

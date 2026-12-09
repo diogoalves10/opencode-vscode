@@ -547,7 +547,26 @@
   modelSel.addEventListener("change", () => {
     S.model = modelSel.value
     saveState()
+    // A extensão sabe o modelo activo para a barra de estado (T26).
+    post({ type: "selectModel", modelID: S.model })
   })
+  // Opções do seletor a partir de `init`/`models` (T26): o modelo guardado no
+  // estado da vista mantém-se quando existe na lista nova (como hoje), senão
+  // vale o predefinido (o primeiro); o efectivo confirma-se à extensão.
+  function applyModels(models, defaultModelID) {
+    S.models = models || []
+    modelSel.textContent = ""
+    for (const o of S.models) {
+      const opt = h("option", null, o.label)
+      opt.value = o.modelID
+      modelSel.append(opt)
+    }
+    const has = (id) => S.models.some((o) => o.modelID === id)
+    S.model = has(S.model) ? S.model : defaultModelID
+    modelSel.value = S.model
+    saveState()
+    post({ type: "selectModel", modelID: S.model })
+  }
   // Aplica um modo (seletor, Shift+Tab, `modeChanged`, `init`): entrar em plan
   // põe o agente plan e sair de plan volta ao build (a mesma regra de
   // `agentAfterModeChange` em src/core/permissions.ts). Com `announce`, diz o
@@ -1469,16 +1488,7 @@
     if (!m || !m.type) return
     switch (m.type) {
       case "init": {
-        S.models = m.models || []
-        modelSel.textContent = ""
-        for (const o of S.models) {
-          const opt = h("option", null, o.label)
-          opt.value = o.modelID
-          modelSel.append(opt)
-        }
-        const has = (id) => S.models.some((o) => o.modelID === id)
-        S.model = has(S.model) ? S.model : m.defaultModelID
-        modelSel.value = S.model
+        applyModels(m.models, m.defaultModelID)
         setAgent(S.agent === "build" || S.agent === "plan" ? S.agent : m.defaultAgent)
         // O modo vem da extensão (é ela quem auto-responde e o guarda só em
         // memória: "ask" em cada arranque, o actual se a vista for recriada
@@ -1490,6 +1500,10 @@
         saveState()
         break
       }
+      case "models":
+        // Lista recalculada (T26): só o seletor muda, o resto fica como está.
+        applyModels(m.models, m.defaultModelID)
+        break
       case "status":
         setStatus(m.state, m.message)
         break

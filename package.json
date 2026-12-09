@@ -187,7 +187,7 @@
               "modelID": "opencode-go/deepseek-v4.1-flash"
             }
           ],
-          "description": "Modelos no seletor, no formato provider/modelo. \"gateway\" = proxy llm-gateway (requer o proxy a correr); \"opencode-go\" = Go direto. O primeiro é o predefinido."
+          "description": "Modelos no seletor, no formato provider/modelo. A lista vem dos providers configurados no OpenCode (config.providers); esta definição só filtra e ordena — modelos aqui que não existirem nos providers ficam de fora. Sem definição do utilizador, aparecem todos os modelos dos providers. \"gateway\" = proxy llm-gateway (requer o proxy a correr); \"opencode-go\" = Go direto. O primeiro é o predefinido."
         },
         "opencodeChat.defaultAgent": {
           "type": "string",

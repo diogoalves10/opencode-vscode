@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { parseModelID } from "../../src/core/model.ts"
+import { parseModelID, resolveModelOptions, toModelOptions } from "../../src/core/model.ts"
+import type { ModelOption } from "../../src/protocol.ts"
 
 test("parseModelID: provider/modelo explícito", () => {
   assert.deepEqual(parseModelID("gateway/executor", "opencode-go"), {
@@ -32,5 +33,134 @@ test("parseModelID: barra no início conta como sem provider", () => {
 test("parseModelID: casos-limite (vazio e barra final)", () => {
   assert.deepEqual(parseModelID("", "gateway"), { providerID: "gateway", modelID: "" })
   assert.deepEqual(parseModelID("gateway/", "opencode-go"), { providerID: "gateway", modelID: "" })
+})
+
+// ---------- toModelOptions (config.providers, a leitura do T15) ----------
+
+// Forma do SDK v1: {providers: [{id, models: {"<modelo>": Model}}], default}.
+function sdkProviders(): Record<string, unknown> {
+  return {
+    providers: [
+      {
+        id: "gateway",
+        models: {
+          executor: { id: "executor", providerID: "gateway", name: "Executor", limit: { context: 200000 } },
+          "muse-ember": { id: "muse-ember", providerID: "gateway", limit: { context: 128000 } },
+        },
+      },
+      {
+        id: "opencode-go",
+        models: {
+          "kimi-k3": { id: "kimi-k3", providerID: "opencode-go", name: "Kimi K3", limit: { context: 256000 } },
+        },
+      },
+    ],
+    default: { gateway: "executor" },
+  }
+}
+
+test("toModelOptions: lê os modelos de config.providers por ordem, com nome e provider no rótulo", () => {
+  assert.deepEqual(toModelOptions(sdkProviders()), [
+    { label: "Executor · gateway", modelID: "gateway/executor" },
+    { label: "muse-ember · gateway", modelID: "gateway/muse-ember" },
+    { label: "Kimi K3 · opencode-go", modelID: "opencode-go/kimi-k3" },
+  ])
+})
+
+test("toModelOptions: aceita a lista solta, models como lista e id canónico do modelo", () => {
+  const providers = sdkProviders().providers as Array<Record<string, unknown>>
+  assert.equal(toModelOptions(providers)[0].modelID, "gateway/executor")
+  assert.deepEqual(
+    toModelOptions({ providers: [{ id: "p1", models: [{ id: "m1", name: "Um" }, { sem: "id" }] }] }),
+    [{ label: "Um · p1", modelID: "p1/m1" }],
+  )
+  // Chave e model.id divergem: vale o id (o nome que o servidor espera no prompt).
+  assert.deepEqual(
+    toModelOptions({ providers: [{ id: "gateway", models: { executor: { id: "executor-v2" } } }] }),
+    [{ label: "executor-v2 · gateway", modelID: "gateway/executor-v2" }],
+  )
+  // Sem id no modelo, fica a chave; sem limite.context o modelo entra na mesma
+  // (só a percentagem do T15 precisa do limite).
+  assert.deepEqual(toModelOptions({ providers: [{ id: "p1", models: { sem: {}, outro: "lixo" } }] }), [
+    { label: "sem · p1", modelID: "p1/sem" },
+  ])
+})
+
+test("toModelOptions: ignora entradas sem id, deduplica e entrada irreconhecível vale por []", () => {
+  assert.deepEqual(toModelOptions(undefined), [])
+  assert.deepEqual(toModelOptions({}), [])
+  assert.deepEqual(toModelOptions({ providers: "não-lista" }), [])
+  assert.deepEqual(
+    toModelOptions({
+      providers: [
+        { models: { m: { id: "m" } } },
+        { id: "p1", models: { m: { id: "m" }, outra: { id: "m" } } },
+        "lixo",
+      ],
+    }),
+    [{ label: "m · p1", modelID: "p1/m" }],
+  )
+})
+
+// ---------- resolveModelOptions (T26: a config só filtra e ordena) ----------
+
+const DISCOVERED: ModelOption[] = [
+  { label: "Executor · gateway", modelID: "gateway/executor" },
+  { label: "Muse · gateway", modelID: "gateway/muse-ember" },
+  { label: "Kimi · opencode-go", modelID: "opencode-go/kimi-k3" },
+]
+
+test("resolveModelOptions: sem definição do utilizador, todos os descobertos pela ordem dos providers", () => {
+  const configured: ModelOption[] = [{ label: "curado", modelID: "opencode-go/kimi-k3" }]
+  assert.deepEqual(resolveModelOptions(DISCOVERED, configured, false), { models: DISCOVERED, missing: [] })
+  assert.deepEqual(resolveModelOptions(DISCOVERED, [], true), { models: DISCOVERED, missing: [] })
+})
+
+test("resolveModelOptions: definida pelo utilizador, filtra e ordena pela lista dele", () => {
+  const configured: ModelOption[] = [
+    { label: "o meu kimi", modelID: "opencode-go/kimi-k3" },
+    { label: "o meu executor", modelID: "gateway/executor" },
+  ]
+  assert.deepEqual(resolveModelOptions(DISCOVERED, configured, true), {
+    models: [
+      { label: "o meu kimi", modelID: "opencode-go/kimi-k3" },
+      { label: "o meu executor", modelID: "gateway/executor" },
+    ],
+    missing: [],
+  })
+})
+
+test("resolveModelOptions: configurados que não existem nos providers ficam de fora e são devolvidos em missing", () => {
+  const configured: ModelOption[] = [
+    { label: "executor", modelID: "gateway/executor" },
+    { label: "fantasma", modelID: "gateway/inexistente" },
+    { label: "sem provider", modelID: "outro/x" },
+  ]
+  assert.deepEqual(resolveModelOptions(DISCOVERED, configured, true), {
+    models: [{ label: "executor", modelID: "gateway/executor" }],
+    missing: [
+      { label: "fantasma", modelID: "gateway/inexistente" },
+      { label: "sem provider", modelID: "outro/x" },
+    ],
+  })
+})
+
+test("resolveModelOptions: nenhum configurado existe cai para todos os descobertos (seletor nunca vazio)", () => {
+  const configured: ModelOption[] = [{ label: "fantasma", modelID: "gateway/inexistente" }]
+  const resolved = resolveModelOptions(DISCOVERED, configured, true)
+  assert.deepEqual(resolved.models, DISCOVERED)
+  assert.deepEqual(resolved.missing, configured)
+})
+
+test("resolveModelOptions: sem descobertos volta aos configurados limpos (reserva pré-ligação)", () => {
+  const configured: ModelOption[] = [
+    { label: "  ", modelID: " gateway/executor " },
+    { label: "duplicado", modelID: "gateway/executor" },
+    { label: "sem id", modelID: " " },
+  ]
+  const resolved = resolveModelOptions([], configured, true)
+  assert.deepEqual(resolved.models, [{ label: "gateway/executor", modelID: "gateway/executor" }])
+  assert.deepEqual(resolved.missing, resolved.models)
+  assert.deepEqual(resolveModelOptions([], undefined, false), { models: [], missing: [] })
 })
 

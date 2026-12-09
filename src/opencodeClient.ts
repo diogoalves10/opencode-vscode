@@ -1,6 +1,6 @@
 import { createOpencodeClient, type Event, type OpencodeClient, type Part } from "@opencode-ai/sdk"
 import type * as vscode from "vscode"
-import type { BridgeEvent, CommandArgs, IOpencodeBridge, PromptArgs } from "./bridgeTypes"
+import type { BridgeEvent, CommandArgs, IOpencodeBridge, PromptArgs, ProviderCatalog } from "./bridgeTypes"
 import {
   classifyRetry,
   errText,
@@ -11,6 +11,7 @@ import {
   toUiPart,
 } from "./core/events"
 import { toContextLimits } from "./core/contextUsage"
+import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMentionResults } from "./core/mentions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
@@ -58,6 +59,12 @@ export class OpencodeBridge implements IOpencodeBridge {
   private readonly subagentRefreshAgain = new Set<string>()
   /** JSON da última part `task` emitida por id, para não reemitir o mesmo snapshot. */
   private readonly emittedTaskJson = new Map<string, string>()
+  /**
+   * Leitura única de `config.providers` desta ligação (T26/T15): modelos e
+   * limites saem da mesma resposta, pedida uma vez por bridge (que nasce por
+   * ligação). Uma falha limpa a cache, para a chamada seguinte poder repetir.
+   */
+  private catalogPromise: Promise<ProviderCatalog> | undefined
 
   constructor(
     baseUrl: string,
@@ -101,13 +108,27 @@ export class OpencodeBridge implements IOpencodeBridge {
     return toProjectSlashCommands(res.data)
   }
 
-  async modelContextLimits(): Promise<Record<string, number>> {
-    // `config.providers` do SDK v1 (GET /config/providers): limites de
-    // contexto (`limit.context`) por provider/modelo, para o cabeçalho (T15).
-    // Quem chama (ChatViewProvider) guarda o resultado por ligação.
-    const res = await this.client.config.providers({ query: this.query })
-    if (res.error) throw new Error(`Não foi possível ler os limites de contexto: ${errText(res.error)}`)
-    return toContextLimits(res.data)
+  async providerCatalog(): Promise<ProviderCatalog> {
+    // `config.providers` do SDK v1 (GET /config/providers): ÚNICA leitura dos
+    // providers na extensão — os modelos do seletor (T26) e os limites de
+    // contexto do cabeçalho (T15) convertem-se da mesma resposta. Sem segunda
+    // chamada: chamadas repetidas (mesma bridge = mesma ligação) reutilizam a
+    // promessa; quem chama guarda-a por ligação e a descarta com ela.
+    if (!this.catalogPromise) {
+      this.catalogPromise = this.client
+        .config.providers({ query: this.query })
+        .then((res) => {
+          if (res.error) {
+            throw new Error(`Não foi possível ler os modelos do servidor: ${errText(res.error)}`)
+          }
+          return { models: toModelOptions(res.data), contextLimits: toContextLimits(res.data) }
+        })
+        .catch((err: unknown) => {
+          this.catalogPromise = undefined
+          throw err
+        })
+    }
+    return this.catalogPromise
   }
 
   async findFiles(query: string): Promise<string[]> {
