@@ -74,6 +74,15 @@ export interface UiTodo {
   priority?: "high" | "medium" | "low"
 }
 
+/**
+ * Modo de permissão do chat (seletor no cabeçalho; `Shift+Tab` no input cicla):
+ * - `ask`: perguntas como hoje (nada é aprovado automaticamente);
+ * - `acceptEdits`: as permissões `edit` são aprovadas automaticamente com
+ *   `always` (nesta sessão); as outras — `bash` incluído — continuam a perguntar;
+ * - `plan`: agente `plan` (só planeia); permissões continuam a perguntar.
+ */
+export type PermissionMode = "ask" | "acceptEdits" | "plan"
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -100,6 +109,8 @@ export type FromWebview =
   /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
   | { type: "addFileChip"; path: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
+  /** Seletor de modo / `Shift+Tab` no input: a extensão guarda o modo só em memória (cada arranque começa em `ask`) e confirma com `modeChanged`. */
+  | { type: "setMode"; mode: PermissionMode }
   /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
   /** Só `http:`/`https:` são abertos; a validação é feita na extensão (`safeExternalUrl`). */
@@ -112,6 +123,8 @@ export type ToWebview =
       models: ModelOption[]
       defaultModelID: string
       defaultAgent: AgentName
+      /** Modo de permissão actual da extensão em memória (`ask` em cada arranque; repõe-se ao recriar a vista). */
+      mode: PermissionMode
     }
   | { type: "status"; state: "starting" | "ready" | "busy" | "idle" | "error"; message?: string }
   /** `label` é o texto do separador (omissão mantém "Nova sessão"); usado pelo `/undo`/`/redo`. */
@@ -119,6 +132,8 @@ export type ToWebview =
   /** Lista completa do menu de slash commands (incorporados + projeto), para o webview filtrar. */
   | { type: "slashCommands"; commands: SlashCommandOption[] }
   | { type: "agentChanged"; agent: AgentName }
+  /** Modo de permissão actual (confirmação do `setMode`, do `/plan`/`/build` e do `init`). */
+  | { type: "modeChanged"; mode: PermissionMode }
   | { type: "modelChanged"; modelID: string }
   /** Mensagem do utilizador, mostrada logo ao enviar. */
   | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }

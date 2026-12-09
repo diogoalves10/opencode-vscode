@@ -21,6 +21,9 @@
     models: [],
     model: saved.model || "",
     agent: saved.agent || "",
+    // O modo não se guarda no estado da vista: vive só em memória na extensão
+    // e cada arranque começa em "ask" (vem no `init`).
+    mode: "",
     busy: false,
     slashCommands: BUILTIN_SLASH_COMMANDS.map((c) => ({ ...c })),
     slashIndex: 0,
@@ -51,6 +54,7 @@
     vscode.postMessage(msg)
   }
   function saveState() {
+    // Sem o modo: persiste-lo aqui faria um acceptEdits sobreviver ao rearranque.
     vscode.setState({ model: S.model, agent: S.agent })
   }
   function fmtNum(n) {
@@ -97,6 +101,23 @@
     let after = text.slice(fragment.end)
     if (after.startsWith(" ") && (before.endsWith(" ") || before === "")) after = after.slice(1)
     return before + after
+  }
+
+  // ---------- modos de permissão (duplica src/core/permissions.ts: JS puro sem imports) ----------
+  // A decisão de auto-aprovação (`autoReply`) vive na extensão; aqui só o ciclo
+  // do Shift+Tab e os rótulos do seletor, para a vista mostrar o mesmo modo.
+  const PERMISSION_MODES = [
+    { id: "ask", label: "Perguntar" },
+    { id: "acceptEdits", label: "Aceitar edições" },
+    { id: "plan", label: "Plan" },
+  ]
+  function isPermissionMode(mode) {
+    return PERMISSION_MODES.some((m) => m.id === mode)
+  }
+  function nextPermissionMode(mode) {
+    if (mode === "ask") return "acceptEdits"
+    if (mode === "acceptEdits") return "plan"
+    return "ask"
   }
 
   // ---------- markdown seguro ----------
@@ -270,12 +291,27 @@
   const modelSel = h("select", "model")
   modelSel.title = "Modelo"
   modelSel.setAttribute("aria-label", "Modelo")
+  const modeSel = h("select", "mode")
+  modeSel.title = "Modo de permissão (Shift+Tab no input cicla)"
+  modeSel.setAttribute("aria-label", "Modo de permissão")
+  for (const m of PERMISSION_MODES) {
+    const opt = h("option", null, m.label)
+    opt.value = m.id
+    modeSel.append(opt)
+  }
+  modeSel.addEventListener("change", () => applyMode(modeSel.value, true))
   const agentWrap = h("div", "agents")
   const agentBtns = {}
   for (const [id, label] of [["build", "Build"], ["plan", "Plan"]]) {
     const b = h("button", "agent-btn", label)
     b.type = "button"
-    b.addEventListener("click", () => setAgent(id))
+    b.addEventListener("click", () => {
+      // Botão Plan = modo plan; botão Build sai do modo plan (volta a ask como
+      // agente build). Fora do modo plan, Build só troca o agente.
+      if (id === "plan") applyMode("plan", true)
+      else if (S.mode === "plan") applyMode("ask", true)
+      else setAgent("build")
+    })
     agentBtns[id] = b
     agentWrap.append(b)
   }
@@ -287,7 +323,7 @@
   sessionsBtn.type = "button"
   sessionsBtn.title = "Sessões"
   sessionsBtn.addEventListener("click", () => post({ type: "listSessions" }))
-  header.append(statusWrap, modelSel, agentWrap, sessionsBtn, newBtn)
+  header.append(statusWrap, modelSel, modeSel, agentWrap, sessionsBtn, newBtn)
 
   const list = h("div", "messages")
   list.setAttribute("role", "log")
@@ -303,7 +339,7 @@
   const footer = h("div", "footer")
   const input = h("textarea", "input")
   input.rows = 2
-  input.placeholder = "Escreve uma mensagem… (Enter envia, Shift+Enter nova linha)"
+  input.placeholder = "Escreve uma mensagem… (Enter envia, Shift+Tab muda o modo)"
   input.setAttribute("aria-label", "Mensagem")
   const sendBtn = h("button", "send", "Enviar")
   sendBtn.type = "button"
@@ -324,6 +360,20 @@
     S.model = modelSel.value
     saveState()
   })
+  // Aplica um modo (seletor, Shift+Tab, `modeChanged`, `init`): entrar em plan
+  // põe o agente plan e sair de plan volta ao build (a mesma regra de
+  // `agentAfterModeChange` em src/core/permissions.ts). Com `announce`, diz o
+  // modo à extensão, que é quem auto-responde às permissões `edit`.
+  function applyMode(mode, announce) {
+    const previous = S.mode
+    const next = isPermissionMode(mode) ? mode : "ask"
+    S.mode = next
+    modeSel.value = next
+    if (next === "plan") setAgent("plan")
+    else if (previous === "plan") setAgent("build")
+    saveState()
+    if (announce) post({ type: "setMode", mode: next })
+  }
 
   function updateSend() {
     if (S.busy) {
@@ -619,6 +669,12 @@
         chooseSlash()
         return
       }
+    }
+    if (e.key === "Tab" && e.shiftKey) {
+      // Cicla o modo de permissão: Perguntar -> Aceitar edições -> Plan -> …
+      e.preventDefault()
+      applyMode(nextPermissionMode(S.mode), true)
+      return
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
@@ -943,6 +999,14 @@
         S.model = has(S.model) ? S.model : m.defaultModelID
         modelSel.value = S.model
         setAgent(S.agent === "build" || S.agent === "plan" ? S.agent : m.defaultAgent)
+        // O modo vem da extensão (é ela quem auto-responde e o guarda só em
+        // memória: "ask" em cada arranque, o actual se a vista for recriada
+        // durante a mesma execução). Sem modo válido aí, fica o desta vista.
+        // Não se devolve o que veio, e o agente de cima só muda se for plan.
+        S.mode = isPermissionMode(m.mode) ? m.mode : isPermissionMode(S.mode) ? S.mode : "ask"
+        modeSel.value = S.mode
+        if (S.mode === "plan") setAgent("plan")
+        saveState()
         break
       }
       case "status":
@@ -968,6 +1032,9 @@
         break
       case "agentChanged":
         setAgent(m.agent)
+        break
+      case "modeChanged":
+        applyMode(m.mode, false)
         break
       case "modelChanged":
         S.model = m.modelID || S.model
@@ -1028,6 +1095,7 @@
   })
 
   setAgent(S.agent || "build")
+  applyMode(S.mode, false)
   updateSend()
   post({ type: "ready" })
 })()

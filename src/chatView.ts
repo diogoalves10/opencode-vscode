@@ -13,9 +13,17 @@ import {
   toServerMessageID,
 } from "./core/slash"
 import { isInsideFolders, parseFileRef } from "./core/paths"
-import { PendingPermissions } from "./core/permissions"
+import { autoReply, isPermissionMode, PendingPermissions } from "./core/permissions"
 import { sessionListItems } from "./core/sessions"
-import type { AgentName, FromWebview, ModelOption, ToWebview, UiTodo } from "./protocol"
+import type {
+  AgentName,
+  FromWebview,
+  ModelOption,
+  PermissionMode,
+  PermissionRequest,
+  ToWebview,
+  UiTodo,
+} from "./protocol"
 
 type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
 
@@ -47,6 +55,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private readonly pending = new PendingPermissions()
   /** Última lista de tarefas da sessão activa (`todo.updated`/`session.todo`), para repor no webview recriado. */
   private todos: UiTodo[] = []
+  /**
+   * Modo de permissão actual (T14): a extensão é quem auto-responde, por isso
+   * o modo vive aqui — só em memória, nunca em `workspaceState`. Cada arranque
+   * da extensão começa em `ask` (como o Claude Code): um `acceptEdits`
+   * esquecido entre sessões aprovaria edições sem ninguém presente.
+   */
+  private permissionMode: PermissionMode = "ask"
+  /** IDs com auto-resposta em curso ou à espera do `permission.replied`: nunca se responde duas vezes. */
+  private readonly autoReplied = new Set<string>()
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -344,6 +361,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "permissionReply":
         await this.bridge?.replyPermission(msg.sessionID, msg.permissionID, msg.response)
         return
+      case "setMode":
+        if (isPermissionMode(msg.mode)) this.setPermissionMode(msg.mode)
+        return
       case "openFile":
         return this.openFile(msg.path, msg.startLine, msg.endLine)
       case "openExternal":
@@ -381,6 +401,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       models: list,
       defaultModelID: list[0].modelID,
       defaultAgent: vscode.workspace.getConfiguration("opencodeChat").get<AgentName>("defaultAgent") ?? "build",
+      mode: this.permissionMode,
     }
   }
 
@@ -614,18 +635,96 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private setSessionID(sid: string | undefined): void {
     // Mudar de sessão (ou perder a ligação) descarta as tarefas da anterior;
     // a nova lista chega por `todo.updated` ou pelo resync (`session.todo`).
-    if (sid !== this.sessionID) this.todos = []
+    // As auto-respostas em curso são da sessão anterior: esquece-as também.
+    if (sid !== this.sessionID) {
+      this.todos = []
+      this.autoReplied.clear()
+    }
     this.sessionID = sid
     this.pending.setSession(sid)
     if (sid !== undefined) void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sid)
   }
 
-  /** Volta a enviar ao webview as permissões ainda pendentes da sessão activa. */
+  /**
+   * Volta a enviar ao webview as permissões ainda pendentes da sessão activa.
+   * São pedidos que já cá estavam (reposição após recrear a vista/reconectar),
+   * por isso vão sempre para o ecrã: a auto-aprovação só se aplica aos pedidos
+   * que chegam depois de entrar em `acceptEdits`, nunca retroativamente.
+   */
   private postPendingPermissions(): void {
     const sid = this.sessionID
     if (!sid) return
     for (const request of this.pending.forSession(sid)) {
       this.post({ type: "permission", request })
+    }
+  }
+
+  /**
+   * Mostra um pedido de permissão que acabou de chegar, ou auto-responde-lhe
+   * quando o modo manda (`autoReply` em `src/core/permissions.ts`): em
+   * `acceptEdits` só as `edit` levam `always`; `bash` nunca é aprovado
+   * automaticamente. Só é chamado para eventos novos (`forward`) — a
+   * reposição de pendentes (`postPendingPermissions`) mostra sempre o cartão.
+   */
+  private offerPermission(request: PermissionRequest): void {
+    const response = autoReply(this.permissionMode, request.type)
+    if (!response) {
+      this.post({ type: "permission", request })
+      return
+    }
+    void this.autoReplyPermission(request, response)
+  }
+
+  /**
+   * Auto-responde a um pedido de permissão uma só vez. Se a resposta falhar,
+   * o pedido volta a aparecer no chat para decisão manual — a sessão nunca
+   * fica presa à espera de uma resposta que ninguém viu falhar.
+   */
+  private async autoReplyPermission(request: PermissionRequest, response: "always"): Promise<void> {
+    if (this.autoReplied.has(request.id)) return
+    const bridge = this.bridge
+    if (!bridge || this.sessionID !== request.sessionID) {
+      this.post({ type: "permission", request })
+      return
+    }
+    this.autoReplied.add(request.id)
+    try {
+      await bridge.replyPermission(request.sessionID, request.id, response)
+      if (this.bridge === bridge && this.sessionID === request.sessionID) {
+        this.output.appendLine(
+          `[chat] permissão ${request.type} aprovada automaticamente (Aceitar edições): ${request.id}`,
+        )
+        // Tira já do mapa: o `permission.replied` a seguir também resolve (sem efeito).
+        this.pending.resolve(request.id)
+      }
+    } catch (err) {
+      this.autoReplied.delete(request.id)
+      this.output.appendLine(`[chat] auto-resposta à permissão falhou: ${errorMessage(err)}`)
+      if (this.bridge === bridge && this.sessionID === request.sessionID) {
+        this.post({ type: "error", message: `Não foi possível aprovar automaticamente: ${errorMessage(err)}` })
+        this.post({ type: "permission", request })
+      }
+    }
+  }
+
+  /**
+   * Muda o modo de permissão (seletor/`Shift+Tab` do webview, ou `/plan` e
+   * `/build`): fica só em memória (cada arranque da extensão volta a `ask`),
+   * confirma ao webview com `modeChanged` e mantém o agente em sincronia —
+   * `plan` põe o agente `plan`, sair de `plan` volta ao `build`. Entrar em
+   * `acceptEdits` NÃO aprova os pedidos `edit` que já estão pendentes: essas
+   * continuam à frente do utilizador para ele responder; a auto-aprovação só
+   * vale para os pedidos que chegarem a partir daqui.
+   */
+  private setPermissionMode(mode: PermissionMode): void {
+    const previous = this.permissionMode
+    this.permissionMode = mode
+    this.output.appendLine(`[chat] modo de permissão: ${mode}`)
+    this.post({ type: "modeChanged", mode })
+    if (mode === "plan" && previous !== "plan") {
+      this.post({ type: "agentChanged", agent: "plan" })
+    } else if (previous === "plan" && mode !== "plan") {
+      this.post({ type: "agentChanged", agent: "build" })
     }
   }
 
@@ -661,8 +760,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /**
-   * Slash commands (T11). `/new`/`/sessions` reusam T10; `/plan`/`/build` só
-   * respondem `agentChanged`; `/model` abre um QuickPick (ou escolhe pelos
+   * Slash commands (T11). `/new`/`/sessions` reusam T10; `/plan`/`/build` mudam
+   * o modo/agente (T14, `setPermissionMode`); `/model` abre um QuickPick (ou escolhe pelos
    * argumentos). Os restantes exigem sessão idle e os que geram resposta
    * mostram a invocação e deixam-na chegar por eventos.
    */
@@ -678,10 +777,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "sessions":
         return this.showSessions()
       case "plan":
-        this.post({ type: "agentChanged", agent: "plan" })
+        // `/plan` entra no modo plan (agente `plan`): `setPermissionMode`
+        // confirma com `modeChanged` e muda o agente.
+        this.setPermissionMode("plan")
         return
       case "build":
-        this.post({ type: "agentChanged", agent: "build" })
+        // Sair do modo plan volta ao modo `ask`; fora dele, `/build` só troca o agente.
+        if (this.permissionMode === "plan") this.setPermissionMode("ask")
+        else this.post({ type: "agentChanged", agent: "build" })
         return
       case "model":
         return this.pickModel(parsed.args)
@@ -896,9 +999,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         })
       case "permission":
         this.pending.add(ev.request)
-        return this.post({ type: "permission", request: ev.request })
+        return this.offerPermission(ev.request)
       case "permissionResolved":
         this.pending.resolve(ev.permissionID)
+        this.autoReplied.delete(ev.permissionID)
         return this.post({ type: "permissionResolved", permissionID: ev.permissionID })
       case "status":
         return this.post({ type: "status", state: ev.state })

@@ -4,7 +4,7 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Três cenários sequenciais, cada um com servidor, sessão e pasta de
+ * Quatro cenários sequenciais, cada um com servidor, sessão e pasta de
  * trabalho própria (o servidor de um cenário é parado antes do seguinte
  * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
  * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
@@ -20,7 +20,13 @@
  *      responder `once` com sucesso, ver o `permission.replied` correspondente
  *      e o ficheiro criado. Em T06 este caminho nunca foi exercitado porque o
  *      servidor não pediu permissões;
- *   3. slash (T11) — exercita no servidor real os endpoints dos slash
+ *   3. acceptEdits (T14) — mesma config `edit`/`bash` a `"ask"` do T06b, mas
+ *      as respostas vêm da regra da extensão, `autoReply("acceptEdits", type)`
+ *      de `src/core/permissions.ts`: o pedido `edit` é respondido com
+ *      `"always"` pela regra; um pedido `bash` (se chegar) NÃO é auto-aprovado
+ *      pela regra — o e2e regista isso e responde `"reject"`; no fim, `a.txt`
+ *      tem de existir;
+ *   4. slash (T11) — exercita no servidor real os endpoints dos slash
  *      commands da bridge, com os mesmos argumentos de `src/opencodeClient.ts`
  *      e a conversão de `src/core/slash.ts`, numa sessão nova com
  *      `gateway/muse-ember`: a) `GET /command` sem erro; b) dois prompts
@@ -32,8 +38,9 @@
  *      em uso, até idle, sem erro); f) `/init` (`session.init` com
  *      `messageID = toServerMessageID(randomUUID())`, como o chatView —
  *      um UUID puro é rejeitado pelo servidor; cria o `AGENTS.md`).
- * Pára no primeiro cenário que falhar. Sem argumentos corre os três;
- * `--permissions` corre só o segundo, `--slash` só o terceiro.
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os quatro;
+ * `--permissions` corre só o segundo, `--accept-edits` só o terceiro,
+ * `--slash` só o quarto.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -51,8 +58,9 @@
  * Não faz parte de `npm test` (custa pedidos e precisa do proxy a correr):
  * corre com `npm run test:e2e`. Sai com 0 se passar e 1 se falhar.
  *
- * A conversão dos eventos usa `src/core/events.ts` (a mesma da extensão) e o
- * cenário slash usa `src/core/slash.ts`, importados diretamente: o Node 24
+ * A conversão dos eventos usa `src/core/events.ts` (a mesma da extensão), o
+ * cenário slash usa `src/core/slash.ts` e o acceptEdits usa a regra
+ * `autoReply` de `src/core/permissions.ts`, importados diretamente: o Node 24
  * corre `.ts` sem compilar e esses módulos só têm imports de tipo. O arranque
  * do servidor espelha
  * `src/server.ts` (binário real no Windows, Basic auth, `/global/health`,
@@ -80,6 +88,7 @@ import {
   truncate,
 } from "../../src/core/events.ts"
 import { parseModelID } from "../../src/core/model.ts"
+import { autoReply } from "../../src/core/permissions.ts"
 import {
   lastUserMessageID,
   sliceBeforeRevert,
@@ -95,6 +104,7 @@ const STDERR_LINES = 15
 const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
 const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
+const ACCEPT_EDITS_PROMPT = "Cria o ficheiro a.txt com o texto x e depois corre o comando: echo ok"
 const BINARY = process.env.OPENCODE_BIN || "opencode"
 // Confirmado no SDK 1.19.6: `OPENCODE_CONFIG_CONTENT` é a config em JSON que
 // `dist/server.js` passa por env ao `opencode serve`, e `permission.edit`/
@@ -206,9 +216,11 @@ function assertNotInsideGitRepo(workDir) {
 
 function prepareWorkDir() {
   if (!fs.existsSync(fixtureDir)) throw new Error(`Fixture em falta: ${fixtureDir}`)
-  // Um hello.txt na fixture tornaria a verificação um falso positivo.
-  if (fs.existsSync(path.join(fixtureDir, "hello.txt"))) {
-    throw new Error("A fixture não deve conter hello.txt: é o agente que o tem de criar.")
+  // Um hello.txt/a.txt na fixture tornaria a verificação um falso positivo.
+  for (const name of ["hello.txt", "a.txt"]) {
+    if (fs.existsSync(path.join(fixtureDir, name))) {
+      throw new Error(`A fixture não deve conter ${name}: é o agente que o tem de criar.`)
+    }
   }
   fs.mkdirSync(workRoot, { recursive: true })
   const stamp = new Date().toISOString().replace(/[:.]/g, "-")
@@ -321,6 +333,10 @@ async function runScenario(scenario) {
   const permissionAsked = new Set() // IDs com permission.updated/permission.asked nesta sessão
   const permissionAnswered = new Set() // permissionIDs respondidos com "once" sem erro
   const permissionReplied = new Map() // permissionID/requestID -> response/reply, de permission.replied
+  // Cenário acceptEdits (T14): o rasto da regra vs. do e2e, por pedido.
+  const editAlwaysAnswered = new Set() // edit respondidos com "always" pela regra, sem erro
+  const autoApprovedNonEdit = new Set() // tipos NÃO edit que a regra teria auto-aprovado (tem de ficar vazio)
+  const bashNotAutoApproved = new Set() // bash em que autoReply deu undefined e o e2e respondeu "reject"
   const seenEventTypes = new Set() // tipos de evento já anunciados no log (diagnóstico)
   let eventError
 
@@ -399,16 +415,18 @@ async function runScenario(scenario) {
 
   // transport "updated": endpoint v1 do SDK. transport "asked": endpoint atual
   // POST /permission/{requestID}/reply {reply} (confirmado nos tipos do pacote).
-  async function replyPermission(request, transport = "updated") {
+  // `response` é "once" nos cenários base/T06b; no acceptEdits (T14) vem da
+  // regra ("always") ou é o "reject" registado do e2e para o que a regra não aprova.
+  async function replyPermission(request, transport = "updated", response = "once") {
     if (replied.has(request.id)) return
     replied.add(request.id)
-    log(`permissão ${request.type} (${request.id}): ${request.detail ?? request.title} -> once`)
+    log(`permissão ${request.type} (${request.id}): ${request.detail ?? request.title} -> ${response}`)
     if (transport === "asked") {
       const url = `${baseUrl}/permission/${encodeURIComponent(request.id)}/reply?directory=${encodeURIComponent(workDir)}`
       const res = await fetch(url, {
         method: "POST",
         headers: { Authorization: auth, "Content-Type": "application/json" },
-        body: JSON.stringify({ reply: "once" }),
+        body: JSON.stringify({ reply: response }),
       })
       if (!res.ok) {
         throw new Error(
@@ -419,12 +437,37 @@ async function runScenario(scenario) {
       const res = await client.postSessionIdPermissionsPermissionId({
         path: { id: request.sessionID, permissionID: request.id },
         query,
-        body: { response: "once" },
+        body: { response },
       })
       if (res.error) throw new Error(`Não foi possível responder à permissão: ${errText(res.error)}`)
     }
-    permissionAnswered.add(request.id)
-    log(`permissão ${request.id} aceite com once`)
+    // permissionAnswered continua a significar "once" (verificação do T06b).
+    if (response === "once") permissionAnswered.add(request.id)
+    log(`permissão ${request.id} respondida com ${response}`)
+  }
+
+  /**
+   * Cenário acceptEdits (T14): a resposta vem da regra da extensão,
+   * `autoReply("acceptEdits", request.type)` de `src/core/permissions.ts`.
+   * Regra `always` (só `edit`) → responde `always` e regista como auto-aprovado
+   * pela regra. Regra `undefined` (o `bash`, em particular) → NÃO auto-aprova:
+   * regista e o e2e responde `reject`, para a sessão não ficar presa à espera.
+   */
+  async function replyAcceptEdits(request, transport = "updated") {
+    const normalizedType = typeof request.type === "string" ? request.type.trim().toLowerCase() : ""
+    const rule = autoReply("acceptEdits", request.type)
+    if (rule) {
+      log(`acceptEdits: autoReply("acceptEdits", ${JSON.stringify(request.type)}) = ${rule} — a responder pela regra`)
+      await replyPermission(request, transport, rule)
+      if (normalizedType === "edit") editAlwaysAnswered.add(request.id)
+      else autoApprovedNonEdit.add(`${normalizedType || "?"} (${request.id})`)
+      return
+    }
+    log(
+      `acceptEdits: autoReply("acceptEdits", ${JSON.stringify(request.type)}) = undefined — NÃO auto-aprovado pela regra; o e2e responde "reject"`,
+    )
+    await replyPermission(request, transport, "reject")
+    if (normalizedType === "bash") bashNotAutoApproved.add(request.id)
   }
 
   // Liga ao SSE antes do prompt, para não perder permission.updated nem session.idle.
@@ -481,7 +524,8 @@ async function runScenario(scenario) {
             if (ours && sessionID) permissionAsked.add(request.id)
             if (ours) {
               log(`permission.updated: ${request.type} (${request.id}) — ${request.detail ?? request.title}`)
-              await replyPermission(request).catch((e) => fail(e))
+              if (scenario.acceptEdits) await replyAcceptEdits(request).catch((e) => fail(e))
+              else await replyPermission(request).catch((e) => fail(e))
             }
             break
           }
@@ -494,7 +538,8 @@ async function runScenario(scenario) {
             if (ours && sessionID) permissionAsked.add(request.id)
             if (ours) {
               log(`permission.asked: ${request.type} (${request.id}) — ${request.detail ?? request.title}`)
-              await replyPermission(request, "asked").catch((e) => fail(e))
+              if (scenario.acceptEdits) await replyAcceptEdits(request, "asked").catch((e) => fail(e))
+              else await replyPermission(request, "asked").catch((e) => fail(e))
             }
             break
           }
@@ -685,7 +730,8 @@ async function runScenario(scenario) {
     if (scenario.slash) {
       slashResults = await runSlashSteps(providerID, modelID)
     } else {
-      log(`a enviar prompt com ${providerID}/${modelID} (agente ${AGENT}): ${PROMPT}`)
+      const promptText = scenario.acceptEdits ? ACCEPT_EDITS_PROMPT : PROMPT
+      log(`a enviar prompt com ${providerID}/${modelID} (agente ${AGENT}): ${promptText}`)
       const idleP = armIdle()
       const sent = await client.session.promptAsync({
         path: { id: sessionID },
@@ -693,7 +739,7 @@ async function runScenario(scenario) {
         body: {
           model: { providerID, modelID },
           agent: AGENT,
-          parts: [{ type: "text", text: PROMPT }],
+          parts: [{ type: "text", text: promptText }],
         },
       })
       if (sent.error) throw new Error(`Não foi possível enviar a mensagem: ${errText(sent.error)}`)
@@ -718,6 +764,33 @@ async function runScenario(scenario) {
       problems.push(`AGENTS.md não existe em ${workDir} depois do /init`)
     } else if (!fs.readFileSync(agentsPath, "utf8").trim()) {
       problems.push("AGENTS.md está vazio depois do /init")
+    }
+  } else if (scenario.acceptEdits) {
+    const aPath = path.join(workDir, "a.txt")
+    if (!fs.existsSync(aPath)) {
+      problems.push(`a.txt não existe em ${workDir}`)
+    } else {
+      content = fs.readFileSync(aPath, "utf8")
+      if (!content.trim().toLowerCase().includes("x")) {
+        problems.push(`a.txt não contém "x": ${JSON.stringify(content.slice(0, 200))}`)
+      }
+    }
+    if (toolParts.size === 0) problems.push("nenhuma part tool observada nos eventos convertidos")
+    // A regra (`autoReply`) tem de ter aprovado o `edit` com "always"…
+    if (editAlwaysAnswered.size === 0) {
+      problems.push(
+        'nenhum pedido edit foi respondido com "always" pela regra autoReply("acceptEdits", "edit")',
+      )
+    }
+    // …e nunca um tipo que não seja edit (o bash incluído).
+    if (autoApprovedNonEdit.size > 0) {
+      problems.push(`a regra auto-aprovou pedidos que não são edit: ${[...autoApprovedNonEdit].join(", ")}`)
+    }
+    // Um bash que tenha chegado foi registado como não-auto-aprovado e
+    // respondido "reject" pelo e2e; nunca pode constar como aprovado pela regra.
+    // (Se nenhum bash chegou, nada a verificar aqui — ver o log do cenário.)
+    for (const id of bashNotAutoApproved) {
+      if (editAlwaysAnswered.has(id)) problems.push(`pedido bash ${id} foi auto-aprovado pela regra`)
     }
   } else {
     const helloPath = path.join(workDir, "hello.txt")
@@ -762,6 +835,14 @@ async function runScenario(scenario) {
     log(
       `slash e/f) /compact e /init sem erro (messageID do /init: ${r.initMessageID}); AGENTS.md criado em ${workDir}`,
     )
+  } else if (scenario.acceptEdits) {
+    log(`a.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
+    log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
+    log(
+      `acceptEdits: ${editAlwaysAnswered.size} pedido(s) edit respondido(s) com "always" pela regra (${[...editAlwaysAnswered].join(", ")}); ` +
+        `${bashNotAutoApproved.size} pedido(s) bash NÃO auto-aprovado(s) pela regra, respondido(s) com "reject" pelo e2e (${[...bashNotAutoApproved].join(", ") || "nenhum bash chegou"}); ` +
+        `${permissionReplied.size} permission.replied (${[...permissionReplied.entries()].map(([id, r]) => `${id}=${r}`).join(", ")})`,
+    )
   } else {
     log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
     log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
@@ -800,27 +881,35 @@ const SCENARIOS = [
     requirePermission: true,
     configContent: PERMISSIONS_CONFIG_CONTENT,
   },
+  {
+    name: "acceptEdits (T14)",
+    title: "e2e acceptEdits (T14)",
+    acceptEdits: true,
+    configContent: PERMISSIONS_CONFIG_CONTENT,
+  },
   { name: "slash (T11)", title: "e2e slash (T11)", slash: true },
 ]
 
 try {
   const args = process.argv.slice(2)
-  const unknown = args.filter((a) => a !== "--permissions" && a !== "--slash")
+  const unknown = args.filter((a) => a !== "--permissions" && a !== "--slash" && a !== "--accept-edits")
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--slash]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
+  const onlyAcceptEdits = args.includes("--accept-edits")
   const onlySlash = args.includes("--slash")
   const scenarios =
-    onlyPermissions && onlySlash
-      ? SCENARIOS.filter((s) => s.requirePermission || s.slash)
-      : onlyPermissions
-        ? SCENARIOS.filter((s) => s.requirePermission)
-        : onlySlash
-          ? SCENARIOS.filter((s) => s.slash)
-          : SCENARIOS
+    onlyPermissions || onlyAcceptEdits || onlySlash
+      ? SCENARIOS.filter(
+          (s) =>
+            (onlyPermissions && s.requirePermission) ||
+            (onlyAcceptEdits && s.acceptEdits) ||
+            (onlySlash && s.slash),
+        )
+      : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)
   log(`PASS — ${scenarios.length} cenário(s) concluído(s)`)
 } catch (err) {

@@ -34,6 +34,12 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
   border: 1px solid var(--vscode-input-border, transparent);
   padding: 2px 4px; border-radius: 2px;
 }
+.mode {
+  flex: 0 1 auto; min-width: 0; max-width: 100%;
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, transparent);
+  padding: 2px 4px; border-radius: 2px;
+}
 .agents { display: flex; }
 .agent-btn {
   background: var(--vscode-button-secondaryBackground);

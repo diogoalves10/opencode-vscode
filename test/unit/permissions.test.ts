@@ -1,7 +1,15 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { PendingPermissions } from "../../src/core/permissions.ts"
-import type { PermissionRequest } from "../../src/protocol.ts"
+import {
+  agentAfterModeChange,
+  autoReply,
+  isPermissionMode,
+  nextPermissionMode,
+  PERMISSION_MODES,
+  permissionModeLabel,
+  PendingPermissions,
+} from "../../src/core/permissions.ts"
+import type { PermissionMode, PermissionRequest } from "../../src/protocol.ts"
 
 function req(id: string, sessionID = "s1", title = `Pedido ${id}`): PermissionRequest {
   return { id, sessionID, type: "edit", title }
@@ -149,4 +157,83 @@ test("PendingPermissions: repor devolve uma cópia (mexer na lista não mexe no 
     pending.forSession("s1").map((r) => r.id),
     ["p1", "p2"],
   )
+})
+
+// ---------- autoReply (T14) ----------
+
+test("autoReply: acceptEdits aprova edit com always", () => {
+  assert.equal(autoReply("acceptEdits", "edit"), "always")
+})
+
+test("autoReply: bash nunca é aprovado automaticamente, nem em acceptEdits", () => {
+  for (const mode of PERMISSION_MODES) assert.equal(autoReply(mode, "bash"), undefined)
+})
+
+test("autoReply: ask e plan perguntam sempre (edit incluído)", () => {
+  assert.equal(autoReply("ask", "edit"), undefined)
+  assert.equal(autoReply("plan", "edit"), undefined)
+})
+
+test("autoReply: acceptEdits só aprova edit (outros tipos perguntam)", () => {
+  for (const type of ["webfetch", "external_directory", "doom_loop", "permission", ""]) {
+    assert.equal(autoReply("acceptEdits", type), undefined)
+  }
+})
+
+test("autoReply: o tipo é comparado sem caixa nem espaços", () => {
+  assert.equal(autoReply("acceptEdits", "EDIT"), "always")
+  assert.equal(autoReply("acceptEdits", " Edit "), "always")
+  assert.equal(autoReply("acceptEdits", "EditFile"), undefined)
+})
+
+test("autoReply: modo desconhecido em runtime pergunta sempre", () => {
+  assert.equal(autoReply("sempre" as PermissionMode, "edit"), undefined)
+  assert.equal(autoReply(undefined as unknown as PermissionMode, "edit"), undefined)
+})
+
+// ---------- ciclo e rótulos (T14) ----------
+
+test("nextPermissionMode: cicla ask -> acceptEdits -> plan -> ask (Shift+Tab)", () => {
+  assert.equal(nextPermissionMode("ask"), "acceptEdits")
+  assert.equal(nextPermissionMode("acceptEdits"), "plan")
+  assert.equal(nextPermissionMode("plan"), "ask")
+})
+
+test("nextPermissionMode: valor desconhecido cai em ask (o modo de hoje)", () => {
+  assert.equal(nextPermissionMode(undefined), "ask")
+  assert.equal(nextPermissionMode(""), "ask")
+  assert.equal(nextPermissionMode("sempre"), "ask")
+})
+
+test("isPermissionMode: só os três modos do contrato", () => {
+  assert.equal(isPermissionMode("ask"), true)
+  assert.equal(isPermissionMode("acceptEdits"), true)
+  assert.equal(isPermissionMode("plan"), true)
+  assert.equal(isPermissionMode("Ask"), false)
+  assert.equal(isPermissionMode("always"), false)
+  assert.equal(isPermissionMode(undefined), false)
+})
+
+test("permissionModeLabel: rótulos em português do seletor", () => {
+  assert.equal(permissionModeLabel("ask"), "Perguntar")
+  assert.equal(permissionModeLabel("acceptEdits"), "Aceitar edições")
+  assert.equal(permissionModeLabel("plan"), "Plan")
+})
+
+// ---------- agente depois da troca de modo (T14) ----------
+
+test("agentAfterModeChange: entrar em plan põe o agente plan", () => {
+  assert.equal(agentAfterModeChange("ask", "plan", "build"), "plan")
+  assert.equal(agentAfterModeChange("plan", "plan", "build"), "plan")
+})
+
+test("agentAfterModeChange: sair de plan volta ao agente build", () => {
+  assert.equal(agentAfterModeChange("plan", "ask", "plan"), "build")
+  assert.equal(agentAfterModeChange("plan", "acceptEdits", "plan"), "build")
+})
+
+test("agentAfterModeChange: entre ask e acceptEdits o agente mantém-se", () => {
+  assert.equal(agentAfterModeChange("ask", "acceptEdits", "build"), "build")
+  assert.equal(agentAfterModeChange("ask", "acceptEdits", "plan"), "plan")
+  assert.equal(agentAfterModeChange("acceptEdits", "ask", "build"), "build")
 })

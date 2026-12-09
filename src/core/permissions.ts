@@ -8,7 +8,7 @@
  * Cada pedido fica no mapa até chegar a sua resolução (`permissionResolved`)
  * ou até a sessão activa mudar.
  */
-import type { PermissionRequest } from "../protocol"
+import type { AgentName, PermissionMode, PermissionRequest } from "../protocol"
 
 export class PendingPermissions {
   /** Sessão dona das permissões guardadas; undefined enquanto nenhuma é conhecida. */
@@ -47,4 +47,69 @@ export class PendingPermissions {
     if (sessionID !== this.sessionID) return []
     return [...this.byID.values()]
   }
+}
+
+// ---------- Modos de permissão (T14) ----------
+
+/** Modos pela ordem do ciclo do `Shift+Tab` (a mesma do seletor no cabeçalho). */
+export const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "acceptEdits", "plan"]
+
+/** Verdadeiro só para os três modos conhecidos do contrato. */
+export function isPermissionMode(value: unknown): value is PermissionMode {
+  return value === "ask" || value === "acceptEdits" || value === "plan"
+}
+
+/** Rótulo em português de Portugal de cada modo, como no seletor. */
+export function permissionModeLabel(mode: PermissionMode): string {
+  switch (mode) {
+    case "acceptEdits":
+      return "Aceitar edições"
+    case "plan":
+      return "Plan"
+    default:
+      return "Perguntar"
+  }
+}
+
+/**
+ * Próximo modo do ciclo `ask -> acceptEdits -> plan -> ask` (o `Shift+Tab` do
+ * input). Um valor desconhecido conta como sem modo e cai no primeiro (`ask`):
+ * é o modo de hoje, o mais seguro.
+ */
+export function nextPermissionMode(mode: unknown): PermissionMode {
+  if (mode === "ask") return "acceptEdits"
+  if (mode === "acceptEdits") return "plan"
+  return "ask"
+}
+
+/**
+ * Decisão de auto-aprovação de um pedido de permissão: devolve a resposta a
+ * enviar sem perguntar, ou `undefined` para mostrar o pedido ao utilizador.
+ *
+ * Só o modo `acceptEdits` aprova, e só permissões `edit` (com `always`, que o
+ * servidor guarda para esta sessão). `bash` nunca é aprovado automaticamente
+ * — nem em `acceptEdits` — e os modos `ask`/`plan` perguntam sempre, como
+ * hoje. O tipo é comparado sem caixa nem espaços à volta, porque o que chega
+ * do servidor não é garantido em minúsculas.
+ */
+export function autoReply(mode: PermissionMode, permissionType: string): "always" | undefined {
+  if (mode !== "acceptEdits") return undefined
+  if (typeof permissionType !== "string") return undefined
+  return permissionType.trim().toLowerCase() === "edit" ? "always" : undefined
+}
+
+/**
+ * Agente depois de trocar de modo: entrar em `plan` põe o agente `plan`;
+ * sair de `plan` (para `ask` ou `acceptEdits`) volta ao agente `build`;
+ * qualquer outra troca mantém o agente actual. Um agente actual desconhecido
+ * conta como `build` (o predefinido).
+ */
+export function agentAfterModeChange(
+  previousMode: PermissionMode,
+  nextMode: PermissionMode,
+  currentAgent: AgentName,
+): AgentName {
+  if (nextMode === "plan") return "plan"
+  if (previousMode === "plan") return "build"
+  return currentAgent === "plan" ? "plan" : "build"
 }
