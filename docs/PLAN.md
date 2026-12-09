@@ -190,6 +190,20 @@ Itens de `harness/runs/T31.md` aceites pelo orquestrador. Rejeitado: 9 (Ctrl+I j
 - `gitRepositoryFor`: `repositories[0]` só quando existe exatamente um repositório; senão, erro em pt-PT.
 - Aceitação: gates, testes novos, e2e `--diff` e base passam.
 
+#### T35 Barra do compositor ao estilo Claude Code (pedido do utilizador)
+- Por baixo da caixa de texto do chat, uma barra única com, da esquerda para a direita:
+  - `+` (anexar ficheiro/seleção, abre o mesmo QuickPick do `@`);
+  - botão `/` (abre o menu de comandos de barra);
+  - tempo da sessão ativa (ex.: `57m`, desde a primeira mensagem; atualiza a cada minuto);
+  - pílula de agentes: `● N agents` com o número de subagents (tool `task`, T16) a correr agora; ponto aceso quando N > 0; clique mostra a lista (título e estado) e foca o bloco do subagent;
+  - pílula do modelo: nome curto do modelo ativo e, se existir, a variante/esforço em cinzento (ex.: `muse-ember  Medium`); clique abre o seletor de modelos (T26);
+  - à direita, o modo de permissão (T14) com ícone e nome (`Perguntar`, `Aceitar edições`, `Plan`), clique alterna como o `Shift+Tab`;
+  - botão de enviar (vira parar durante um turno).
+- Substitui os controlos dispersos atuais de modo e modelo no compositor (sem duplicar); a barra de estado do VS Code (T26) fica.
+- Cores só com variáveis de tema do VS Code; navegável por teclado com `aria-label` em pt-PT.
+- Contagem de agentes e formatação do tempo como lógica pura em `src/core/` (ex.: `composerBar.ts`) com testes; nada de `innerHTML` com texto não escapado.
+- **Aceite quando:** as gates passam, o e2e `--subagents` mostra a contagem a subir e descer (verificado pelo orquestrador) e a integração passa.
+
 #### T34 Entrega (itens 1, 8, 10, 12, 19, 20)
 - `test/unit/package.json` com `"type": "module"` se acabar com o aviso MODULE_TYPELESS sem partir nada; senão, documentar no relatório.
 - `.vscodeignore`: excluir `test/**`, `harness/**`, `docs/**`, `tsconfig*.json`, `.vscode-test/**`, `src/**`, mapas e logs.
@@ -200,6 +214,6 @@ Itens de `harness/runs/T31.md` aceites pelo orquestrador. Rejeitado: 9 (Ctrl+I j
 
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T34`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
