@@ -14,7 +14,7 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 - O chat usa o SDK `@opencode-ai/sdk@1.19.6`: o prompt é assíncrono e a resposta chega em streaming por SSE.
 - As edições e os comandos `bash` pedem aprovação, segundo a configuração de permissões do OpenCode. Podes permitir uma vez, permitir sempre ou rejeitar.
 - O seletor de modelo usa o formato `provider/modelo`:
-  - `gateway/...`: passa pelo proxy `llm-gateway`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
+  - `gateway/...`: passa pelo proxy `llm-gateway`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
   - `opencode-go/...`: vai direto ao OpenCode Go, sem proxy.
   - Para mudar a lista, edita `opencodeChat.models`.
 - O provider `gateway` está definido em `~/.config/opencode/opencode.jsonc`. A key é lida de `llm-gateway\.gateway-key`.
@@ -33,7 +33,7 @@ npm install
 npm run typecheck
 npm run build
 npm run package      # gera opencode-chat-<versão>.vsix
-code --install-extension .\opencode-chat-0.1.0.vsix --force
+code --install-extension .\opencode-chat-<versão>.vsix --force
 ```
 
 ## Estrutura
