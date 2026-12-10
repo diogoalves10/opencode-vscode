@@ -154,6 +154,12 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - O cabeçalho mostra os tokens da última resposta (input + cache) face ao limite de contexto do modelo, em percentagem, e o custo acumulado da sessão. A partir de 80% aparece um aviso com um botão para `/compact`.
 - No fim de cada turno do assistente, uma linha discreta traz o total desse turno (ex.: `in 28,6k · out 167 · $0,00`, com a variante de esforço usada no fim quando conhecida: `… · $0,00 · high`) — não há linha de custo por passo; o detalhe por passo fica no `title` dessa linha.
 
+### Ver agentes (agent-traces)
+
+- O botão **Agentes** no cabeçalho da conversa (sidebar e separadores), ao lado de **Sessões**/**Nova**, e o comando **`OpenCode: Ver agentes`** abrem a página do agent-traces (projeto local em `opencodeChat.tracesPath`). A página abre no **Simple Browser** do VS Code, ao lado do editor, com esta conversa (sessão ativa) já selecionada (`?dir=<pasta>&session=<sessão>`).
+- Se o servidor do agent-traces já estiver a responder em `127.0.0.1` (`opencodeChat.tracesPort`, predefinido `4310`), ele é usado tal qual. Senão a extensão arranca-o escondido a partir de `opencodeChat.tracesPath` (predefinido `~\Desktop\dev\agent-traces`): `node src/server/main.ts --dir <pasta do workspace> --port <porta>`, compilando a UI (`npm run build`) só se faltar o `public/app.js`, e espera até 30 s pela saúde (`GET /api/projects`). Ao fechar o VS Code, só para o servidor que a própria extensão arrancou — o que já corria (ex.: `scripts/start.ps1` do agent-traces) fica de pé.
+- Na lista da **pílula de subagentes** da barra do compositor, cada subagente com sessão filha conhecida tem a acção secundária **Ver no trace**, que abre a mesma página com `session=<sessão filha>`; clicar na linha continua a focar o bloco da tool `task` na conversa.
+
 ### Limitação conhecida: root único
 
 - O servidor OpenCode arranca com a **primeira pasta** do workspace como projeto e os caminhos relativos resolvem-se contra essa pasta. Num workspace multi-root, os ficheiros dos outros roots podem resolver mal ou não ser encontrados; usa uma pasta única por projeto.
@@ -168,7 +174,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - `OpenCode: Alteração seguinte` (`opencodeChat.nextChange`) e `OpenCode: Alteração anterior` (`opencodeChat.previousChange`) saltam entre os blocos de alteração do agente no editor ativo (ver "Alterações no editor"). **Sem atalho de teclado por omissão**: atribui-lhes um nas Definições do teclado se quiseres.
 - `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor.
 - `OpenCode: Abrir chat num separador` (`opencodeChat.openInEditor`) abre uma conversa nova num separador do editor; o mesmo botão está no título do editor. Na sidebar, o botão homónimo move a conversa atual para um separador (a sidebar começa uma sessão nova). **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
-- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`, `OpenCode: Abrir chat num separador`.
+- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`, `OpenCode: Abrir chat num separador`, `OpenCode: Ver agentes`.
 
 ## Definições
 
@@ -179,6 +185,8 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - `opencodeChat.defaultAgent` (`build`): agente predefinido — `build` (edita) ou `plan` (só planeia).
 - `opencodeChat.commitModel` (`gateway/muse-ember`): modelo (provider/modelo) da sessão temporária que gera a mensagem de commit no SCM.
 - `opencodeChat.implicitContext` (`true`): sugere o ficheiro ativo (ou a seleção, que o substitui) como chip esbatido no chat; desliga esta sugestão.
+- `opencodeChat.tracesPort` (`4310`): porta do servidor agent-traces em `127.0.0.1`, aberto pelo botão **Agentes**.
+- `opencodeChat.tracesPath` (`~\Desktop\dev\agent-traces`): pasta do projeto agent-traces; o botão **Agentes** arranca dali o servidor (`node src/server/main.ts`) quando ele não está de pé.
 
 ## Desenvolvimento
 
@@ -198,6 +206,7 @@ code --install-extension .\opencode-chat-<versão>.vsix --force
 - `src/server.ts`: processo `opencode serve`.
 - `src/opencodeClient.ts`: ligação ao SDK (sessões, prompt, permissões, eventos).
 - `src/chatView.ts`: webview e o estado do chat.
+- `src/traces.ts`: servidor da página agent-traces do botão **Agentes** (T44; URL/porta em `src/core/agentsView.ts`).
 - `src/editorDecorations.ts`: decorações e CodeLens das alterações do agente no editor.
 - `src/context.ts`: seleção e ficheiro do editor.
 - `src/protocol.ts` e `src/bridgeTypes.ts`: contratos entre as partes.

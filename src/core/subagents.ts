@@ -317,6 +317,21 @@ export class SubagentTracker {
     return this.tasksByChild(sessionID)
   }
 
+  /**
+   * Sessões filhas ligadas às tools `task` de uma sessão pai (T44, "Ver no
+   * trace"): os ids já resolvidos pelo tracker, por ordem de primeira
+   * aparição da tool. É o que a extensão valida antes de abrir a página do
+   * agent-traces com o id que o webview pede.
+   */
+  childSessionIDsFor(parentSessionID: string): string[] {
+    const out: string[] = []
+    for (const id of this.taskIDsForSession(parentSessionID)) {
+      const child = this.tasks.get(id)?.childSessionID
+      if (child && !out.includes(child)) out.push(child)
+    }
+    return out
+  }
+
   /** Parts `task` de uma sessão pai, por ordem de primeira aparição. */
   taskIDsForSession(parentSessionID: string): string[] {
     return [...this.tasks.values()]

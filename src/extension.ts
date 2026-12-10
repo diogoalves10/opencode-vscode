@@ -59,6 +59,10 @@ export function activate(context: vscode.ExtensionContext): void {
   )
   const provider = new ChatViewProvider(runtime, context)
   const panels = new ChatPanelManager(runtime, context)
+  // Servidor do agent-traces (T44): vive na runtime (o botão "Agentes" das
+  // conversas usa-o) e entra nas subscrições para parar, no deactivate, só
+  // o processo que esta extensão arrancou.
+  context.subscriptions.push(runtime.traces)
 
   context.subscriptions.push(
     output,
@@ -111,6 +115,7 @@ export function activate(context: vscode.ExtensionContext): void {
       provider.previousEditorChange(),
     ),
     vscode.commands.registerCommand("opencodeChat.cycleEffort", () => provider.cycleEffort()),
+    vscode.commands.registerCommand("opencodeChat.showAgents", () => provider.showAgents()),
     vscode.commands.registerCommand("opencodeChat.openInEditor", () => panels.openInEditor()),
     vscode.commands.registerCommand("opencodeChat.moveConversationToEditor", () =>
       panels.moveSidebarConversationToEditor(),
@@ -504,5 +509,8 @@ async function generateCommitMessageCommand(provider: ChatViewProvider): Promise
 }
 
 export async function deactivate(): Promise<void> {
+  // T44: para também o servidor do agent-traces se foi esta extensão que o
+  // arrancou (o gestor está nas subscrições da runtime; aqui só o explicitamos
+  // para a ordem ser clara — o `dispose` dele é o mesmo `stop`).
   await server?.stop()
 }

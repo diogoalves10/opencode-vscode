@@ -94,6 +94,11 @@
         "icon": "$(zap)"
       },
       {
+        "command": "opencodeChat.showAgents",
+        "title": "OpenCode: Ver agentes",
+        "icon": "$(list-tree)"
+      },
+      {
         "command": "opencodeChat.openInEditor",
         "title": "OpenCode: Abrir chat num separador",
         "icon": "$(open-preview)"
@@ -265,6 +270,18 @@
           "type": "boolean",
           "default": true,
           "description": "Contexto implícito: sugere o ficheiro ativo (ou a seleção, que o substitui) como chip esbatido no chat; um clique adiciona-o à próxima mensagem."
+        },
+        "opencodeChat.tracesPort": {
+          "type": "number",
+          "default": 4310,
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Porta do servidor agent-traces (127.0.0.1) aberto pelo botão Agentes."
+        },
+        "opencodeChat.tracesPath": {
+          "type": "string",
+          "default": "~\\Desktop\\dev\\agent-traces",
+          "description": "Pasta do projeto agent-traces (servidor em src/server/main.ts), para o botão Agentes arrancar/parar o servidor se ele não estiver de pé."
         }
       }
     }

@@ -269,12 +269,16 @@
       const part = entry && entry.part
       if (!part || part.type !== "tool" || !isTaskToolName(part.tool)) continue
       const status = composerTaskStatus(part)
-      out.push({
+      const entryOut = {
         partID: part.id,
         title: composerCleanTitle(part.subagent && part.subagent.title) || composerCleanTitle(part.title) || "Subagente",
         status,
         running: status === "running",
-      })
+      }
+      // Sessão filha (T44): é o `session` do "Ver no trace" da lista.
+      const childID = part.subagent && typeof part.subagent.sessionID === "string" ? part.subagent.sessionID.trim() : ""
+      if (childID) entryOut.sessionID = childID
+      out.push(entryOut)
     }
     return out
   }
@@ -1045,7 +1049,12 @@
   sessionsBtn.type = "button"
   sessionsBtn.title = "Sessões"
   sessionsBtn.addEventListener("click", () => post({ type: "listSessions" }))
-  header.append(statusWrap, sessionsBtn, newBtn)
+  const agentsBtn = h("button", "icon-btn", "Agentes")
+  agentsBtn.type = "button"
+  agentsBtn.title = "Ver agentes (agent-traces)"
+  agentsBtn.setAttribute("aria-label", "Ver agentes")
+  agentsBtn.addEventListener("click", () => post({ type: "showAgents" }))
+  header.append(statusWrap, agentsBtn, sessionsBtn, newBtn)
 
   // Tokens/custo da sessão no cabeçalho (T15); aos 80% aparece o botão /compact.
   const usageWrap = h("div", "context-usage hidden")
@@ -1301,6 +1310,7 @@
       agentsPop.append(h("div", "composer-agents-empty", "Sem subagentes nesta sessão."))
     } else {
       for (const entry of entries) {
+        const row = h("div", "composer-agents-row")
         const item = h("button", "composer-agents-item")
         item.type = "button"
         item.setAttribute("aria-label", "Ir para o subagente: " + entry.title + ", " + subagentStatusPt(entry.status))
@@ -1309,7 +1319,22 @@
           h("span", "composer-agents-status", subagentStatusPt(entry.status)),
         )
         item.addEventListener("click", () => focusSubagentBlock(entry.partID))
-        agentsPop.append(item)
+        row.append(item)
+        // "Ver no trace" (T44): acção secundária por subagente conhecido,
+        // abre a página do agent-traces com a sessão filha. Sem sessão
+        // ligada, a acção não aparece (não há para onde ir).
+        if (entry.sessionID) {
+          const traceBtn = h("button", "composer-agents-trace", "Ver no trace")
+          traceBtn.type = "button"
+          traceBtn.title = "Ver no trace"
+          traceBtn.setAttribute("aria-label", "Ver no trace: " + entry.title)
+          traceBtn.addEventListener("click", (ev) => {
+            if (ev && ev.stopPropagation) ev.stopPropagation()
+            post({ type: "showSubagentTrace", sessionID: entry.sessionID })
+          })
+          row.append(traceBtn)
+        }
+        agentsPop.append(row)
       }
     }
     agentsPop.classList.remove("hidden")

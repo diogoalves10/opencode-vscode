@@ -492,6 +492,15 @@ pre.err { color: var(--vscode-errorForeground); }
   color: var(--vscode-foreground); padding: 3px 6px; cursor: pointer; text-align: left;
 }
 .composer-agents-item:hover, .composer-effort-item:hover { background: var(--vscode-list-hoverBackground, var(--vscode-badge-background)); }
+/* linha do subagente na pílula: item (foca o bloco) + acção "Ver no trace" (T44) */
+.composer-agents-row { display: flex; align-items: baseline; gap: 4px; }
+.composer-agents-row .composer-agents-item { flex: 1 1 auto; min-width: 0; width: auto; }
+.composer-agents-trace {
+  flex: none; background: transparent; border: 0; border-radius: 2px; cursor: pointer;
+  color: var(--vscode-textLink-foreground, var(--vscode-focusBorder));
+  padding: 3px 6px; font-size: 0.9em; white-space: nowrap;
+}
+.composer-agents-trace:hover { background: var(--vscode-list-hoverBackground, var(--vscode-badge-background)); }
 .composer-effort-item-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-effort-item.selected { font-weight: 700; }
 .composer-effort-item-check { flex: none; margin-left: auto; }

@@ -103,6 +103,11 @@ export class OpencodeBridge implements IOpencodeBridge {
     return res.data.id
   }
 
+  /** Sessões filhas ligadas às tools `task` da sessão pai (T44): o que o tracker já resolveu. */
+  childSessionIDs(parentSessionID: string): string[] {
+    return this.subagents.childSessionIDsFor(parentSessionID)
+  }
+
   async listSessions(): Promise<SessionSummary[]> {
     const res = await this.client.session.list({ query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível listar as sessões: ${errText(res.error)}`)

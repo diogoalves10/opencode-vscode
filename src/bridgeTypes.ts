@@ -209,6 +209,13 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * `"providerID/modelo"` que as gerou (quando o servidor o traz): é o modelo
    * da última resposta, para o limite de contexto do cabeçalho (T15).
    */
+  /**
+   * Sessões filhas já ligadas às tools `task` de uma sessão pai (T44,
+   * "Ver no trace"): os ids que o `SubagentTracker` resolveu nas parts
+   * dessa sessão. Opcional na interface para os fakes de teste antigos
+   * continuarem válidos; o cliente real implementa-o sempre.
+   */
+  childSessionIDs?(parentSessionID: string): string[]
   history(
     sessionID: string,
   ): Promise<

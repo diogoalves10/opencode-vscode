@@ -139,6 +139,8 @@ export interface ComposerSubagentEntry {
   title: string
   status: UiSubagentStatus
   running: boolean
+  /** Sessão filha (`UiSubagent.sessionID`), quando conhecida: é o `session` do "Ver no trace" (T44). */
+  sessionID?: string
 }
 
 /**
@@ -156,6 +158,9 @@ export function subagentEntries(parts: readonly UiPart[]): ComposerSubagentEntry
       title: cleanTitle(part.subagent?.title) ?? cleanTitle(part.title) ?? "Subagente",
       status,
       running: status === "running",
+      ...(typeof part.subagent?.sessionID === "string" && part.subagent.sessionID.trim() !== ""
+        ? { sessionID: part.subagent.sessionID }
+        : {}),
     })
   }
   return out

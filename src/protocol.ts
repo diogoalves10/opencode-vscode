@@ -465,6 +465,20 @@ export type FromWebview =
   | { type: "runCodeBlock"; text: string; language: string }
   /** Só `http:`/`https:` são abertos; a validação é feita na extensão (`safeExternalUrl`). */
   | { type: "openExternal"; url: string }
+  /**
+   * Botão "Agentes" do cabeçalho (T44): abre a página do agent-traces no
+   * Simple Browser, com a sessão desta conversa. `sessionID` ausente abre
+   * sem sessão escolhida; a extensão decide o URL (`core/agentsView.ts`) e
+   * garante o servidor (`src/traces.ts`) — o webview nunca monta URLs.
+   */
+  | { type: "showAgents"; sessionID?: string }
+  /**
+   * Acção secundária "Ver no trace" da lista de subagentes da pílula (T44):
+   * abre a mesma página com `session` = sessão filha da tool `task`. A
+   * extensão valida o id contra os subagentes conhecidos desta conversa
+   * antes de abrir.
+   */
+  | { type: "showSubagentTrace"; sessionID: string }
 
 // ---------- Extensão -> Webview ----------
 export type ToWebview =

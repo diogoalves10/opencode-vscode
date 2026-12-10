@@ -99,6 +99,7 @@ import {
   type QueuedSend,
 } from "./core/queue"
 import { cleanMaxSessions, sessionListItems, sessionsToPrune } from "./core/sessions"
+import { TracesServer } from "./traces"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
 import type {
@@ -1060,6 +1061,22 @@ export class ConversationController implements vscode.Disposable {
   }
 
   /**
+   * Botão "Agentes" desta conversa (T44, via comando ou via webview): abre
+   * a página do agent-traces com a sessão desta conversa por omissão.
+   * Público para o comando `opencodeChat.showAgents` da sidebar e para o
+   * `ChatViewProvider`.
+   */
+  async showAgents(sessionID?: string): Promise<void> {
+    const sid = typeof sessionID === "string" && sessionID.trim() !== "" ? sessionID.trim() : this.sessionID
+    try {
+      await this.runtime.traces.showAgents(sid)
+    } catch (err) {
+      this.output.appendLine(`[chat] mostrar agentes falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+    }
+  }
+
+  /**
    * Desliga este controlador (T42): subscriptions próprias (mensagens do
    * webview, contexto implícito) e a propriedade da sessão no registo.
    * Não toca na bridge partilhada, no servidor, na sessão do servidor nem
@@ -1290,6 +1307,13 @@ export class ConversationController implements vscode.Disposable {
         return this.openFile(msg.path, msg.startLine, msg.endLine)
       case "openExternal":
         return this.openExternal(msg.url)
+      case "showAgents":
+        // Botão "Agentes" do cabeçalho (T44): a sessão é a desta conversa
+        // (ou a indicada); a runtime garante o servidor do agent-traces e
+        // abre a página no Simple Browser.
+        return this.showAgentsFromWebview(msg.sessionID)
+      case "showSubagentTrace":
+        return this.showSubagentTrace(msg.sessionID)
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
@@ -3903,6 +3927,32 @@ export class ConversationController implements vscode.Disposable {
     await vscode.env.openExternal(vscode.Uri.parse(url))
   }
 
+  /**
+   * Botão "Agentes" (T44): abre a página do agent-traces com a sessão desta
+   * conversa (ou a indicada). A runtime é quem garante o servidor e abre
+   * no Simple Browser; um erro fica registado e vai ao chat em pt-PT.
+   */
+  private async showAgentsFromWebview(sessionID?: string): Promise<void> {
+    await this.showAgents(sessionID)
+  }
+
+  /**
+   * "Ver no trace" de um subagente (T44): o id vem do webview, por isso
+   * valida-se contra os subagentes conhecidos desta conversa (sessions
+   * filhas das tools `task` que a bridge ligou) antes de abrir — um id
+   * arbitrário não abre página nenhuma.
+   */
+  private async showSubagentTrace(sessionID: string): Promise<void> {
+    const wanted = typeof sessionID === "string" ? sessionID.trim() : ""
+    if (!wanted) return
+    const known = this.runtime.knownChildSessionIDs(this.sessionID)
+    if (!known.has(wanted)) {
+      this.post({ type: "error", message: "Esse subagente já não está nesta sessão." })
+      return
+    }
+    await this.showAgentsFromWebview(wanted)
+  }
+
   // ---------- Eventos do servidor ----------
 
   /** Evento da bridge encaminhado pela runtime só para esta conversa (T42). */
@@ -4085,6 +4135,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   readonly ancestry = new SessionAncestry()
   /** "Permitir sempre" por conversa (sessão raiz), herdados pelos subagentes. */
   readonly grants = new InheritedGrants()
+  /**
+   * Servidor do agent-traces para o botão "Agentes" (T44): único para todas
+   * as conversas (um processo no máximo; para só no `deactivate` o que ele
+   * arrancou). Vive na runtime, como a bridge; nasce no construtor porque
+   * `output` é parâmetro do construtor.
+   */
+  readonly traces: TracesServer
   private readonly exitSub: vscode.Disposable
   private readonly terminalCloseSub: vscode.Disposable
   private disposed = false
@@ -4097,6 +4154,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     /** Barra de estado (T26): recebe a fotografia do controlador principal. */
     private readonly onStatusBar?: (snapshot: StatusBarSnapshot) => void,
   ) {
+    this.traces = new TracesServer(output)
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     this.exitSub = server.onUnexpectedExit((detail) => {
       this.output.appendLine(`[chat] servidor terminou: ${detail}`)
@@ -4149,6 +4207,17 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   /** Controladores registados, por ordem de criação (a sidebar primeiro). */
   allControllers(): ConversationController[] {
     return [...this.controllers.values()]
+  }
+
+  /**
+   * Sessões filhas conhecidas de uma conversa (T44, "Ver no trace"): as
+   * ligadas às tools `task` que a bridge já resolveu para a sessão pai.
+   * Sem sessão (`undefined`) devolve o vazio — o webview só pode pedir
+   * traces de subagentes que ele próprio viu renderizados nela.
+   */
+  knownChildSessionIDs(sessionID: string | undefined): Set<string> {
+    if (!sessionID) return new Set()
+    return new Set(this.bridge?.childSessionIDs?.(sessionID) ?? [])
   }
 
   /** Controlador dono de um ficheiro no editor (primeiro com alteração dele). */

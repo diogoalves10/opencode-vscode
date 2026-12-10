@@ -176,8 +176,8 @@ test("subagentEntries: só tasks, por ordem de primeira aparição, com título 
     }),
   ])
   assert.deepEqual(entries, [
-    { partID: "t1", title: "Filha um", status: "running", running: true },
-    { partID: "t2", title: "Filha dois", status: "completed", running: false },
+    { partID: "t1", title: "Filha um", status: "running", running: true, sessionID: "s1" },
+    { partID: "t2", title: "Filha dois", status: "completed", running: false, sessionID: "s2" },
   ])
 })
 
@@ -190,6 +190,19 @@ test("subagentEntries: título cai para o da tool e depois para Subagente; sem t
   ])
   assert.deepEqual(subagentEntries([]), [])
   assert.deepEqual(subagentEntries([toolPart()]), [])
+})
+
+test("subagentEntries: traz a sessão filha para o 'Ver no trace' (T44) só quando conhecida", () => {
+  const entries = subagentEntries([
+    taskPart({
+      id: "t1",
+      subagent: { sessionID: "ses_child", title: "Filha", status: "running", tools: [] },
+    }),
+    taskPart({ id: "t2", title: "Sem filha ligada" }),
+  ])
+  assert.equal(entries[0].sessionID, "ses_child")
+  assert.equal(entries[1].sessionID, undefined)
+  assert.equal("sessionID" in entries[1], false)
 })
 
 // ---------- pílula do modelo ----------

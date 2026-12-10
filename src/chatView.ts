@@ -86,6 +86,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.controller.cycleEffort()
   }
 
+  /** Botão "Agentes" / comando `showAgents` (T44): página do agent-traces da conversa da sidebar. */
+  showAgents(sessionID?: string): Promise<void> {
+    return this.controller.showAgents(sessionID)
+  }
+
   restart(): Promise<void> {
     return this.runtime.restart()
   }
