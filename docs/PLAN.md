@@ -261,7 +261,7 @@ Facts checked by the orchestrator on the real OpenCode 1.19.6 server (2026-12-10
 - Through the LiteLLM proxy, `reasoning_effort` reaches the Meta API for `muse-ember` (an invalid value is rejected upstream with the allowed list `none, minimal, low, medium, high, xhigh, max`).
 Do:
 - Composer bar (T35): an **effort pill** right after the model pill, showing the current variant (e.g. `⚡ high`) or `Padrão` when none is selected. Click (or Enter) opens a small menu with `Padrão` + the active model's variant names in server order; selecting one applies it to the next prompts. Hidden when the active model has no variants. Replace the grey variant text currently shown inside the model pill (T35 `variant` from `options`) so effort is shown in one place only.
-- Keyboard: a command `opencodeChat.cycleEffort` (no default keybinding) and `no default keybinding; document it in the README.
+- Keyboard: a command `opencodeChat.cycleEffort` (no default keybinding; document it in the README).
 - Persist the choice per model ID in `workspaceState` (not a security setting). On model change, restore that model's saved variant if it is still offered, else `Padrão`.
 - Send `variant` in `session.prompt` only when a variant is selected; also for queued messages (T18) and slash/command sends that create a prompt. Subagent/task calls are server-side: out of scope.
 - `/effort` slash command (local): `/effort` alone shows the options, `/effort high` sets it, `/effort default` clears it.
@@ -270,8 +270,18 @@ Do:
 - e2e: new `--effort` scenario against the real server: read `config.providers`, send a prompt with a valid variant to a model that has variants (use an `opencode-go` model only if no `gateway/*` model has variants, and keep it to one tiny prompt), assert the request is accepted and record what the stored user/assistant message info says about the variant (if anything); send an invalid variant and record the server behaviour.
 - Acceptance: gates; new tests; e2e `--effort` passes; orchestrator renders the pill/menu at 280/420/520 px.
 
+### T42 Chat in an editor tab (like Claude Code)
+- Today the chat is a sidebar `WebviewView` (`ChatViewProvider`). Add the option to open the same chat as an **editor tab** (`vscode.window.createWebviewPanel`), like Claude Code's editor-title button.
+- Entry points: command `opencodeChat.openInEditor` ("OpenCode: Abrir chat num separador"), an icon button in `menus.editor/title` (navigation group, product icon via `media/` SVG or a codicon, always visible but only when a text editor or our panel is active is fine), and a button in the sidebar view title (`menus.view/title`) that moves the current conversation to a tab.
+- Each tab is an independent chat: its own session (new session by default; when opened from the sidebar button, it continues the sidebar's current session and the sidebar starts a new one), its own composer state, queue, permission prompts and working set. Several tabs may be open at once. The sidebar keeps working as today.
+- Refactor, do not duplicate: extract the per-conversation controller from `ChatViewProvider` (session ID, bridge subscriptions filtered by session, message routing, queue, permissions, working set, editor decorations ownership) so that a sidebar view and N panels each own one controller sharing the single server/bridge. Event routing must stay per session: an event for session A must never render in tab B. Contracts in `src/protocol.ts` unchanged where possible.
+- Panel details: title `OpenCode: <session title>` (updates when the server renames the session), icon, `retainContextWhenHidden: true`, same CSP/nonce/local resource roots as the view, `ViewColumn.Beside` when opened from an editor (or the active column when none), and a `WebviewPanelSerializer` (`onWebviewPanel:opencodeChat.panel` activation) so open tabs survive a window reload and reconnect to their session.
+- Closing a tab disposes its controller (subscriptions and timers; pending permissions are left untouched on the server, not auto-rejected, and reappear if the session is reopened; document this).
+- Tests: pure routing/ownership logic in `src/core/` (e.g. `conversations.ts`: which controller owns which session, moving a session from sidebar to tab, no double ownership) with unit tests. Integration test (`--test-commands` build): open a tab via the command, send a tiny prompt in the tab and one in the sidebar, assert each answer lands only in its own conversation (expose a `_test` command that returns per-controller rendered message IDs).
+- Acceptance: gates; new tests; integration passes; orchestrator renders a panel and the sidebar side by side.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
