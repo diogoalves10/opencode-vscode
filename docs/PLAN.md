@@ -299,8 +299,18 @@ Do:
 - Errors in pt-PT: server folder missing, `node` missing, timeout. No new runtime dependencies.
 - Acceptance: gates; orchestrator checks the button opens the page with the active session selected.
 
+### T45 Project graph (graphify): code map for the agent in large projects
+- Context (verified by the orchestrator on 2026-12-10): graphify **0.9.129** (PyPI `graphifyy`, repo `Graphify-Labs/graphify`, Apache-2.0) is installed in its own venv: `~\.graphify\venv\Scripts\graphify.exe` and `graphify-mcp.exe`. `graphify extract . --code-only` (with env `GRAPHIFY_BACKEND=none`) builds `graphify-out/graph.json` from tree-sitter ASTs, locally, no LLM, ~6 s for 28 files; `graphify cluster-only .` writes `graphify-out/GRAPH_REPORT.md`; `graphify update .` re-extracts only changed files. Native commands write warnings to stderr: judge by exit code only. `graphify-mcp.exe <path>/graph.json` is a stdio MCP server with 13 tools (~9k chars of schema): `query_graph, affected, get_node, get_section, get_neighbors, get_community, god_nodes, graph_stats, shortest_path, import_cycles, list_prs, get_pr_impact, triage_prs`.
+- Settings: `opencodeChat.graph.enabled` (default true), `opencodeChat.graph.graphifyPath` (default the venv path above; empty = look up `graphify` on PATH).
+- When the extension starts `opencode serve` for a workspace that has `graphify-out/graph.json`, add a local MCP server `graphify` to the config it already passes (`OPENCODE_CONFIG_CONTENT` or equivalent; check how the extension builds it today): command `[graphify-mcp, <abs path to graph.json>]`, enabled. Disable the PR tools (`list_prs`, `get_pr_impact`, `triage_prs`) through OpenCode's `tools` config. Check the exact MCP and tool-name format against OpenCode **1.19.6** (source in node_modules or `opencode` docs bundled with the CLI); do not guess. No graph: no MCP (projects without a graph pay nothing).
+- Command `opencodeChat.buildGraph` ("OpenCode: Gerar grafo do projeto"): runs `graphify extract <ws> --code-only` then `graphify cluster-only <ws>` with `GRAPHIFY_BACKEND=none`, in a progress notification, then restarts the server so the MCP is picked up. If `graphify-out/` is not in `.gitignore`, offer (pt-PT prompt) to add it.
+- A pill in the composer bar: "Grafo: há 2 h" / "Grafo: desatualizado" (graph commit from `GRAPH_REPORT.md` "Built from commit" or file mtime vs `git rev-parse HEAD`), "Grafo: não gerado" with click to build. Click on a stale graph runs `graphify update <ws>`.
+- Pure logic (parse commit from the report, staleness, MCP config fragment, command args) in `src/core/graph.ts` with unit tests (Windows paths with spaces, missing report, no git).
+- Errors in pt-PT: graphify not found (show the expected path), extraction failed (exit code + last stderr line). No new runtime dependencies. Never send code to an LLM: code-only mode always.
+- Acceptance: gates; orchestrator builds a graph for `agent-traces` through the command and checks the chat agent can call `graphify_query_graph`.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45)`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
