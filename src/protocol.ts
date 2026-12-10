@@ -10,12 +10,14 @@ export interface ModelOption {
   label: string
   modelID: string
   /**
-   * Variante/esforço do modelo quando `config.providers` o traz
-   * (`options.reasoningEffort`/`effort`/`variant`, extraído em
-   * `core/model.ts`): é o texto em cinzento da pílula do modelo (T35).
-   * Omitida na maioria dos modelos, que não definem esforço.
+   * Nomes das variantes de esforço que o modelo oferece (T41), por ordem
+   * do servidor: as chaves do `variants` do modelo em `config.providers`
+   * (extraídas em `core/effort.ts`, via `core/model.ts`). Ausente ou
+   * vazia nos modelos sem escolha de esforço — a pílula do esforço
+   * esconde-se nesses. Substitui o texto em cinzento da pílula do modelo
+   * (T35, `variant` vindo de `options`): o esforço mostra-se num só sítio.
    */
-  variant?: string
+  variants?: string[]
 }
 
 /** Peça de contexto anexada à próxima mensagem (seleção ou ficheiro). */
@@ -129,6 +131,14 @@ export type UiPart =
       type: "step-finish"
       cost?: number
       tokens?: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+      /**
+       * Variante de esforço usada no prompt desta volta (T41), quando
+       * conhecida (a extensão anexa-a à part ao vivo e ao repor o
+       * histórico): é o que a linha de total do turno mostra a seguir ao
+       * custo (`… · $0,00 · high`). Ausente no "Padrão" e nos turnos
+       * anteriores a esta versão.
+       */
+      variant?: string
     }
 
 /** Opção do menu de slash commands (`/` no input): incorporado ou do projeto (`GET /command`). */
@@ -310,6 +320,14 @@ export type FromWebview =
    * a escolha com `modelChanged`. Substitui o `<select>` do cabeçalho.
    */
   | { type: "pickModel" }
+  /**
+   * Escolha no menu da pílula do esforço (T41): `variant` é o nome
+   * escolhido para `modelID`, ou ausente para o "Padrão" (sem `variant`
+   * no prompt). A extensão valida contra as variantes oferecidas pelo
+   * modelo, guarda por modelo em `workspaceState` e confirma com
+   * `effortChanged`; o webview não guarda a escolha no estado da vista.
+   */
+  | { type: "setEffort"; modelID: string; variant?: string }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
   /** Remover uma mensagem da fila (T18): a extensão tira-a e confirma com `queueChanged`. */
   | { type: "removeQueued"; id: string }
@@ -468,6 +486,15 @@ export type ToWebview =
    */
   | { type: "sessionTime"; startedAt?: number }
   | { type: "modelChanged"; modelID: string }
+  /**
+   * Esforço de um modelo (T41): as variantes que ele oferece (por ordem
+   * do servidor; vazia esconde a pílula) e a escolhida, já restaurada da
+   * guarda por modelo — ausente é o "Padrão". Vai no `init`/chegada do
+   * catálogo, ao mudar de modelo, ao escolher na pílula, no
+   * `opencodeChat.cycleEffort` e no `/effort`. O webview guarda-o por
+   * `modelID` e mostra o do modelo activo.
+   */
+  | { type: "effortChanged"; modelID: string; variants: string[]; variant?: string }
   /** Mensagem do utilizador, mostrada logo ao enviar. `id` é provisório (UUID) nas enviadas ao vivo, ou o real (`msg_…`) quando vem do histórico. */
   | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }
   /**

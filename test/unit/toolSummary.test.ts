@@ -331,6 +331,19 @@ test("formatTurnTotal: exemplo exacto do plano e casos vazios", () => {
   assert.equal(formatTurnTotal({ input: 500 }), "in 500 · $0,00")
 })
 
+test("formatTurnTotal: variante conhecida fecha a linha; vazia ou inválida é ignorada (T41)", () => {
+  assert.equal(
+    formatTurnTotal({ input: 35000, output: 167, cost: 0 }, "high"),
+    "in 35k · out 167 · $0,00 · high",
+  )
+  assert.equal(formatTurnTotal({ input: 500, cost: 0 }, "  max  "), "in 500 · $0,00 · max")
+  assert.equal(formatTurnTotal({ input: 500, cost: 0 }, "   "), "in 500 · $0,00")
+  assert.equal(formatTurnTotal({ input: 500, cost: 0 }, 3), "in 500 · $0,00")
+  assert.equal(formatTurnTotal({ input: 500, cost: 0 }, undefined), "in 500 · $0,00")
+  // O segundo argumento nunca ressuscita uma linha vazia.
+  assert.equal(formatTurnTotal({ input: 0, output: 0, cost: 0 }, "high"), "")
+})
+
 test("stepFinishTitle e turnDetailTitle: detalhe por passo no title", () => {
   const one = step({
     id: "s1",

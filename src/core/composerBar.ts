@@ -177,32 +177,17 @@ export function shortModelName(modelID: unknown): string {
   return short
 }
 
-/**
- * Variante/esforço para mostrar em cinzento ao lado do nome curto
- * (`medium` → `Medium`): texto não-vazio, com a primeira letra em maiúscula
- * e o resto tal como veio. Qualquer outro valor conta como ausente — a
- * maioria dos modelos não define variante nenhuma.
- */
-export function formatModelVariant(variant: unknown): string | undefined {
-  if (typeof variant !== "string") return undefined
-  const trimmed = variant.trim().replace(/\s+/g, " ")
-  if (!trimmed) return undefined
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
-}
-
-/** Rótulos da pílula do modelo (T35): nome curto e variante já formatada, quando existe. */
+/** Rótulos da pílula do modelo (T35/T41): só o nome curto — o esforço vive na sua pílula. */
 export interface ComposerModelLabel {
   name: string
-  variant?: string
 }
 
 /**
- * Pílula do modelo a partir da opção escolhida (`ModelOption` com a
- * variante extraída de `config.providers` em `core/model.ts`): nome curto
- * do `modelID` e a variante formatada, omitida quando não existe.
+ * Pílula do modelo a partir da opção escolhida: nome curto do `modelID`.
+ * A variante de esforço não entra aqui (T41): mostra-se só na pílula do
+ * esforço (`effortPillLabel` em `core/effort.ts`), para haver um único
+ * sítio com o esforço.
  */
-export function modelPillLabel(option: { modelID?: unknown; variant?: unknown } | null | undefined): ComposerModelLabel {
-  const name = shortModelName(option?.modelID)
-  const variant = formatModelVariant(option?.variant)
-  return variant ? { name, variant } : { name }
+export function modelPillLabel(option: { modelID?: unknown } | null | undefined): ComposerModelLabel {
+  return { name: shortModelName(option?.modelID) }
 }

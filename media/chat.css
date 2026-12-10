@@ -429,14 +429,17 @@ pre.err { color: var(--vscode-errorForeground); }
   padding: 1px 8px; cursor: pointer; line-height: 1.4;
 }
 .composer-pill:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-badge-background)); }
-/* Uma só linha (revisão visual T35, 3ª revisão a 420px): a prioridade
-   é a inversa da da 2ª revisão — enquanto a variante está visível o
-   nome não encolhe abaixo do tamanho natural (até 12ch) e quem encolhe
-   primeiro é a variante; só com a variante escondida (container query
-   abaixo) é que o nome volta a encolher, até ao mínimo da pílula.
-   +, / e o Enviar nunca encolhem nem são cortados. */
+/* Uma só linha (revisão visual T35, 3ª revisão a 420px; esforço T41):
+   o nome do modelo não encolhe abaixo do tamanho natural (até 12ch);
+   o rótulo do esforço nunca trunca (flex-shrink: 0, palavra curta por
+   inteiro) — quem encolhe primeiro é o modelo, até ao mínimo da sua
+   pílula, e só na container query abaixo (≤439px) é que o nome volta a
+   poder encolher. +, / e o Enviar nunca encolhem nem são cortados. */
 .composer-agents-pill { flex: none; min-width: 0; }
 .composer-model-pill { flex: 0 1 auto; min-width: 4em; overflow: hidden; }
+/* Envolve a pílula do esforço e o seu menu-popover (ancorado nela). */
+.composer-effort-wrap { position: relative; flex: none; flex-shrink: 0; display: inline-flex; }
+.composer-effort-pill { flex: none; flex-shrink: 0; max-width: none; }
 .composer-mode-pill { flex: none; flex-shrink: 0; min-width: 0; margin-left: auto; }
 .composer-agents-dot {
   flex: none; flex-shrink: 0; width: 8px; height: 8px; border-radius: 50%;
@@ -447,13 +450,12 @@ pre.err { color: var(--vscode-errorForeground); }
    fica só ponto + número (a pílula mantém aria-label/title com o nome). */
 .composer-agents-count { flex: none; flex-shrink: 0; white-space: nowrap; }
 .composer-agents-word { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* O nome não encolhe enquanto a variante está visível (flex-shrink: 0),
-   até ao máximo de 12ch — acima disso elide. A variante, essa, encolhe
-   primeiro: flex-shrink: 1, min-width: 0 e overflow hidden, por isso
-   some/elide antes de tocar no nome. O piso de 3ch do nome só volta na
-   container query abaixo, quando a variante já está escondida. */
+/* O nome encolhe só em último recurso (flex-shrink: 0, até ao máximo de
+   12ch — acima disso elide); o piso de 3ch volta na container query
+   abaixo. O esforço vive na pílula seguinte (T41) e nunca trunca: o
+   modelo encolhe primeiro, até ao mínimo da sua pílula. */
 .composer-model-name { flex-shrink: 0; max-width: 12ch; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-model-variant { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--vscode-descriptionForeground); white-space: nowrap; }
+.composer-effort-label { flex: none; white-space: nowrap; }
 .composer-mode-icon { flex: none; flex-shrink: 0; font-weight: 700; }
 .composer-mode-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* lista de subagentes aberta pela pílula, colada por cima da barra */
@@ -463,12 +465,26 @@ pre.err { color: var(--vscode-errorForeground); }
   border: 1px solid var(--vscode-panel-border); border-radius: 4px;
   padding: 4px;
 }
-.composer-agents-item {
+/* menu do esforço (T41): popover compacto ancorado acima da pílula do
+   esforço (não um bloco de largura total), com o mesmo aspecto dos
+   restantes menus da barra; fecha com Esc ou clique fora (chat.js) */
+.composer-effort {
+  position: absolute; left: 0; bottom: calc(100% + 4px); z-index: 20;
+  width: fit-content; min-width: 8em; max-width: 100%;
+  max-height: 180px; overflow-y: auto;
+  background: var(--vscode-dropdown-background, var(--vscode-editor-background));
+  border: 1px solid var(--vscode-panel-border); border-radius: 4px;
+  padding: 4px;
+}
+.composer-agents-item, .composer-effort-item {
   display: flex; gap: 8px; align-items: baseline; width: 100%;
   background: transparent; border: 0; border-radius: 2px;
   color: var(--vscode-foreground); padding: 3px 6px; cursor: pointer; text-align: left;
 }
-.composer-agents-item:hover { background: var(--vscode-list-hoverBackground, var(--vscode-badge-background)); }
+.composer-agents-item:hover, .composer-effort-item:hover { background: var(--vscode-list-hoverBackground, var(--vscode-badge-background)); }
+.composer-effort-item-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-effort-item.selected { font-weight: 700; }
+.composer-effort-item-check { flex: none; margin-left: auto; }
 .composer-agents-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-agents-status {
   flex: none; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 0.85em;
@@ -497,15 +513,14 @@ pre.err { color: var(--vscode-errorForeground); }
 .send:disabled { opacity: 0.5; cursor: default; }
 .send.stop { background: var(--vscode-charts-red); color: var(--vscode-editor-background); font-size: 10px; }
 /* Estreitamento progressivo da barra (3ª revisão visual T35, render a
-   420px): abaixo dos ~440px a variante do modelo esconde-se e só então
-   o nome volta a poder encolher (flex-shrink: 1, piso de 3ch) — aos
-   420px a pílula mostra o nome inteiro em vez de "m… Medium". Abaixo
-   dos 340px o modo mostra só o ícone e os agentes só ponto + número;
-   abaixo dos 300px esconde-se o tempo. Entre os 340 e os 400px as
-   etiquetas de agentes/modo só podem elidir um pouco, para o Enviar
-   nunca sair da barra. A media query é a reserva sem container queries. */
+   420px; esforço T41): abaixo dos ~440px o nome do modelo volta a
+   poder encolher (flex-shrink: 1, piso de 3ch) — primeiro que o
+   esforço, que nunca trunca. Abaixo dos 340px o modo mostra só o
+   ícone e os agentes só ponto + número; abaixo dos 300px esconde-se
+   o tempo. Entre os 340 e os 400px as etiquetas de agentes/modo só
+   podem elidir um pouco, para o Enviar nunca sair da barra. A media
+   query é a reserva sem container queries. */
 @container (max-width: 439px) {
-  .composer-model-variant { display: none; }
   .composer-model-name { flex-shrink: 1; min-width: 3ch; }
 }
 @container (max-width: 399px) {
@@ -520,7 +535,6 @@ pre.err { color: var(--vscode-errorForeground); }
   .composer-time { display: none; }
 }
 @media (max-width: 439px) {
-  .composer-model-variant { display: none; }
   .composer-model-name { flex-shrink: 1; min-width: 3ch; }
 }
 @media (max-width: 399px) {

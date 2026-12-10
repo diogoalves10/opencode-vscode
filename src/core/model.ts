@@ -4,6 +4,7 @@
  * resolveria quando o Node corre os testes `.ts` como ESM (ver sessions.ts).
  */
 import type { ModelOption } from "../protocol"
+import { cleanVariants, modelVariants } from "./effort.ts"
 
 /**
  * Divide `"provider/modelo"` (ex.: `"gateway/executor"`) em provider e modelo.
@@ -31,20 +32,6 @@ function textField(rec: Record<string, unknown>, key: string): string | undefine
   if (typeof v !== "string") return undefined
   const trimmed = v.trim()
   return trimmed !== "" ? trimmed : undefined
-}
-
-/**
- * Variante/esforço declarada nas `options` de um modelo/provider de
- * `config.providers` (T35): a primeira chave de texto não-vazio entre
- * `reasoningEffort`, `effort` e `variant`, já aparada e sem normalizar a
- * caixa (a maiúscula inicial é da pílula, `formatModelVariant` em
- * `core/composerBar.ts`). O SDK v1 declara `options` como registo livre,
- * por isso qualquer outra forma conta como ausente.
- */
-export function modelVariantFromOptions(options: unknown): string | undefined {
-  const rec = asRecord(options)
-  if (!rec) return undefined
-  return textField(rec, "reasoningEffort") ?? textField(rec, "effort") ?? textField(rec, "variant")
 }
 
 /**
@@ -92,14 +79,15 @@ export function toModelOptions(raw: unknown): ModelOption[] {
       const modelID = `${providerID}/${shortID}`
       if (seen.has(modelID)) continue
       seen.add(modelID)
-      // Variante/esforço (T35): das `options` do modelo, com recurso às do
-      // provider quando o modelo não define nenhuma. Só entra na opção
-      // quando existe — sem chave, os rótulos ficam como estavam.
-      const variant = modelVariantFromOptions(model.options) ?? modelVariantFromOptions(provider.options)
+      // Variantes de esforço (T41): as chaves do `variants` do modelo,
+      // pela escala conhecida (`modelVariants` em `core/effort.ts`). Só
+      // entram na opção quando o modelo as declara — sem chave, a
+      // pílula do esforço esconde-se para esse modelo.
+      const variants = modelVariants(model)
       out.push({
         label: `${textField(model, "name") ?? shortID} · ${providerID}`,
         modelID,
-        ...(variant ? { variant } : {}),
+        ...(variants.length > 0 ? { variants } : {}),
       })
     }
   }
@@ -116,8 +104,8 @@ function cleanConfigured(configured: readonly ModelOption[] | undefined): ModelO
     if (!modelID || seen.has(modelID)) continue
     seen.add(modelID)
     const label = rec ? textField(rec, "label") : undefined
-    const variant = rec ? textField(rec, "variant") : undefined
-    out.push({ label: label ?? modelID, modelID, ...(variant ? { variant } : {}) })
+    const variants = rec ? cleanVariants(rec.variants) : []
+    out.push({ label: label ?? modelID, modelID, ...(variants.length > 0 ? { variants } : {}) })
   }
   return out
 }
@@ -156,10 +144,14 @@ export function resolveModelOptions(
   for (const entry of clean) {
     const found = byID.get(entry.modelID)
     if (found) {
-      // A variante vem dos providers descobertos (a configuração do
-      // utilizador não a declara); a da própria entrada só serve de reserva.
-      const variant = found.variant ?? entry.variant
-      models.push({ label: entry.label, modelID: entry.modelID, ...(variant ? { variant } : {}) })
+      // As variantes vêm dos providers descobertos (a configuração do
+      // utilizador não as declara); as da própria entrada só servem de reserva.
+      const variants = found.variants ?? entry.variants
+      models.push({
+        label: entry.label,
+        modelID: entry.modelID,
+        ...(variants && variants.length > 0 ? { variants } : {}),
+      })
     }
     else missing.push(entry)
   }

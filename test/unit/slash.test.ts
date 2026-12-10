@@ -161,6 +161,22 @@ test("filterSlashCommands: procura na descrição sem diacríticos; sem casos de
   assert.deepEqual(filterSlashCommands(commands, "zzz"), [])
 })
 
+test("parseSlash: /effort é incorporado com os argumentos (T41)", () => {
+  assert.deepEqual(parseSlash("/effort"), { name: "effort", args: "", kind: "effort" })
+  assert.deepEqual(parseSlash("/effort high"), { name: "effort", args: "high", kind: "effort" })
+  assert.deepEqual(parseSlash("/Effort default"), { name: "Effort", args: "default", kind: "effort" })
+})
+
+test("catálogo de incorporados: /effort aparece no menu (T41)", () => {
+  const effort = BUILTIN_SLASH_COMMANDS.find((c) => c.name === "effort")
+  assert.deepEqual(effort, {
+    name: "effort",
+    description: "Escolher o esforço (variante) do modelo",
+    source: "builtin",
+  })
+  assert.deepEqual(filterSlashCommands([...BUILTIN_SLASH_COMMANDS], "effort").map((c) => c.name), ["effort"])
+})
+
 test("catálogo de incorporados: /tools aparece no menu (T39)", () => {
   const tools = BUILTIN_SLASH_COMMANDS.find((c) => c.name === "tools")
   assert.deepEqual(tools, { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" })

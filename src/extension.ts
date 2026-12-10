@@ -99,6 +99,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.previousChange", () =>
       provider.previousEditorChange(),
     ),
+    vscode.commands.registerCommand("opencodeChat.cycleEffort", () => provider.cycleEffort()),
     vscode.commands.registerCommand("opencodeChat.generateCommitMessage", () =>
       generateCommitMessageCommand(provider),
     ),

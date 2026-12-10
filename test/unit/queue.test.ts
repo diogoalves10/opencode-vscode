@@ -160,9 +160,10 @@ test("MessageQueue: setSession(undefined) limpa; a próxima mensagem fixa a nova
 
 // ---------- lista para o webview ----------
 
-test("toQueuedMessage: só id, texto e chips vão para o webview (sem modelo/parts/sessão)", () => {
+test("toQueuedMessage: só id, texto e chips vão para o webview (sem modelo/parts/sessão/variante)", () => {
   const queued = entry("q1", {
     modelID: "gateway/muse-ember",
+    variant: "high",
     chips: [{ id: "c1", label: "src/a.ts#L2", kind: "selection" }],
   })
   assert.deepEqual(toQueuedMessage(queued), {

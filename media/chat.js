@@ -10,6 +10,7 @@
     { name: "sessions", description: "Listar sessões", source: "builtin" },
     { name: "compact", description: "Resumir a sessão (compactar contexto)", source: "builtin" },
     { name: "model", description: "Escolher o modelo", source: "builtin" },
+    { name: "effort", description: "Escolher o esforço (variante) do modelo", source: "builtin" },
     { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
     { name: "build", description: "Mudar para o agente build", source: "builtin" },
     { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" },
@@ -91,6 +92,13 @@
     // botão `/` (repõe-se ao fechar com Esc).
     sessionStartedAt: undefined,
     agentsOpen: false,
+    // Esforço por modelo (T41): mapa modelo -> variante escolhida, só de
+    // leitura visual — a extensão é quem resolve e guarda (`effortChanged`
+    // enche-o, chaveado por modelo). Não entra no estado guardado da vista:
+    // a extensão volta a dizê-lo ao abrir/recriar. `effortOpen`: o menu da
+    // pílula do esforço está aberto.
+    effortByModel: {},
+    effortOpen: false,
     slashButtonDraft: null,
     dirty: new Set(),
     raf: 0,
@@ -200,11 +208,41 @@
     const slash = trimmed.indexOf("/")
     return slash > 0 ? trimmed.slice(slash + 1).trim() : trimmed
   }
-  function formatModelVariant(variant) {
-    if (typeof variant !== "string") return undefined
+  // Esforço (T41): cópias mínimas de `core/effort.ts` para pintar a pílula —
+  // a extensão é a autoridade (valida, guarda por modelo e confirma com
+  // `effortChanged`); aqui só se lê o mapa por modelo e as variantes que a
+  // lista de modelos já traz.
+  function effortPillLabelJs(variant) {
+    if (typeof variant !== "string") return "Padrão"
     const trimmed = variant.trim().replace(/\s+/g, " ")
-    if (!trimmed) return undefined
-    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
+    return trimmed ? "⚡ " + trimmed : "Padrão"
+  }
+  // Escala conhecida do esforço (espelho de `orderVariants` em
+  // `core/effort.ts`): conhecidos por esta escala, desconhecidos depois
+  // mantendo a ordem com que vieram; o `Padrão` fica à parte, primeiro.
+  const EFFORT_ORDER_JS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+  function effortVariantsForJs(modelID) {
+    const option = S.models.find((o) => o && o.modelID === modelID)
+    if (!option || !Array.isArray(option.variants)) return []
+    const out = []
+    for (const v of option.variants) {
+      if (typeof v !== "string") continue
+      const clean = v.trim().replace(/\s+/g, " ")
+      if (clean && !out.includes(clean)) out.push(clean)
+    }
+    const rank = (name) => {
+      const idx = EFFORT_ORDER_JS.indexOf(name.toLowerCase())
+      return idx >= 0 ? idx : EFFORT_ORDER_JS.length
+    }
+    return out
+      .map((name, index) => ({ name, index }))
+      .sort((a, b) => rank(a.name) - rank(b.name) || a.index - b.index)
+      .map((entry) => entry.name)
+  }
+  function currentEffortVariantJs() {
+    const wanted = S.effortByModel[S.model]
+    if (typeof wanted !== "string" || !wanted.trim()) return undefined
+    return effortVariantsForJs(S.model).includes(wanted) ? wanted : undefined
   }
   function composerCleanTitle(v) {
     if (typeof v !== "string") return undefined
@@ -640,7 +678,7 @@
     totals.cost = Math.round(totals.cost * 1e6) / 1e6
     return totals
   }
-  function formatTurnTotalJs(totals) {
+  function formatTurnTotalJs(totals, variant) {
     if (!totals || typeof totals !== "object") return ""
     const input = countFieldJs(totals.input)
     const output = countFieldJs(totals.output)
@@ -650,6 +688,9 @@
     if (input > 0) bits.push("in " + formatCompactTokensJs(input))
     if (output > 0) bits.push("out " + formatCompactTokensJs(output))
     bits.push(formatTurnCostJs(cost))
+    // Variante em que o turno correu (T41), quando conhecida: último bit.
+    const cleanVariant = typeof variant === "string" ? variant.trim().replace(/\s+/g, " ") : ""
+    if (cleanVariant) bits.push(cleanVariant)
     return bits.join(" · ")
   }
   function stepFinishTitleJs(part) {
@@ -1057,12 +1098,17 @@
   sendBtn.title = "Enviar"
   sendBtn.setAttribute("aria-label", "Enviar")
   // Barra do compositor (T35), por baixo da caixa de texto, da esquerda para
-  // a direita: anexar, comandos, tempo da sessão, subagentes, modelo, modo
-  // e — à direita — enviar/parar. Tudo texto criado com textContent.
+  // a direita: anexar, comandos, tempo da sessão, subagentes, modelo,
+  // esforço (T41, logo a seguir ao modelo), modo e — à direita —
+  // enviar/parar. Tudo texto criado com textContent.
   const agentsPop = h("div", "composer-agents hidden")
   agentsPop.id = "composer-agents-pop"
   agentsPop.setAttribute("role", "dialog")
   agentsPop.setAttribute("aria-label", "Subagentes")
+  const effortPop = h("div", "composer-effort hidden")
+  effortPop.id = "composer-effort-pop"
+  effortPop.setAttribute("role", "dialog")
+  effortPop.setAttribute("aria-label", "Esforço")
   const composerBar = h("div", "composer-bar")
   composerBar.setAttribute("role", "toolbar")
   composerBar.setAttribute("aria-label", "Barra do compositor")
@@ -1094,13 +1140,28 @@
     renderAgentsPop()
   })
   const modelNameEl = h("span", "composer-model-name")
-  const modelVariantEl = h("span", "composer-model-variant")
   const modelPill = h("button", "composer-pill composer-model-pill")
   modelPill.type = "button"
   modelPill.title = "Escolher o modelo"
   modelPill.setAttribute("aria-label", "Modelo. Escolher modelo")
-  modelPill.append(modelNameEl, modelVariantEl)
+  modelPill.append(modelNameEl)
   modelPill.addEventListener("click", () => post({ type: "pickModel" }))
+  // Pílula do esforço (T41): mostra a variante guardada do modelo activo
+  // (`⚡ high`) ou `Padrão`; esconde-se quando o modelo não tem variantes.
+  const effortLabelEl = h("span", "composer-effort-label")
+  const effortPill = h("button", "composer-pill composer-effort-pill")
+  effortPill.type = "button"
+  effortPill.title = "Esforço. Escolher esforço"
+  effortPill.setAttribute("aria-label", "Esforço: Padrão. Escolher esforço")
+  effortPill.setAttribute("aria-expanded", "false")
+  effortPill.setAttribute("aria-controls", "composer-effort-pop")
+  effortPill.append(effortLabelEl)
+  effortPill.addEventListener("click", () => toggleEffortPop())
+  // A pílula e o menu vivem num invólucro posicionado (CSS): o menu é um
+  // popover compacto ancorado acima da pílula, não um bloco de largura
+  // total no rodapé.
+  const effortWrap = h("span", "composer-effort-wrap")
+  effortWrap.append(effortPill, effortPop)
   const modeIconEl = h("span", "composer-mode-icon")
   const modeLabelEl = h("span", "composer-mode-label")
   const modePill = h("button", "composer-pill composer-mode-pill")
@@ -1111,7 +1172,7 @@
   modePill.addEventListener("click", () => applyMode(nextPermissionMode(S.mode), true))
   // Sem espaçador: o margin-left auto da pílula do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, modePill, sendBtn)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, modePill, sendBtn)
   footer.append(input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
@@ -1175,16 +1236,26 @@
     agentsPill.setAttribute("aria-label", "Subagentes a correr: " + running + ". Mostrar subagentes")
     agentsPill.setAttribute("aria-expanded", String(!!S.agentsOpen))
     const option = S.models.find((o) => o && o.modelID === S.model)
-    const pill = option
-      ? { name: shortModelName(option.modelID), variant: formatModelVariant(option.variant) }
-      : { name: shortModelName(S.model), variant: undefined }
+    const pill = option ? { name: shortModelName(option.modelID) } : { name: shortModelName(S.model) }
     modelNameEl.textContent = pill.name || S.model || ""
-    modelVariantEl.textContent = pill.variant || ""
-    modelVariantEl.classList.toggle("hidden", !pill.variant)
     modelPill.setAttribute(
       "aria-label",
-      "Modelo: " + (S.model || "não escolhido") + (pill.variant ? ", " + pill.variant : "") + ". Escolher modelo",
+      "Modelo: " + (S.model || "não escolhido") + ". Escolher modelo",
     )
+    // Pílula do esforço (T41): logo a seguir à do modelo e no único lugar
+    // onde o esforço aparece na barra; esconde-se (e fecha o menu) quando o
+    // modelo activo não oferece variantes.
+    const effortVariants = effortVariantsForJs(S.model)
+    const effortVariant = currentEffortVariantJs()
+    effortWrap.classList.toggle("hidden", effortVariants.length === 0)
+    if (effortVariants.length === 0 && S.effortOpen) {
+      S.effortOpen = false
+      effortPop.classList.add("hidden")
+    }
+    effortLabelEl.textContent = effortPillLabelJs(effortVariant)
+    effortPill.title = "Esforço: " + (effortVariant || "Padrão") + ". Escolher esforço"
+    effortPill.setAttribute("aria-label", "Esforço: " + (effortVariant || "Padrão") + ". Escolher esforço")
+    effortPill.setAttribute("aria-expanded", String(!!S.effortOpen))
     const modeLabel = permissionModeLabel(S.mode)
     modeIconEl.textContent = PERMISSION_MODE_ICONS[isPermissionMode(S.mode) ? S.mode : "ask"]
     modeLabelEl.textContent = modeLabel
@@ -1193,6 +1264,7 @@
     modePill.title = "Modo de permissão: " + modeLabel + " — clica para alternar (Shift+Tab no input também alterna)"
     modePill.setAttribute("aria-label", "Modo de permissão: " + modeLabel + ". Alternar modo")
     if (S.agentsOpen) renderAgentsPop()
+    if (S.effortOpen) renderEffortPop()
   }
   // Lista de subagentes da pílula (T35): título e estado de cada tool task;
   // o clique fecha a lista e foca o bloco correspondente nas mensagens.
@@ -1259,6 +1331,137 @@
     S.agentsOpen = false
     renderAgentsPop()
     agentsPill.focus()
+  })
+  // Menu da pílula do esforço (T41): popover compacto ancorado acima da
+  // pílula (invólucro em CSS), com `Padrão` primeiro e as variantes do
+  // modelo activo pela escala conhecida; a actual leva a marca. Escolher
+  // avisa a extensão — que valida, guarda por modelo e confirma com
+  // `effortChanged` — e fecha o menu de volta ao foco na pílula. Com o
+  // foco do teclado dentro da lista não se reconstrói, como na dos
+  // subagentes. Esc e clique fora fecham; setas movem, Enter escolhe.
+  function closeEffortPop(refocusPill) {
+    if (!S.effortOpen) return
+    S.effortOpen = false
+    renderEffortPop()
+    if (refocusPill && effortPill.focus) {
+      try {
+        effortPill.focus()
+      } catch (e) {
+        // Sem foco é aceitável; o menu fechou na mesma.
+      }
+    }
+  }
+  function toggleEffortPop() {
+    S.effortOpen = !S.effortOpen
+    renderEffortPop()
+    if (S.effortOpen) {
+      const first =
+        effortPop.querySelector(".composer-effort-item.selected") ||
+        effortPop.querySelector(".composer-effort-item")
+      if (first && first.focus) {
+        try {
+          first.focus()
+        } catch (e) {
+          // Sem foco é aceitável; o menu continua aberto e clicável.
+        }
+      }
+    }
+  }
+  function renderEffortPop() {
+    effortPill.setAttribute("aria-expanded", String(!!S.effortOpen))
+    if (!S.effortOpen) {
+      effortPop.classList.add("hidden")
+      return
+    }
+    if (effortPop.contains(document.activeElement)) return
+    effortPop.textContent = ""
+    const current = currentEffortVariantJs()
+    for (const variant of [undefined, ...effortVariantsForJs(S.model)]) {
+      const isCurrent = variant === current || (variant === undefined && current === undefined)
+      const item = h("button", "composer-effort-item" + (isCurrent ? " selected" : ""))
+      item.type = "button"
+      item.setAttribute("aria-label", (variant || "Padrão") + (isCurrent ? ", actual" : ""))
+      item.append(h("span", "composer-effort-item-label", variant || "Padrão"))
+      if (isCurrent) item.append(h("span", "composer-effort-item-check", "✓"))
+      item.addEventListener("click", () => chooseEffort(variant))
+      effortPop.append(item)
+    }
+    effortPop.classList.remove("hidden")
+  }
+  function chooseEffort(variant) {
+    const modelID = S.model
+    if (typeof modelID === "string" && modelID) {
+      // Optimista (T41): a extensão confirma com `effortChanged` a seguir;
+      // inválida, ela responde com um erro e o valor confirmado repõe-se.
+      if (variant) S.effortByModel[modelID] = variant
+      else delete S.effortByModel[modelID]
+      const msg = { type: "setEffort", modelID }
+      if (variant) msg.variant = variant
+      post(msg)
+    }
+    S.effortOpen = false
+    renderEffortPop()
+    renderComposerBar()
+    effortPill.focus()
+  }
+  function focusEffortItem(which) {
+    const items = [...effortPop.querySelectorAll(".composer-effort-item")]
+    if (!items.length) return
+    const index = items.indexOf(document.activeElement)
+    const selected = items.find((item) => item.classList.contains("selected")) || items[0]
+    const next =
+      index < 0
+        ? which === "prev"
+          ? selected
+          : items[0]
+        : which === "next"
+          ? items[(index + 1 + items.length) % items.length]
+          : which === "prev"
+            ? items[(index - 1 + items.length) % items.length]
+            : selected
+    if (next && next.focus) next.focus()
+  }
+  effortPop.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeEffortPop(true)
+      return
+    }
+    if (e.key === "Enter") {
+      // Enter escolhe o item focado (o clique nativo do botão ficaria
+      // suprimido pelo preventDefault, por isso dispara-se uma só vez).
+      const active = document.activeElement
+      if (active && active !== effortPop && effortPop.contains(active) && active.click) {
+        e.preventDefault()
+        active.click()
+      }
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusEffortItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  // Com o foco ainda na pílula (menu aberto sem foco no item, ou reaberto
+  // por teclado): Esc fecha, setas entram no menu; Enter/Espaço nativos da
+  // pílula continuam a abrir/fechar pelo clique.
+  effortPill.addEventListener("keydown", (e) => {
+    if (!S.effortOpen) return
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeEffortPop(false)
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusEffortItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  // Clique fora do invólucro (pílula + menu) fecha o menu do esforço, sem
+  // roubar o foco a quem recebeu o clique.
+  document.addEventListener("click", (e) => {
+    if (!S.effortOpen) return
+    const target = e.target
+    if (target && effortWrap.contains(target)) return
+    closeEffortPop(false)
   })
   // Botão `+` (T35): insere `@` junto ao cursor e abre o mesmo menu de
   // menções de escrever `@` — a query vazia lista ficheiros do workspace.
@@ -2457,7 +2660,13 @@
       el = h("div", "turn-total")
       S.turnTotals.set(part.messageID, el)
     }
-    const label = formatTurnTotalJs(sumStepFinishesJs(steps))
+    // Variante do turno (T41): a dos `step-finish` carimbada pela extensão
+    // (ao vivo ou do histórico); a última conhecida fica.
+    let turnVariant
+    for (const step of steps) {
+      if (typeof step.variant === "string" && step.variant.trim()) turnVariant = step.variant
+    }
+    const label = formatTurnTotalJs(sumStepFinishesJs(steps), turnVariant)
     el.textContent = label
     el.title = turnDetailTitleJs(steps)
     el.classList.toggle("hidden", !label)
@@ -2794,6 +3003,10 @@
         S.agentsOpen = false
         S.slashButtonDraft = null
         agentsPop.classList.add("hidden")
+        // O menu do esforço fecha com a sessão (T41); o mapa por modelo
+        // fica — o esforço é do modelo, não da sessão.
+        S.effortOpen = false
+        effortPop.classList.add("hidden")
         renderComposerBar()
         S.toolExpanded.clear()
         S.toolFirstSeen.clear()
@@ -2823,6 +3036,15 @@
       case "modelChanged":
         S.model = m.modelID || S.model
         saveState()
+        renderComposerBar()
+        break
+      case "effortChanged":
+        // Esforço confirmado pela extensão (T41), chaveado por modelo: a
+        // ordem das mensagens não importa, fica o último valor de cada modelo.
+        if (typeof m.modelID === "string" && m.modelID) {
+          if (typeof m.variant === "string" && m.variant) S.effortByModel[m.modelID] = m.variant
+          else delete S.effortByModel[m.modelID]
+        }
         renderComposerBar()
         break
       case "sessionTime":

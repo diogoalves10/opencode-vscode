@@ -31,7 +31,8 @@ Por baixo da caixa de texto há uma barra única, da esquerda para a direita:
 - **`/`**: abre o menu de comandos de barra (ver "Comandos de barra");
 - **tempo da sessão**: tempo decorrido desde a primeira mensagem da sessão ativa (ex.: `57m`), atualizado a cada minuto;
 - **pílula de subagentes**: `● N subagentes` (`1 subagente` no singular), com o número de subagentes (tools `task`) a correr agora e o ponto aceso quando esse número é maior que zero; um clique mostra a lista de subagentes da sessão (título e estado) e clicar numa entrada foca a linha da tool `task` desse subagente na conversa;
-- **pílula do modelo**: nome curto do modelo ativo e, se existir, a variante/esforço em cinzento (ex.: `muse-ember  Medium`); um clique abre o seletor de modelos;
+- **pílula do modelo**: nome curto do modelo ativo; um clique abre o seletor de modelos;
+- **pílula do esforço** (logo a seguir à do modelo, só quando o modelo ativo oferece variantes de esforço): mostra a variante guardada desse modelo (ex.: `⚡ high`) ou `Padrão`; um clique abre um menu com `Padrão` e as variantes do modelo, por ordem do servidor — a escolha vale para os prompts seguintes desse modelo, fica guardada por modelo (mudar de modelo repõe a escolha dele) e aparece também na linha de total de cada turno (ex.: `in 35k · out 167 · $0,00 · high`);
 - **pílula do modo** (à direita): ícone e nome do modo de permissão atual (`Perguntar`, `Aceitar edições` ou `Plan`); um clique alterna o modo, como o `Shift+Tab` no input;
 - **enviar**: a seta para cima envia (ou põe em fila, se o agente estiver ocupado); durante um turno vira o botão de parar.
 
@@ -45,7 +46,7 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 ### Comandos de barra (`/`)
 
 - Com `/` no início do input aparece um menu filtrável (setas, **Enter** ou **Tab** escolhem, **Esc** fecha); o botão `/` da barra do compositor abre o mesmo menu.
-- Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/plan` e `/build` (mudar de agente), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
+- Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/effort` (escolher o esforço do modelo: sem argumentos mostra as opções, `/effort high` escolhe uma variante, `/effort default` volta ao `Padrão`), `/plan` e `/build` (mudar de agente), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
 
 #### `/tools`: ferramentas do modelo ativo
 
@@ -120,7 +121,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 ### Contexto e custo
 
 - O cabeçalho mostra os tokens da última resposta (input + cache) face ao limite de contexto do modelo, em percentagem, e o custo acumulado da sessão. A partir de 80% aparece um aviso com um botão para `/compact`.
-- No fim de cada turno do assistente, uma linha discreta traz o total desse turno (ex.: `in 28,6k · out 167 · $0,00`) — não há linha de custo por passo; o detalhe por passo fica no `title` dessa linha.
+- No fim de cada turno do assistente, uma linha discreta traz o total desse turno (ex.: `in 28,6k · out 167 · $0,00`, com a variante de esforço usada no fim quando conhecida: `… · $0,00 · high`) — não há linha de custo por passo; o detalhe por passo fica no `title` dessa linha.
 
 ### Limitação conhecida: root único
 
@@ -134,7 +135,8 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - Na lâmpada do editor (`Ctrl+.`): "Corrigir com OpenCode" sobre um diagnóstico envia a mensagem do erro, o ficheiro e as linhas ao agente `build` — e abre o diff do ficheiro no fim, como no inline; com texto selecionado, "Explicar com OpenCode" pergunta sobre a seleção ao agente `plan`. Só aparece em ficheiros do projeto.
 - No menu de contexto do editor: "Adicionar seleção", "Adicionar ficheiro" e "Chat inline".
 - `OpenCode: Alteração seguinte` (`opencodeChat.nextChange`) e `OpenCode: Alteração anterior` (`opencodeChat.previousChange`) saltam entre os blocos de alteração do agente no editor ativo (ver "Alterações no editor"). **Sem atalho de teclado por omissão**: atribui-lhes um nas Definições do teclado se quiseres.
-- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`.
+- `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor. **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
+- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`.
 
 ## Definições
 
@@ -167,6 +169,6 @@ code --install-extension .\opencode-chat-<versão>.vsix --force
 - `src/editorDecorations.ts`: decorações e CodeLens das alterações do agente no editor.
 - `src/context.ts`: seleção e ficheiro do editor.
 - `src/protocol.ts` e `src/bridgeTypes.ts`: contratos entre as partes.
-- `src/core/`: lógica pura e testável (sem imports de `vscode`), incluindo a barra do compositor (`composerBar.ts`), as tools compactas (`toolSummary.ts`), os diffs inline (`inlineDiff.ts`), o mapeamento de blocos no editor (`editorChanges.ts`) e a lista do `/tools` (`toolsList.ts`).
+- `src/core/`: lógica pura e testável (sem imports de `vscode`), incluindo a barra do compositor (`composerBar.ts`), o esforço por modelo (`effort.ts`), as tools compactas (`toolSummary.ts`), os diffs inline (`inlineDiff.ts`), o mapeamento de blocos no editor (`editorChanges.ts`) e a lista do `/tools` (`toolsList.ts`).
 - `media/chat.js` e `media/chat.css`: interface do chat.
 - `test/unit/`: testes unitários; `test/e2e/` e `test/integration/`: testes com OpenCode/VS Code reais.

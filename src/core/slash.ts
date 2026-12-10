@@ -17,6 +17,7 @@ export type SlashKind =
   | "sessions"
   | "compact"
   | "model"
+  | "effort"
   | "plan"
   | "build"
   | "tools"
@@ -39,6 +40,7 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   sessions: "sessions",
   compact: "compact",
   model: "model",
+  effort: "effort",
   plan: "plan",
   build: "build",
   tools: "tools",
@@ -53,6 +55,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "sessions", description: "Listar sessões", source: "builtin" },
   { name: "compact", description: "Resumir a sessão (compactar contexto)", source: "builtin" },
   { name: "model", description: "Escolher o modelo", source: "builtin" },
+  { name: "effort", description: "Escolher o esforço (variante) do modelo", source: "builtin" },
   { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
   { name: "build", description: "Mudar para o agente build", source: "builtin" },
   { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" },

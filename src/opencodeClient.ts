@@ -12,6 +12,7 @@ import {
 } from "./core/events"
 import { validStartedAt } from "./core/composerBar"
 import { toContextLimits } from "./core/contextUsage"
+import { variantFromMessageInfo } from "./core/effort"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMentionResults } from "./core/mentions"
@@ -247,15 +248,23 @@ export class OpencodeBridge implements IOpencodeBridge {
 
   async runCommand(sessionID: string, args: CommandArgs): Promise<void> {
     if (args.model) this.activeModelLabel = args.model
+    // T41: `variant` de topo quando há esforço escolhido (só então entra
+    // no corpo). O tipo `SessionCommandData` do SDK v1 não o declara,
+    // mas o servidor aceita-o tal como no prompt (OpenAPI `GET /doc`,
+    // verificado no servidor real 1.19.6); o corpo vai numa variável —
+    // objecto sem literal fresco, sem cast alargado — e a sonda
+    // `--effort` do e2e regista a forma real dos dois esquemas.
+    const commandBody = {
+      command: args.command,
+      arguments: args.arguments,
+      ...(args.agent ? { agent: args.agent } : {}),
+      ...(args.model ? { model: args.model } : {}),
+      ...(args.variant ? { variant: args.variant } : {}),
+    }
     const res = await this.client.session.command({
       path: { id: sessionID },
       query: this.query,
-      body: {
-        command: args.command,
-        arguments: args.arguments,
-        ...(args.agent ? { agent: args.agent } : {}),
-        ...(args.model ? { model: args.model } : {}),
-      },
+      body: commandBody,
     })
     if (res.error) throw new Error(`Não foi possível executar o comando: ${errText(res.error)}`)
   }
@@ -263,14 +272,22 @@ export class OpencodeBridge implements IOpencodeBridge {
   async prompt(sessionID: string, args: PromptArgs): Promise<void> {
     // O ChatViewProvider passa o modelo em uso nestes args; guardamos o rótulo para a mensagem de quota.
     this.activeModelLabel = `${args.providerID}/${args.modelID}`
+    // T41: `variant` de topo só quando há esforço escolhido. O servidor
+    // real 1.19.6 aceita-o no `POST /session/{id}/message` (OpenAPI em
+    // `GET /doc`), mas o tipo `SessionPromptAsyncData` do SDK v1 não o
+    // declara: o corpo vai numa variável (objecto sem literal fresco,
+    // por isso sem excesso de propriedades para o verificador) — cast
+    // estreito e só estrutural, sem mudar para o SDK v2.
+    const promptBody = {
+      model: { providerID: args.providerID, modelID: args.modelID },
+      agent: args.agent,
+      parts: args.parts,
+      ...(args.variant ? { variant: args.variant } : {}),
+    }
     const res = await this.client.session.promptAsync({
       path: { id: sessionID },
       query: this.query,
-      body: {
-        model: { providerID: args.providerID, modelID: args.modelID },
-        agent: args.agent,
-        parts: args.parts,
-      },
+      body: promptBody,
     })
     if (res.error) throw new Error(`Não foi possível enviar a mensagem: ${errText(res.error)}`)
   }
@@ -369,7 +386,7 @@ export class OpencodeBridge implements IOpencodeBridge {
   ): Promise<
     Array<
       | { role: "user"; id: string; text: string; createdAt?: number }
-      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string }
     >
   > {
     const res = await this.client.session.messages({ path: { id: sessionID }, query: this.query })
@@ -387,7 +404,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     const visible = sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
     const out: Array<
       | { role: "user"; id: string; text: string; createdAt?: number }
-      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string }
     > = []
     for (const m of visible) {
       this.roles.set(m.info.id, m.info.role)
@@ -413,7 +430,16 @@ export class OpencodeBridge implements IOpencodeBridge {
           typeof info.providerID === "string" && info.providerID !== "" && typeof info.modelID === "string" && info.modelID !== ""
             ? `${info.providerID}/${info.modelID}`
             : undefined
-        out.push(modelID ? { role: "assistant", parts, modelID } : { role: "assistant", parts })
+        // Variante de esforço da volta (T41), quando o servidor a guarda
+        // na `info` (o tipo do SDK v1 não a declara; leitura tolerante):
+        // é o que fecha a linha de total do turno ao repor o histórico.
+        const variant = variantFromMessageInfo(m.info)
+        out.push({
+          role: "assistant",
+          parts,
+          ...(modelID ? { modelID } : {}),
+          ...(variant ? { variant } : {}),
+        })
       }
     }
     // Subagentes (T16): cada tool `task` do histórico ganha a sessão filha

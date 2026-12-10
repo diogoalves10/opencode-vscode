@@ -4,7 +4,6 @@ import {
   countRunningSubagents,
   effectiveSubagentStatus,
   firstUserMessageStartedAt,
-  formatModelVariant,
   formatRunningSubagents,
   formatSessionElapsed,
   isRunningSubagentPart,
@@ -211,23 +210,9 @@ test("shortModelName: entrada inválida devolve vazio", () => {
   assert.equal(shortModelName(null), "")
 })
 
-test("formatModelVariant: maiúscula inicial e resto como veio; ausente nos outros casos", () => {
-  assert.equal(formatModelVariant("medium"), "Medium")
-  assert.equal(formatModelVariant("Medium"), "Medium")
-  assert.equal(formatModelVariant(" high "), "High")
-  assert.equal(formatModelVariant(""), undefined)
-  assert.equal(formatModelVariant("   "), undefined)
-  assert.equal(formatModelVariant(undefined), undefined)
-  assert.equal(formatModelVariant(2), undefined)
-})
-
-test("modelPillLabel: nome curto com variante quando existe, sem variante quando não", () => {
-  assert.deepEqual(modelPillLabel({ modelID: "gateway/muse-ember", variant: "medium" }), {
-    name: "muse-ember",
-    variant: "Medium",
-  })
+test("modelPillLabel: só o nome curto do modelo (o esforço tem pílula própria, T41)", () => {
+  assert.deepEqual(modelPillLabel({ modelID: "gateway/muse-ember" }), { name: "muse-ember" })
   assert.deepEqual(modelPillLabel({ modelID: "gateway/executor" }), { name: "executor" })
-  assert.deepEqual(modelPillLabel({ modelID: "gateway/executor", variant: 3 }), { name: "executor" })
   assert.deepEqual(modelPillLabel(undefined), { name: "" })
   assert.deepEqual(modelPillLabel(null), { name: "" })
 })

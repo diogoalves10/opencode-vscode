@@ -21,6 +21,14 @@ import {
 } from "./core/codeBlocks"
 import { firstUserMessageStartedAt, validStartedAt } from "./core/composerBar"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
+import {
+  cleanEffortByModel,
+  cleanVariants,
+  cycleVariant,
+  normalizeVariant,
+  parseEffortArg,
+  resolveVariantForModel,
+} from "./core/effort"
 import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
 import { ImplicitContextTracker } from "./core/implicitContext"
 import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
@@ -96,6 +104,14 @@ const DEFAULT_MODELS: ModelOption[] = [{ label: "executor · proxy", modelID: "g
 
 /** Chave em `workspaceState` onde se guarda a sessão activa, para a repor ao reabrir o VS Code. */
 const ACTIVE_SESSION_KEY = "opencodeChat.activeSessionID"
+
+/**
+ * Chave em `workspaceState` do mapa de esforços guardados por modelo
+ * (T41: `"provider/modelo"` -> variante): preferência de utilização, não
+ * uma definição de segurança — por isso vive no estado do workspace e
+ * não em `configuration`.
+ */
+const EFFORT_BY_MODEL_KEY = "opencodeChat.effortByModel"
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -324,6 +340,20 @@ export class ChatViewProvider
    */
   private serverActivity: ServerActivity = "off"
   private activeModelID: string | undefined
+  /**
+   * Esforço guardado por modelo (T41): a variante escolhida para cada
+   * `"provider/modelo"`, de `workspaceState` — só vale se o modelo ainda
+   * a oferecer (`resolveVariantForModel`). Sem entrada, o "Padrão".
+   */
+  private effortByModel: Record<string, string>
+  /**
+   * Variante do prompt ao vivo em curso (T41): a que `deliverPrompt` (ou
+   * um comando do projeto) enviou nesta volta, para a anexar aos
+   * `step-finish` dela e fechar a linha de total do turno. Nasce e morre
+   * com a volta: o próximo envio substitui-a, o `idle` e a troca de
+   * sessão limpam-na.
+   */
+  private liveTurnVariant: string | undefined
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -384,6 +414,9 @@ export class ChatViewProvider
         }
       }),
     ]
+    // Esforços guardados por modelo (T41): limpos à leitura, validados
+    // contra as variantes de cada modelo só quando forem usados.
+    this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     // Barra de estado inicial (T26): desligado, com o primeiro modelo da lista
     // actual como activo até o webview confirmar o guardado com `selectModel`.
     this.activeModelID = this.modelOptions()[0].modelID
@@ -485,6 +518,8 @@ export class ChatViewProvider
     const bridge = this.bridge
     if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
     const parsed = this.parseModel(modelID.trim() || this.modelOptions()[0].modelID)
+    // Esforço guardado desse modelo (T41): este prompt também o leva.
+    const variant = this.variantForModel(`${parsed.providerID}/${parsed.modelID}`)
     let tempID: string | undefined
     try {
       tempID = await bridge.createSession("Mensagem de commit")
@@ -493,6 +528,7 @@ export class ChatViewProvider
         providerID: parsed.providerID,
         modelID: parsed.modelID,
         agent: "plan",
+        ...(variant ? { variant } : {}),
       })
       const raw = await this.waitForCommitText(bridge, tempID)
       const cleaned = cleanCommitMessage(raw)
@@ -710,12 +746,15 @@ export class ChatViewProvider
       const bridge = this.bridge
       const sid = this.sessionID
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      const preparedModelID = this.modelOptions()[0].modelID
+      const preparedVariant = this.variantForModel(preparedModelID)
       const entry: QueuedSend = {
         id: randomUUID(),
         sessionID: sid,
         text,
-        modelID: this.modelOptions()[0].modelID,
+        modelID: preparedModelID,
         agent,
+        ...(preparedVariant ? { variant: preparedVariant } : {}),
         chips: [item.chip],
         parts: [item.part, { type: "text", text }],
         // O rótulo da seleção traz `#L10-20`: para o casamento com o diff
@@ -1049,6 +1088,10 @@ export class ChatViewProvider
       case "pickModel":
         // Clique na pílula do modelo (T35): o mesmo QuickPick do `/model`.
         return this.pickModel("")
+      case "setEffort":
+        // Escolha no menu da pílula do esforço (T41): valida, guarda por
+        // modelo e confirma com `effortChanged`.
+        return this.setEffortFromWebview(msg.modelID, msg.variant)
       case "send":
         this.setActiveModel(msg.modelID)
         return this.send(msg.text, msg.modelID, msg.agent)
@@ -1138,6 +1181,8 @@ export class ChatViewProvider
       // mesma leitura em curso, para o `init` não sair com a lista provisória.
       if (!this.catalog) await this.loadProviderCatalog(this.bridge)
       this.post(this.initMessage())
+      // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
+      this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
       this.flushQueue()
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
@@ -1170,6 +1215,8 @@ export class ChatViewProvider
       this.post({ type: "error", message: errorMessage(err) })
     }
     this.post(this.initMessage())
+    // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
+    this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
     this.flushQueue()
     this.refreshImplicitContext(true)
   }
@@ -1230,6 +1277,8 @@ export class ChatViewProvider
     if ((this.catalog?.models.length ?? 0) > 0) this.logMissingConfiguredModels()
     this.syncActiveModelWithList()
     this.postModels()
+    // A lista pode ter mudado de variantes (T41): repõe o esforço do activo.
+    this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
   }
 
   /**
@@ -1263,6 +1312,99 @@ export class ChatViewProvider
     if (!this.modelOptions().some((m) => m.modelID === id)) return
     this.activeModelID = id
     this.emitStatusBar()
+    // Ao mudar de modelo, o esforço repõe-se do guardado desse modelo (T41).
+    this.postEffortChangedFor(id)
+  }
+
+  // ---------- Esforço (variante) por modelo (T41) ----------
+
+  /** Variantes que um modelo oferece, pela escala conhecida; lista vazia se não oferecer nenhuma. */
+  private variantsForModel(modelID: string): string[] {
+    const option = this.modelOptions().find((m) => m.modelID === modelID)
+    return option ? cleanVariants(option.variants) : []
+  }
+
+  /**
+   * Variante a enviar com um modelo: a guardada para ele quando ainda é
+   * oferecida, senão `undefined` (o "Padrão": prompt sem `variant`).
+   */
+  private variantForModel(modelID: string): string | undefined {
+    return resolveVariantForModel(this.effortByModel, modelID, this.variantsForModel(modelID))
+  }
+
+  /** Guarda (ou apaga, no "Padrão") a escolha de um modelo no `workspaceState`. */
+  private persistEffort(modelID: string, variant: string | undefined): void {
+    const next = { ...this.effortByModel }
+    if (variant) next[modelID] = variant
+    else delete next[modelID]
+    this.effortByModel = next
+    void this.context.workspaceState.update(EFFORT_BY_MODEL_KEY, next)
+  }
+
+  /**
+   * Fixa a variante de um modelo (T41): só uma que ele ofereça (ou o
+   * "Padrão", `undefined`); guarda-a e confirma ao webview. Devolve
+   * `false` — sem guardar nada — para modelo desconhecido ou variante
+   * não oferecida.
+   */
+  private setEffortVariant(modelID: string, variant: string | undefined): boolean {
+    const id = typeof modelID === "string" ? modelID.trim() : ""
+    if (!id || !this.modelOptions().some((m) => m.modelID === id)) return false
+    const variants = this.variantsForModel(id)
+    const chosen = variant === undefined ? undefined : normalizeVariant(variants, variant)
+    if (variant !== undefined && chosen === undefined) return false
+    this.persistEffort(id, chosen)
+    this.postEffortChangedFor(id)
+    return true
+  }
+
+  /** Escolha da pílula do esforço (`setEffort`): valida e confirma; inválida avisa no chat. */
+  private setEffortFromWebview(modelID: string, variant: string | undefined): void {
+    if (this.setEffortVariant(modelID, variant)) return
+    const variants = this.variantsForModel(typeof modelID === "string" ? modelID.trim() : "")
+    this.post({
+      type: "error",
+      message:
+        variants.length > 0
+          ? `Esforço desconhecido: ${String(variant ?? "")}. Opções: Padrão, ${variants.join(", ")}.`
+          : "Este modelo não tem variantes de esforço.",
+    })
+  }
+
+  /**
+   * `opencodeChat.cycleEffort` (T41): foca o chat e passa à próxima
+   * paragem do ciclo do modelo activo (`Padrão` -> variantes -> `Padrão`),
+   * guardando por modelo e confirmando com `effortChanged`. Sem variantes
+   * nesse modelo, só avisa.
+   */
+  async cycleEffort(): Promise<void> {
+    try {
+      await vscode.commands.executeCommand("opencodeChat.view.focus")
+    } catch (err) {
+      this.output.appendLine(`[chat] focar a vista para ciclar o esforço falhou: ${errorMessage(err)}`)
+    }
+    if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
+    const modelID = this.activeModelID ?? this.modelOptions()[0].modelID
+    const variants = this.variantsForModel(modelID)
+    if (variants.length === 0) {
+      void vscode.window.showInformationMessage("Este modelo não tem variantes de esforço.")
+      return
+    }
+    const next = cycleVariant(variants, this.variantForModel(modelID))
+    this.persistEffort(modelID, next)
+    this.postEffortChangedFor(modelID)
+  }
+
+  /** Esforço de um modelo para o webview (T41): variantes oferecidas e a escolhida (restaurada). */
+  private postEffortChangedFor(modelID: string): void {
+    const variants = this.variantsForModel(modelID)
+    const variant = resolveVariantForModel(this.effortByModel, modelID, variants)
+    this.post({
+      type: "effortChanged",
+      modelID,
+      variants,
+      ...(variant ? { variant } : {}),
+    })
   }
 
   private initMessage(): ToWebview {
@@ -1458,8 +1600,9 @@ export class ChatViewProvider
           for (const part of h.parts) {
             this.usage.addPart(part)
             // Diff inline (T37): completa o diff pela reserva do working
-            // set quando o metadata não o traz.
-            const enriched = this.enrichToolPart(part)
+            // set quando o metadata não o traz. Nos `step-finish`, carimba
+            // a variante que essa mensagem do assistente usou (T41).
+            const enriched = this.enrichStepFinish(this.enrichToolPart(part), h.variant)
             this.rememberDiffBackfill(enriched)
             // Histórico reposto (T38, revisão): idem ao vivo — o metadata
             // volta a alimentar as decorações do editor sem working set.
@@ -1620,6 +1763,17 @@ export class ChatViewProvider
     if (!change) return part
     const diff = fileDiffFromFileChange(change)
     return diff ? { ...part, diff } : part
+  }
+
+  /**
+   * Carimba a variante do prompt nos `step-finish` (T41): ao vivo é a da
+   * volta em curso (`liveTurnVariant`), no histórico reposto a que a bridge
+   * leu da mensagem do assistente (`h.variant`). Sem ela, a part vai como
+   * veio — a linha de total do turno simplesmente não a mostra.
+   */
+  private enrichStepFinish(part: UiPart, variant: string | undefined): UiPart {
+    if (part.type !== "step-finish" || part.variant || !variant) return part
+    return { ...part, variant }
   }
 
   /** Guarda (ou limpa) a espera de reserva do diff inline desta part (T37). */
@@ -1814,6 +1968,8 @@ export class ChatViewProvider
               this.logMissingConfiguredModels()
               this.syncActiveModelWithList()
               this.postModels()
+              // Com o catálogo vêm as variantes (T41): repõe o esforço do activo.
+              this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
             }
             return catalog
           },
@@ -1971,6 +2127,8 @@ export class ChatViewProvider
       // com a sua primeira mensagem (histórico reposto ou envio ao vivo).
       this.sessionStartedAt = undefined
       this.postSessionTime()
+      // A variante ao vivo era da sessão anterior (T41): cai com ela.
+      this.liveTurnVariant = undefined
     }
     this.sessionID = sid
     this.pending.setSession(sid)
@@ -2070,12 +2228,17 @@ export class ChatViewProvider
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
       const items = [...this.chips.values()]
       const parts: PromptPart[] = [...items.map((i) => i.part), { type: "text", text }]
+      // Esforço do modelo do envio, resolvido já (T41): se a mensagem ficar
+      // em fila (T18), leva a variante captada aqui, não a do modelo activo
+      // quando ela for entregue.
+      const sendVariant = this.variantForModel(modelID)
       const entry: QueuedSend = {
         id: randomUUID(),
         sessionID: sid,
         text,
         modelID,
         agent,
+        ...(sendVariant ? { variant: sendVariant } : {}),
         chips: items.map((i) => i.chip),
         parts,
       }
@@ -2151,14 +2314,19 @@ export class ChatViewProvider
     // A resposta que vem é deste modelo: é contra o limite dele que o
     // cabeçalho (T15) mede os tokens do próximo `step-finish`.
     this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
+    // Variante desta volta (T41): carimba os `step-finish` que chegarem ao
+    // vivo, para a linha de total do turno a mostrar (T36).
+    this.liveTurnVariant = entry.variant
     try {
       await bridge.prompt(sid, {
         parts: entry.parts,
         providerID: parsed.providerID,
         modelID: parsed.modelID,
         agent: entry.agent,
+        ...(entry.variant ? { variant: entry.variant } : {}),
       })
     } catch (err) {
+      this.liveTurnVariant = undefined
       this.pendingUserMessages.discard(tempID)
       if (inlineWaitID !== undefined) this.inlineDiff.cancel(inlineWaitID)
       this.busy = false
@@ -2234,6 +2402,9 @@ export class ChatViewProvider
         // `/tools` (T39): local, como `/model` — lista as ferramentas do
         // modelo activo no chat e nunca é enviado ao servidor como prompt.
         return this.showTools(modelID, agent)
+      case "effort":
+        // `/effort` (T41): local — mostra/escolhe/limpa o esforço do modelo.
+        return this.effortSlash(parsed.args, modelID)
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
     }
@@ -2261,6 +2432,53 @@ export class ChatViewProvider
       this.setActiveModel(pick.modelID)
       this.post({ type: "modelChanged", modelID: pick.modelID })
     }
+  }
+
+  /**
+   * `/effort` (T41): local, como `/model`. Sem argumentos abre um QuickPick
+   * com `Padrão` e as variantes do modelo do input; com argumento fixa essa
+   * variante (`/effort high`) ou volta ao `Padrão` (`/effort default`). A
+   * análise é pura (`parseEffortArg` em `core/effort.ts`); aqui só se
+   * aplica, guarda por modelo e confirma com `effortChanged`.
+   */
+  private async effortSlash(args: string, modelID: string): Promise<void> {
+    // Com ligação mas sem catálogo ainda, espera a leitura em curso (a mesma).
+    if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
+    const options = this.modelOptions()
+    const wanted = typeof modelID === "string" ? modelID.trim() : ""
+    const target =
+      wanted && options.some((m) => m.modelID === wanted) ? wanted : (this.activeModelID ?? options[0].modelID)
+    const variants = this.variantsForModel(target)
+    const parsed = parseEffortArg(args, variants)
+    if (parsed.kind === "show") {
+      if (variants.length === 0) {
+        this.post({ type: "error", message: "Este modelo não tem variantes de esforço." })
+        return
+      }
+      const current = this.variantForModel(target)
+      const pick = await vscode.window.showQuickPick(
+        [
+          {
+            label: "Padrão",
+            description: current === undefined ? "actual" : undefined,
+            variant: undefined as string | undefined,
+          },
+          ...variants.map((v) => ({
+            label: v,
+            description: v === current ? "actual" : undefined,
+            variant: v as string | undefined,
+          })),
+        ],
+        { title: "Esforço", placeHolder: "Escolhe o esforço do modelo" },
+      )
+      if (pick) this.setEffortVariant(target, pick.variant)
+      return
+    }
+    if (parsed.kind === "invalid") {
+      this.post({ type: "error", message: parsed.message })
+      return
+    }
+    this.setEffortVariant(target, parsed.kind === "clear" ? undefined : parsed.variant)
   }
 
   /**
@@ -2471,17 +2689,24 @@ export class ChatViewProvider
         this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
         this.busy = true
         this.post({ type: "status", state: "busy" })
+        // Um comando do projeto também cria um prompt (T41): leva o esforço
+        // guardado do modelo e carimba-o nos `step-finish` desta volta.
+        const commandVariant = this.variantForModel(`${parsed.providerID}/${parsed.modelID}`)
+        this.liveTurnVariant = commandVariant
         await bridge.runCommand(sid, {
           command: found.name,
           arguments: args,
           agent,
           model: `${parsed.providerID}/${parsed.modelID}`,
+          ...(commandVariant ? { variant: commandVariant } : {}),
         })
         if (this.bridge === bridge && this.sessionID === sid) await this.resync()
         return
       }
 
       // compact / init: mostram a invocação; a resposta chega por eventos.
+      // Nenhum dos dois envia variante (T41): a volta não carimba esforço.
+      this.liveTurnVariant = undefined
       this.noteFirstUserMessage()
       this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
       this.busy = true
@@ -3522,6 +3747,8 @@ export class ChatViewProvider
     // neste mesmo `idle`, mesmo que o dreno já tenha entregue outra.
     if (ev.kind === "status" && ev.state === "idle") {
       this.inlineDiff.onIdle(ev.sessionID)
+      // A volta acabou (T41): a variante ao vivo só vale até aqui.
+      this.liveTurnVariant = undefined
       void this.drainQueue()
     }
   }
@@ -3545,7 +3772,8 @@ export class ChatViewProvider
         // Diff inline (T37): completa o diff pela reserva do working set
         // quando o metadata não o traz; sem reserva conhecida, a part
         // fica à espera e é reenviada quando o `session.diff` chegar.
-        const enriched = this.enrichToolPart(ev.part)
+        // Nos `step-finish`, carimba a variante da volta ao vivo (T41).
+        const enriched = this.enrichStepFinish(this.enrichToolPart(ev.part), this.liveTurnVariant)
         this.rememberDiffBackfill(enriched)
         // Editor sem git (T38, revisão): o diff do metadata guarda-se para
         // as decorações mesmo sem entrada no working set.

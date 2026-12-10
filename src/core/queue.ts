@@ -26,10 +26,10 @@ export type QueuedPromptPart =
 
 /**
  * Uma mensagem em fila, já com tudo o que o envio precisa: texto, modelo,
- * agente e a fotografia dos chips/parts no momento em que entrou na fila
- * (os chips actuais do input podem mudar enquanto ela espera). Só
- * `id`/`text`/`chips` vão para o webview (`toQueuedMessage`); o resto fica
- * na extensão.
+ * agente, variante de esforço (T41) e a fotografia dos chips/parts no
+ * momento em que entrou na fila (os chips actuais do input podem mudar
+ * enquanto ela espera). Só `id`/`text`/`chips` vão para o webview
+ * (`toQueuedMessage`); o resto fica na extensão.
  */
 export interface QueuedSend {
   id: string
@@ -37,6 +37,13 @@ export interface QueuedSend {
   text: string
   modelID: string
   agent: AgentName
+  /**
+   * Variante de esforço escolhida para o modelo no momento em que a
+   * mensagem entrou na fila (T41), já validada contra as variantes que o
+   * modelo oferece; ausente é o "Padrão" (prompt sem `variant`). Fica na
+   * extensão, como o modelo: `toQueuedMessage` não o projeta.
+   */
+  variant?: string
   chips: ContextChip[]
   parts: QueuedPromptPart[]
   /**

@@ -86,6 +86,11 @@
         "command": "opencodeChat.previousChange",
         "title": "OpenCode: Alteração anterior",
         "icon": "$(chevron-up)"
+      },
+      {
+        "command": "opencodeChat.cycleEffort",
+        "title": "OpenCode: Alternar esforço",
+        "icon": "$(zap)"
       }
     ],
     "menus": {

@@ -95,10 +95,19 @@
  *      o servidor real não traz `permission` (omissão confirmada: `allow`,
  *      excepto `edit` negada no agente plan). Não envia nenhum prompt
  *      (não custa pedidos ao modelo).
- * Pára no primeiro cenário que falhar. Sem argumentos corre os oito;
+ * Cenário effort (T41): sonda no servidor real a variante de esforço —
+ * lê `config.providers` e escolhe um modelo com `variants` (primeiro um
+ * `gateway/*`, senão um `opencode-go/*`; `OPENCODE_E2E_EFFORT_MODEL`
+ * força um `provider/modelo`), envia um prompt mínimo com `variant`
+ * válida e regista o que as mensagens guardadas dizem dela; depois envia
+ * uma variante inválida de propósito e regista a reacção do servidor.
+ * Regista ainda, do `GET /doc`, se os esquemas de
+ * `POST /session/{id}/message` e de `POST /session/{id}/command`
+ * declaram `variant`. Dois prompts minúsculos, com o agente `plan`.
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os nove;
  * `--permissions` corre só o segundo, `--accept-edits` só o terceiro,
  * `--slash` só o quarto, `--subagents` só o quinto, `--diff` só o sexto,
- * `--commit` só o sétimo, `--tools` só o oitavo.
+ * `--commit` só o sétimo, `--tools` só o oitavo, `--effort` só o nono.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -128,6 +137,7 @@
  * Variáveis opcionais: OPENCODE_BIN (binário), OPENCODE_E2E_PORT (4097),
  * OPENCODE_E2E_MODEL (gateway/muse-ember), OPENCODE_E2E_AGENT (build),
  * OPENCODE_E2E_COMMIT_MODEL (gateway/muse-ember, cenário commit),
+ * OPENCODE_E2E_EFFORT_MODEL (força o modelo do cenário effort),
  * OPENCODE_E2E_TIMEOUT_MS (180000).
  */
 import { execFile, execFileSync, spawn } from "node:child_process"
@@ -492,6 +502,7 @@ async function runScenario(scenario) {
   let diffResults
   // Cenário commit (T25): sessão temporária própria, resultado da geração e da limpeza.
   let commitResults
+  let effortResults // resultados da sonda de effort (T41), para a verificação e o resumo
   // Cenário subagentes (T16): o tracker da extensão, alimentado como na bridge.
   const subagents = new SubagentTracker()
   let taskPartID // part tool `task` da sessão pai, quando aparece
@@ -1306,6 +1317,214 @@ async function runScenario(scenario) {
     return results
   }
 
+  /**
+   * Cenário effort (T41): sonda a `variant` de esforço no servidor real.
+   * Lê `config.providers`, escolhe um modelo com `variants` (`gateway/*`
+   * primeiro, `opencode-go/*` depois; `OPENCODE_E2E_EFFORT_MODEL` força
+   * um), envia um prompt mínimo com a variante válida e regista o que as
+   * mensagens guardadas dizem dela; depois, com uma variante inválida de
+   * propósito, regista como o servidor reage. Regista ainda os esquemas
+   * do `GET /doc`. Os erros dos passos ficam nos resultados (a verificação
+   * falha com eles), para a sonda deixar sempre o observado no log.
+   */
+  async function runEffortSteps() {
+    const results = {}
+    const INVALID = "variante-invalida-t41"
+
+    // Sonda ao /doc: os esquemas de message/command declaram `variant`?
+    try {
+      const res = await fetch(`${baseUrl}/doc`, { headers: { Authorization: auth } })
+      results.docStatus = res.status
+      const doc = await res.json()
+      const resolveSchema = (schema) => {
+        let s = schema
+        for (let i = 0; i < 5 && s && typeof s === "object" && typeof s.$ref === "string"; i++) {
+          s = doc.components?.schemas?.[s.$ref.split("/").pop()]
+        }
+        return s && typeof s === "object" ? s : undefined
+      }
+      const propsOf = (keys) => {
+        for (const key of keys) {
+          const op = doc.paths?.[key]?.post
+          const schema = resolveSchema(op?.requestBody?.content?.["application/json"]?.schema)
+          if (schema?.properties) return Object.keys(schema.properties)
+        }
+        return undefined
+      }
+      results.docMessageProps = propsOf(["/session/{sessionID}/message", "/session/{id}/message"])
+      results.docCommandProps = propsOf(["/session/{sessionID}/command", "/session/{id}/command"])
+      results.docMessageVariant = results.docMessageProps ? results.docMessageProps.includes("variant") : undefined
+      results.docCommandVariant = results.docCommandProps ? results.docCommandProps.includes("variant") : undefined
+    } catch (err) {
+      results.docError = errText(err)
+    }
+    log(
+      `effort: /doc ${results.docStatus ?? "(sem resposta)"}` +
+        (results.docError
+          ? ` falhou (${results.docError})`
+          : `; message declara variant=${String(results.docMessageVariant)} (${(results.docMessageProps ?? []).join(", ")}), command declara variant=${String(results.docCommandVariant)} (${(results.docCommandProps ?? []).join(", ")})`),
+    )
+
+    // Candidatos: modelos com variantes em config.providers.
+    const provRes = await client.config.providers({ query })
+    results.providersError = provRes.error ? errText(provRes.error) : undefined
+    const providersRaw =
+      !provRes.error && provRes.data
+        ? Array.isArray(provRes.data.providers)
+          ? provRes.data.providers
+          : Array.isArray(provRes.data)
+            ? provRes.data
+            : []
+        : []
+    const candidates = []
+    for (const provider of providersRaw) {
+      if (!provider || typeof provider !== "object") continue
+      const pid = typeof provider.id === "string" ? provider.id : undefined
+      const entries = Array.isArray(provider.models)
+        ? provider.models.map((m) => [m && typeof m === "object" ? m.id : undefined, m])
+        : provider.models && typeof provider.models === "object"
+          ? Object.entries(provider.models)
+          : []
+      for (const [mid, model] of entries) {
+        const v = model && typeof model === "object" ? model.variants : undefined
+        const variants =
+          v && typeof v === "object" && !Array.isArray(v) ? Object.keys(v).filter((k) => k.trim()) : []
+        if (variants.length && pid && typeof mid === "string" && mid) {
+          candidates.push({ providerID: pid, modelID: mid, variants })
+        }
+      }
+    }
+    results.candidates = candidates.map((c) => `${c.providerID}/${c.modelID}: ${c.variants.join(",")}`)
+    log(
+      `effort: config.providers com ${candidates.length} modelo(s) com variantes: ${results.candidates.join("; ") || "(nenhum)"}`,
+    )
+    if (results.providersError) log(`effort: config.providers falhou: ${results.providersError}`)
+
+    const forced = (process.env.OPENCODE_E2E_EFFORT_MODEL || "").trim()
+    let candidate
+    if (forced) {
+      const fp = parseModelID(forced, "opencode-go")
+      candidate = candidates.find((c) => c.providerID === fp.providerID && c.modelID === fp.modelID)
+      if (!candidate) log(`effort: modelo forçado ${forced} sem variantes em config.providers`)
+    }
+    candidate ??=
+      candidates.find((c) => c.providerID === "gateway") ??
+      candidates.find((c) => c.providerID === "opencode-go") ??
+      candidates[0]
+    if (!candidate) {
+      results.candidate = undefined
+      return results
+    }
+    results.candidate = `${candidate.providerID}/${candidate.modelID}`
+    results.variants = candidate.variants
+    results.chosenVariant = candidate.variants.includes("high") ? "high" : candidate.variants[0]
+    const model = { providerID: candidate.providerID, modelID: candidate.modelID }
+    log(`effort: modelo escolhido ${results.candidate}; variante válida: ${results.chosenVariant}`)
+
+    // Prompt válido: um pedido mínimo ao agente plan, com a variante.
+    const idleValid = armIdle()
+    try {
+      const sent = await client.session.prompt({
+        path: { id: sessionID },
+        query,
+        body: {
+          model,
+          agent: "plan",
+          variant: results.chosenVariant,
+          parts: [{ type: "text", text: "Responde apenas: ok. Não uses ferramentas." }],
+        },
+      })
+      if (sent.error) results.validSendError = errText(sent.error)
+      else {
+        try {
+          await waitSettled(idleValid, "effort (prompt válido)")
+        } catch (err) {
+          results.validSendError = `sem idle depois do prompt: ${errText(err)}`
+        }
+      }
+    } catch (err) {
+      results.validSendError = errText(err)
+    }
+    if (results.validSendError) log(`effort: prompt válido falhou: ${results.validSendError}`)
+
+    // O que as mensagens guardadas dizem da variante.
+    try {
+      const msgs = await client.session.messages({ path: { id: sessionID }, query })
+      const list = !msgs.error && Array.isArray(msgs.data) ? msgs.data : []
+      const pick = (info) => {
+        const out = {}
+        for (const k of ["variant", "reasoningEffort", "effort"]) {
+          if (info && typeof info === "object" && info[k] !== undefined) out[k] = info[k]
+        }
+        return out
+      }
+      let lastUser
+      let lastAssistant
+      for (const m of list) {
+        if (m?.info?.role === "user") lastUser = m
+        if (m?.info?.role === "assistant") lastAssistant = m
+      }
+      results.userInfoVariant = pick(lastUser?.info)
+      results.assistantInfoVariant = pick(lastAssistant?.info)
+      results.userInfoKeys =
+        lastUser?.info && typeof lastUser.info === "object" ? Object.keys(lastUser.info) : []
+      results.assistantInfoKeys =
+        lastAssistant?.info && typeof lastAssistant.info === "object" ? Object.keys(lastAssistant.info) : []
+      const stepKeys = new Set()
+      for (const p of lastAssistant?.parts ?? []) {
+        if (p?.type === "step-finish") for (const k of Object.keys(p)) stepKeys.add(k)
+      }
+      results.stepFinishKeys = [...stepKeys]
+      results.validAssistantText = (lastAssistant?.parts ?? [])
+        .filter((p) => p?.type === "text" && typeof p.text === "string")
+        .map((p) => p.text)
+        .join("")
+      log(`effort: depois do válido — texto do assistente: ${truncate(results.validAssistantText ?? "", 120)}`)
+      log(
+        `effort: info do utilizador (chaves ${results.userInfoKeys.join(", ")}): ${truncate(safeJson(results.userInfoVariant), 200)}; info do assistente (chaves ${results.assistantInfoKeys.join(", ")}): ${truncate(safeJson(results.assistantInfoVariant), 200)}; chaves dos step-finish: ${results.stepFinishKeys.join(", ") || "(nenhuma)"}`,
+      )
+    } catch (err) {
+      results.messagesError = errText(err)
+      log(`effort: session.messages falhou: ${results.messagesError}`)
+    }
+
+    // Prompt inválido, de propósito: regista-se a reacção sem deixar o erro
+    // envenenar a verificação — o handler põe o session.error/info.error em
+    // `eventError` e chama `fail()` (idleFailure), por isso limpa-se antes
+    // de armar a espera e outra vez no fim, já com o desfecho registado.
+    eventError = undefined
+    idleFailure = undefined
+    const idleInvalid = armIdle()
+    try {
+      const sent = await client.session.prompt({
+        path: { id: sessionID },
+        query,
+        body: {
+          model,
+          agent: "plan",
+          variant: INVALID,
+          parts: [{ type: "text", text: "Responde apenas: ok. Não uses ferramentas." }],
+        },
+      })
+      results.invalidOutcome = sent.error
+        ? `erro síncrono: ${errText(sent.error)}`
+        : "aceite sem erro síncrono"
+      try {
+        await waitSettled(idleInvalid, "effort (prompt inválido)", 60_000)
+        results.invalidOutcome += "; a sessão chegou a idle"
+      } catch (err) {
+        results.invalidOutcome += `; sem idle: ${errText(err)}`
+      }
+    } catch (err) {
+      results.invalidOutcome = `exceção: ${errText(err)}`
+    }
+    log(`effort: variante inválida (${INVALID}): ${results.invalidOutcome}`)
+    await sleep(2000) // dar tempo ao session.error de chegar antes de limpar
+    eventError = undefined
+    idleFailure = undefined
+    return results
+  }
+
   try {
     const created = await client.session.create({ body: { title: scenario.title }, query })
     if (created.error || !created.data) {
@@ -1321,6 +1540,8 @@ async function runScenario(scenario) {
       toolsResults = await runToolsSteps(providerID, modelID)
     } else if (scenario.commit) {
       commitResults = await runCommitSteps()
+    } else if (scenario.effort) {
+      effortResults = await runEffortSteps()
     } else {
       const promptText = scenario.diff
         ? DIFF_PROMPT
@@ -1681,7 +1902,7 @@ async function runScenario(scenario) {
         )
       }
     }
-  } else if (!scenario.subagents && !scenario.diff && !scenario.commit) {
+  } else if (!scenario.subagents && !scenario.diff && !scenario.commit && !scenario.effort) {
     const helloPath = path.join(workDir, "hello.txt")
     if (!fs.existsSync(helloPath)) {
       problems.push(`hello.txt não existe em ${workDir}`)
@@ -1820,6 +2041,25 @@ async function runScenario(scenario) {
       }
     }
   }
+  if (scenario.effort) {
+    if (!effortResults) {
+      problems.push("effort: sem resultados (a sonda de variantes não correu)")
+    } else {
+      if (!effortResults.candidate) {
+        problems.push(
+          `effort: nenhum modelo com variantes em config.providers (gateway/* nem opencode-go/*) — sem candidato para sondar${effortResults.providersError ? `; config.providers falhou: ${effortResults.providersError}` : ""}`,
+        )
+      }
+      if (effortResults.validSendError) {
+        problems.push(
+          `effort: prompt com variant "${effortResults.chosenVariant}" para ${effortResults.candidate} recusado: ${effortResults.validSendError}`,
+        )
+      }
+      if (effortResults.candidate && !effortResults.validAssistantText?.trim()) {
+        problems.push("effort: sem texto do assistente depois do prompt com variant válida")
+      }
+    }
+  }
   if (!scenario.slash && scenario.requirePermission) {
     if (permissionAsked.size === 0) {
       problems.push(
@@ -1903,6 +2143,17 @@ async function runScenario(scenario) {
     log(
       `commit: sessão temporária ${r.tempSessionID} apagada (ainda na lista: ${r.stillListed}; session.get depois: ${r.getAfterDelete}); tools durante a geração: ${r.toolParts?.join(", ") || "(nenhuma)"}; README igual ao em stage: ${r.fileUnchanged}`,
     )
+  } else if (scenario.effort) {
+    const r = effortResults ?? {}
+    log(
+      `effort: /doc message variant=${String(r.docMessageVariant)}, command variant=${String(r.docCommandVariant)}${r.docError ? ` (/doc falhou: ${r.docError})` : ""}`,
+    )
+    log(
+      `effort: modelo ${r.candidate ?? "(nenhum com variantes)"} (variantes: ${r.variants?.join(", ") || "?"}; escolhida: ${r.chosenVariant ?? "?"}); assistente: ${truncate(r.validAssistantText ?? "", 120)}`,
+    )
+    log(
+      `effort: variante nas mensagens guardadas — utilizador ${truncate(safeJson(r.userInfoVariant ?? {}), 200)}, assistente ${truncate(safeJson(r.assistantInfoVariant ?? {}), 200)}; inválida: ${r.invalidOutcome ?? "?"}`,
+    )
   } else {
     log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
     log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
@@ -1952,6 +2203,7 @@ const SCENARIOS = [
   { name: "diff (T20)", title: "e2e diff (T20)", diff: true },
   { name: "commit (T25)", title: "e2e commit (T25)", commit: true },
   { name: "tools (T39)", title: "e2e tools (T39)", tools: true },
+  { name: "effort (T41)", title: "e2e effort (T41)", effort: true },
 ]
 
 try {
@@ -1964,11 +2216,12 @@ try {
       a !== "--subagents" &&
       a !== "--diff" &&
       a !== "--commit" &&
-      a !== "--tools",
+      a !== "--tools" &&
+      a !== "--effort",
   )
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit] [--tools]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit] [--tools] [--effort]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
@@ -1978,8 +2231,16 @@ try {
   const onlyDiff = args.includes("--diff")
   const onlyCommit = args.includes("--commit")
   const onlyTools = args.includes("--tools")
+  const onlyEffort = args.includes("--effort")
   const scenarios =
-    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents || onlyDiff || onlyCommit || onlyTools
+    onlyPermissions ||
+    onlyAcceptEdits ||
+    onlySlash ||
+    onlySubagents ||
+    onlyDiff ||
+    onlyCommit ||
+    onlyTools ||
+    onlyEffort
       ? SCENARIOS.filter(
           (s) =>
             (onlyPermissions && s.requirePermission) ||
@@ -1988,7 +2249,8 @@ try {
             (onlySubagents && s.subagents) ||
             (onlyDiff && s.diff) ||
             (onlyCommit && s.commit) ||
-            (onlyTools && s.tools),
+            (onlyTools && s.tools) ||
+            (onlyEffort && s.effort),
         )
       : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)

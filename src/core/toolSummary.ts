@@ -51,6 +51,8 @@ export interface ToolLineOptions {
 export interface StepFinishLikePart {
   id?: unknown
   type?: unknown
+  /** Variante de esforço da volta (T41), quando a bridge a anexa à part. */
+  variant?: unknown
   cost?: unknown
   tokens?: {
     input?: unknown
@@ -647,9 +649,14 @@ export function sumStepFinishParts(parts: readonly StepFinishLikePart[]): TurnTo
 /**
  * Linha discreta de custo no fim de cada turno, ao estilo do exemplo
  * (`in 28,6k · out 167 · $0,00`): só `in`/`out`/custo, e só quando há algum
- * total para mostrar (cache e reasoning vivem no detalhe por passo).
+ * total para mostrar (cache e reasoning vivem no detalhe por passo). Com
+ * a variante de esforço usada na volta (T41, `variant` das parts
+ * `step-finish`), ela fecha a linha: `… · $0,00 · high`.
  */
-export function formatTurnTotal(totals: Partial<TurnTotals> | null | undefined): string {
+export function formatTurnTotal(
+  totals: Partial<TurnTotals> | null | undefined,
+  variant?: unknown,
+): string {
   if (!totals || typeof totals !== "object") return ""
   const input = countField(totals.input)
   const output = countField(totals.output)
@@ -659,6 +666,8 @@ export function formatTurnTotal(totals: Partial<TurnTotals> | null | undefined):
   if (input > 0) bits.push("in " + formatCompactTokens(input))
   if (output > 0) bits.push("out " + formatCompactTokens(output))
   bits.push(formatTurnCost(cost))
+  const name = typeof variant === "string" ? variant.trim().replace(/\s+/g, " ") : ""
+  if (name) bits.push(name)
   return bits.join(" · ")
 }
 

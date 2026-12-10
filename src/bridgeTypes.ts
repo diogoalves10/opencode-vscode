@@ -38,6 +38,14 @@ export interface PromptArgs {
   providerID: string
   modelID: string
   agent: AgentName
+  /**
+   * Variante de esforço (T41) a enviar de topo no prompt, só quando há
+   * uma escolhida para o modelo (validada contra as que ele oferece).
+   * O servidor real aceita-a (OpenAPI `GET /doc`), mas o tipo
+   * `SessionPromptData` do SDK v1 não a declara: a bridge passa-a com um
+   * cast estreito e documentado, sem mudar para o SDK v2.
+   */
+  variant?: string
 }
 
 /** Argumentos de um comando do projeto (`session.command` do SDK v1). */
@@ -47,6 +55,12 @@ export interface CommandArgs {
   agent?: AgentName
   /** `"provider/modelo"`, como o campo `model` do SDK v1. */
   model?: string
+  /**
+   * Variante de esforço (T41) de topo, como em `PromptArgs`: só quando
+   * há uma escolhida para o modelo do comando. O tipo do SDK v1 não a
+   * declara; a bridge usa o mesmo cast estreito do prompt.
+   */
+  variant?: string
 }
 
 /** Eventos do servidor, já filtrados e convertidos para o formato da UI. */
@@ -197,7 +211,13 @@ export interface IOpencodeBridge extends vscode.Disposable {
           /** `time.created` (epoch ms) da mensagem, para a pílula de tempo da sessão (T35) quando existe. */
           createdAt?: number
         }
-      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+      /**
+       * `variant` é a variante de esforço guardada pelo servidor na
+       * `info` da mensagem, quando a traz (T41; o tipo do SDK v1 não a
+       * declara — leitura tolerante em `core/effort.ts`): alimenta a
+       * linha de total do turno (`… · high`) ao repor o histórico.
+       */
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string }
     >
   >
 }
