@@ -99,6 +99,11 @@
         "icon": "$(list-tree)"
       },
       {
+        "command": "opencodeChat.buildGraph",
+        "title": "OpenCode: Gerar grafo do projeto",
+        "icon": "$(graph)"
+      },
+      {
         "command": "opencodeChat.openInEditor",
         "title": "OpenCode: Abrir chat num separador",
         "icon": "$(open-preview)"
@@ -282,6 +287,16 @@
           "type": "string",
           "default": "~\\Desktop\\dev\\agent-traces",
           "description": "Pasta do projeto agent-traces (servidor em src/server/main.ts), para o botão Agentes arrancar/parar o servidor se ele não estiver de pé."
+        },
+        "opencodeChat.graph.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Grafo do projeto (graphify): quando o workspace já tem graphify-out/graph.json, o servidor OpenCode arranca com o servidor MCP local 'graphify' sobre esse ficheiro (as tools graphify_* ficam disponíveis ao agente; as de PRs ficam desactivadas). Sem grafo, nada muda. Desligar isto remove o MCP mesmo havendo grafo."
+        },
+        "opencodeChat.graph.graphifyPath": {
+          "type": "string",
+          "default": "~\\.graphify\\venv\\Scripts\\graphify.exe",
+          "description": "Caminho do executável do graphify (venv própria). Vazio (\"\") = procurar \"graphify\" no PATH. O servidor MCP usado é o graphify-mcp.exe ao lado deste executável."
         }
       }
     }

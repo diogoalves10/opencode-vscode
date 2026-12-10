@@ -467,6 +467,10 @@ pre.err { color: var(--vscode-errorForeground); }
 .composer-model-name { flex-shrink: 0; max-width: 12ch; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-effort-label { flex: none; white-space: nowrap; }
 .composer-mode-icon { flex: none; flex-shrink: 0; font-weight: 700; }
+/* pílula do grafo (T45): logo a seguir à do esforço; nunca trunca a idade */
+.composer-graph-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
+.composer-graph-pill { flex: none; flex-shrink: 0; max-width: none; }
+.composer-graph-label { flex: none; white-space: nowrap; }
 .composer-mode-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* lista de subagentes aberta pela pílula, colada por cima da barra */
 .composer-agents {

@@ -138,7 +138,8 @@
  * OPENCODE_E2E_MODEL (gateway/muse-ember), OPENCODE_E2E_AGENT (build),
  * OPENCODE_E2E_COMMIT_MODEL (gateway/muse-ember, cenário commit),
  * OPENCODE_E2E_EFFORT_MODEL (força o modelo do cenário effort),
- * OPENCODE_E2E_TIMEOUT_MS (180000).
+ * OPENCODE_E2E_GRAPHIFY (caminho do graphify.exe do cenário graph;
+ * predefinido: a venv em ~/.graphify/venv), OPENCODE_E2E_TIMEOUT_MS (180000).
  */
 import { execFile, execFileSync, spawn } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
@@ -188,6 +189,14 @@ import {
   toServerMessageID,
 } from "../../src/core/slash.ts"
 import { buildToolsList, toolsListHeader } from "../../src/core/toolsList.ts"
+import {
+  graphClusterArgs,
+  graphEnv,
+  graphExtractArgs,
+  graphJsonPath,
+  graphMcpConfig,
+  graphifyMcpExe,
+} from "../../src/core/graph.ts"
 
 const HOST = "127.0.0.1"
 const PORT = Number(process.env.OPENCODE_E2E_PORT || 4097)
@@ -208,6 +217,10 @@ const DIFF_PROMPT =
 const SUBAGENTS_PROMPT =
   "Usa obrigatoriamente a ferramenta task para delegar num subagente (subagent_type general) a tarefa de ler o ficheiro README.md da pasta atual com a ferramenta read e dizer o título que lá está escrito. Não cries nenhum ficheiro."
 const BINARY = process.env.OPENCODE_BIN || "opencode"
+// T45: o graphify da venv própria (o mesmo caminho predefinido da extensão).
+const GRAPHIFY =
+  process.env.OPENCODE_E2E_GRAPHIFY ||
+  path.join(os.homedir(), ".graphify", "venv", "Scripts", process.platform === "win32" ? "graphify.exe" : "graphify")
 // Confirmado no SDK 1.19.6: `OPENCODE_CONFIG_CONTENT` é a config em JSON que
 // `dist/server.js` passa por env ao `opencode serve`, e `permission.edit`/
 // `permission.bash` aceitam "ask" (tipo `Config` em `types.gen.d.ts`).
@@ -261,6 +274,13 @@ const workRoot = path.join(os.tmpdir(), "opencode-vscode-e2e")
 
 function log(msg) {
   console.log(`[e2e] ${msg}`)
+}
+
+/** A resposta do modelo diz o número `count` (como palavra isolada)? (cenário graph, T45) */
+function resultsHasCount(text, count) {
+  if (typeof count !== "number" || !Number.isFinite(count)) return false
+  const escaped = String(count).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(?<![0-9])${escaped}(?![0-9])`).test(String(text ?? ""))
 }
 
 function sleep(ms) {
@@ -459,6 +479,10 @@ let currentAbort
 
 async function runScenario(scenario) {
   log(`=== cenário ${scenario.name} ===`)
+  // O cenário graph (T45) não cria o hello.txt do cenário base: a sua
+  // verificação é a sonda do grafo, não o ficheiro. Fica fora das
+  // verificações genéricas de fim (hello.txt / parts tool).
+  const skipGenericChecks = scenario.graph === true
   const workDir = prepareWorkDir()
   if (scenario.diff || scenario.commit) {
     // A pasta de trabalho está fora de qualquer repositório (T06c), mas o
@@ -485,7 +509,60 @@ async function runScenario(scenario) {
       log(`commit: alteração em stage (${COMMIT_STAGED_LINE})`)
     }
   }
-  const { proc, baseUrl, auth } = await startServer(workDir, scenario.configContent)
+  if (scenario.graph) {
+    // Grafo real na pasta de trabalho temporária (T45), exactamente como
+    // a extensão o gera: dois ficheiros de código importados + a fixture,
+    // extract --code-only + cluster-only com GRAPHIFY_BACKEND=none. O
+    // servidor arranca depois, já com o graph.json presente.
+    fs.writeFileSync(
+      path.join(workDir, "a.ts"),
+      "export function foo(x: number): number { return x + 1 }\n",
+      "utf8",
+    )
+    fs.writeFileSync(
+      path.join(workDir, "b.ts"),
+      'import { foo } from "./a"\nexport const y = foo(2)\n',
+      "utf8",
+    )
+    const runGraphify = (args, label) => {
+      log(`graph: a correr ${GRAPHIFY} ${args.join(" ")} (cwd: ${workDir})`)
+      try {
+        execFileSync(GRAPHIFY, args, {
+          cwd: workDir,
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 180_000,
+          env: graphEnv(process.env),
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+      } catch (err) {
+        const tail = String(err.stderr || err.stdout || "").trim().split(/\r?\n/).filter(Boolean).pop() || ""
+        throw new Error(
+          `graph: ${label} falhou (código ${err.status ?? "?"}${err.code === "ENOENT" ? ", executável em falta" : ""}): ${tail}`,
+        )
+      }
+    }
+    runGraphify(graphExtractArgs(workDir), "extract")
+    runGraphify(graphClusterArgs(workDir), "cluster-only")
+    if (!fs.existsSync(graphJsonPath(workDir))) {
+      throw new Error(`graph: extract/cluster-only não escreveram ${graphJsonPath(workDir)}`)
+    }
+    log(`graph: grafo construído em ${graphJsonPath(workDir)}`)
+  }
+  const configContent = scenario.configContent
+    ? scenario.configContent
+    : scenario.graph
+      ? JSON.stringify(
+          graphMcpConfig({
+            workspace: workDir,
+            hasGraph: fs.existsSync(graphJsonPath(workDir)),
+            enabled: true,
+            graphifyPath: GRAPHIFY,
+          }),
+        )
+      : undefined
+  if (scenario.graph) log(`graph: OPENCODE_CONFIG_CONTENT=${configContent}`)
+  const { proc, baseUrl, auth } = await startServer(workDir, configContent)
   currentProc = proc
 
   const client = createOpencodeClient({ baseUrl, headers: { Authorization: auth } })
@@ -503,6 +580,7 @@ async function runScenario(scenario) {
   // Cenário commit (T25): sessão temporária própria, resultado da geração e da limpeza.
   let commitResults
   let effortResults // resultados da sonda de effort (T41), para a verificação e o resumo
+  let graphResults // resultados do cenário graph (T45), para a verificação e o resumo
   // Cenário subagentes (T16): o tracker da extensão, alimentado como na bridge.
   const subagents = new SubagentTracker()
   let taskPartID // part tool `task` da sessão pai, quando aparece
@@ -1525,6 +1603,141 @@ async function runScenario(scenario) {
     return results
   }
 
+  // Cenário graph (T45): o grafo já foi construído na pasta de trabalho
+  // (runScenario) e o servidor arrancou com o MCP; aqui só se pergunta
+  // ao modelo o que é que ele vê e se a ferramenta responde. O prompt
+  // principal usa promptAsync + idle como os outros cenários; a
+  // enumeração é um segundo prompt síncrono (sem idle armado).
+  async function runGraphSteps(providerID, modelID) {
+    const results = {}
+    const graphPath = graphJsonPath(workDir)
+    try {
+      const graph = JSON.parse(fs.readFileSync(graphPath, "utf8"))
+      results.nodes = Array.isArray(graph.nodes) ? graph.nodes.length : 0
+      results.edges = Array.isArray(graph.links) ? graph.links.length : 0
+    } catch (err) {
+      results.graphReadError = errText(err)
+    }
+    log(`graph: graph.json com ${results.nodes ?? "?"} nós e ${results.edges ?? "?"} arestas (${graphPath})`)
+
+    // Estado do MCP (GET /mcp, o mesmo endpoint do SDK v1 Mcp.status).
+    try {
+      const mcpRes = await fetch(`${baseUrl}/mcp?directory=${encodeURIComponent(workDir)}`, { headers: { Authorization: auth } })
+      results.mcpStatusCode = mcpRes.status
+      const mcpBody = await mcpRes.json().catch(() => null)
+      results.mcpStatus = mcpBody?.graphify?.status ?? null
+      results.mcpBody = mcpBody
+    } catch (err) {
+      results.mcpError = errText(err)
+    }
+    log(`graph: GET /mcp -> ${results.mcpStatusCode ?? "?"} (${results.mcpStatus ?? results.mcpError ?? "?"})`)
+
+    const sendSync = async (parts, label) => {
+      const before = (await client.session.messages({ path: { id: sessionID }, query })).data?.length ?? 0
+      const res = await client.session.prompt({
+        path: { id: sessionID },
+        query,
+        body: { model: { providerID, modelID }, agent: AGENT, parts },
+      })
+      if (res.error || !res.data) throw new Error(`graph (${label}): prompt falhou: ${errText(res.error)}`)
+      const text = (res.data.parts ?? [])
+        .filter((p) => p.type === "text")
+        .map((p) => p.text)
+        .join("")
+      const tools = (res.data.parts ?? []).filter((p) => p.type === "tool").map((p) => `${p.tool}(${p.state?.status ?? "?"})`)
+      // O prompt síncrono devolve a volta; o histórico confirma o mesmo.
+      void before
+      return { text, tools, parts: res.data.parts ?? [] }
+    }
+
+    try {
+      const enumerated = await sendSync(
+        [{ type: "text", text: "Lista TODAS as ferramentas que tens disponíveis cujo nome comece por graphify_. Escreve só os nomes exactos, um por linha, sem explicações." }],
+        "enumerar",
+      )
+      results.enumeratedNames = enumerated.text
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/[`*>\-]/g, "").trim())
+        .filter((l) => /^graphify_[a-z_]+$/i.test(l))
+      log(`graph: ferramentas graphify_* enumeradas pelo modelo (${results.enumeratedNames.length}): ${results.enumeratedNames.join(", ") || "(nenhuma)"}`)
+    } catch (err) {
+      results.enumerateError = errText(err)
+      log(`graph: enumeração falhou: ${results.enumerateError}`)
+    }
+
+    try {
+      const idleP = armIdle()
+      const sent = await client.session.promptAsync({
+        path: { id: sessionID },
+        query,
+        body: {
+          model: { providerID, modelID },
+          agent: AGENT,
+          parts: [{ type: "text", text: "Usa a ferramenta graphify_graph_stats para obter as estatísticas do grafo do projeto e responde-me com o número de nós e de arestas que ela devolver. Se não tiveres essa ferramenta, responde só: SEM-FERRAMENTA." }],
+        },
+      })
+      if (sent.error) throw new Error(`graph: enviar graph_stats falhou: ${errText(sent.error)}`)
+      await awaitIdle(idleP, "graph: graph_stats")
+      // O idle pode chegar a meio da volta (narração antes da tool) e o
+      // histórico pode demorar a assentar: espera (até 60 s) até haver,
+      // depois do último user, a tool graphify_graph_stats NO HISTÓRICO
+      // (não pendente) e texto do assistente DEPOIS dela — essa é a
+      // resposta final que diz os números.
+      let hist = await client.session.messages({ path: { id: sessionID }, query })
+      const turnDone = (h) => {
+        const msgs = h.data ?? []
+        let last = -1
+        msgs.forEach((m, i) => {
+          if (m.info.role === "user") last = i
+        })
+        const turn = msgs.slice(last + 1).filter((m) => m.info.role === "assistant")
+        const parts = turn.flatMap((m) => m.parts)
+        const toolAt = parts.findIndex(
+          (p) => p.type === "tool" && p.tool === "graphify_graph_stats" && p.state?.status !== "pending" && p.state?.status !== "running",
+        )
+        if (toolAt < 0) return false
+        return parts
+          .slice(toolAt + 1)
+          .some((p) => p.type === "text" && String(p.text ?? "").trim() !== "")
+      }
+      const turnDeadline = Date.now() + 60_000
+      while (!turnDone(hist) && Date.now() < turnDeadline) {
+        await sleep(700)
+        hist = await client.session.messages({ path: { id: sessionID }, query })
+      }
+      const toolNames = []
+      // A volta do graph_stats é a última mensagem do utilizador em diante:
+      // o histórico inteiro inclui a enumeração anterior (os nomes das
+      // tools), que não é a resposta.
+      const messages = hist.data ?? []
+      let lastUser = -1
+      messages.forEach((m, i) => {
+        if (m.info.role === "user") lastUser = i
+      })
+      let answerText = ""
+      for (const m of messages.slice(lastUser + 1)) {
+        if (m.info.role !== "assistant") continue
+        for (const p of m.parts) {
+          if (p.type === "tool") toolNames.push(p.tool)
+          if (p.type === "text") answerText += p.text
+        }
+      }
+      results.toolNames = toolNames
+      results.answerText = answerText
+      results.turnParts = messages
+        .slice(lastUser + 1)
+        .flatMap((m) => (m.info.role === "assistant" ? m.parts : []))
+        .map((p) => (p.type === "tool" ? `tool:${p.tool}` : p.type))
+      log(`graph: tools usadas na volta: ${toolNames.join(", ") || "(nenhuma visível)"}; partes da volta: ${(results.turnParts ?? []).join(", ") || "?"}; resposta: ${truncate(answerText, 300)}`)
+    } catch (err) {
+      results.callError = errText(err)
+      log(`graph: chamada graph_stats falhou: ${results.callError}`)
+      idleFailure = undefined
+      settleIdle()
+    }
+    return results
+  }
+
   try {
     const created = await client.session.create({ body: { title: scenario.title }, query })
     if (created.error || !created.data) {
@@ -1542,6 +1755,8 @@ async function runScenario(scenario) {
       commitResults = await runCommitSteps()
     } else if (scenario.effort) {
       effortResults = await runEffortSteps()
+    } else if (scenario.graph) {
+      graphResults = await runGraphSteps(providerID, modelID)
     } else {
       const promptText = scenario.diff
         ? DIFF_PROMPT
@@ -1902,7 +2117,7 @@ async function runScenario(scenario) {
         )
       }
     }
-  } else if (!scenario.subagents && !scenario.diff && !scenario.commit && !scenario.effort) {
+  } else if (!scenario.subagents && !scenario.diff && !scenario.commit && !scenario.effort && !skipGenericChecks) {
     const helloPath = path.join(workDir, "hello.txt")
     if (!fs.existsSync(helloPath)) {
       problems.push(`hello.txt não existe em ${workDir}`)
@@ -2060,6 +2275,44 @@ async function runScenario(scenario) {
       }
     }
   }
+  if (scenario.graph) {
+    if (!graphResults) {
+      problems.push("graph: sem resultados (a sonda graphify não correu)")
+    } else {
+      if (graphResults.graphReadError) {
+        problems.push(`graph: não foi possível ler o graph.json construído: ${graphResults.graphReadError}`)
+      }
+      if (graphResults.mcpStatus !== "connected") {
+        problems.push(
+          `graph: GET /mcp devia trazer graphify connected, trouxe ${JSON.stringify(graphResults.mcpBody ?? null)}${graphResults.mcpError ? ` (${graphResults.mcpError})` : ""}`,
+        )
+      }
+      const names = graphResults.enumeratedNames ?? []
+      if (!names.includes("graphify_query_graph")) {
+        problems.push(
+          `graph: o modelo não enumerou graphify_query_graph (só: ${names.join(", ") || "nenhuma"}; erro: ${graphResults.enumerateError ?? "?"})`,
+        )
+      }
+      for (const pr of ["graphify_list_prs", "graphify_get_pr_impact", "graphify_triage_prs"]) {
+        if (names.includes(pr)) {
+          problems.push(`graph: ${pr} devia estar desactivada por tools, mas o modelo enumerou-a`)
+        }
+      }
+      if (graphResults.callError) {
+        problems.push(`graph: chamada graph_stats falhou: ${graphResults.callError}`)
+      }
+      const answer = graphResults.answerText ?? ""
+      if (!graphResults.callError) {
+        const hasNodes = resultsHasCount(answer, graphResults.nodes)
+        const hasEdges = resultsHasCount(answer, graphResults.edges)
+        if (!hasNodes || !hasEdges) {
+          problems.push(
+            `graph: a resposta ao graph_stats devia dizer ${graphResults.nodes} nós e ${graphResults.edges} arestas, disse: ${truncate(answer, 300)}`,
+          )
+        }
+      }
+    }
+  }
   if (!scenario.slash && scenario.requirePermission) {
     if (permissionAsked.size === 0) {
       problems.push(
@@ -2154,6 +2407,16 @@ async function runScenario(scenario) {
     log(
       `effort: variante nas mensagens guardadas — utilizador ${truncate(safeJson(r.userInfoVariant ?? {}), 200)}, assistente ${truncate(safeJson(r.assistantInfoVariant ?? {}), 200)}; inválida: ${r.invalidOutcome ?? "?"}`,
     )
+  } else if (scenario.graph) {
+    const r = graphResults ?? {}
+    log(
+      `graph: GET /mcp ${r.mcpStatusCode ?? "?"} (${r.mcpStatus ?? "?"}); ferramentas enumeradas: ${(r.enumeratedNames ?? []).join(", ") || "(nenhuma)"}`,
+    )
+    log(
+      `graph: graph.json com ${r.nodes ?? "?"} nós / ${r.edges ?? "?"} arestas; tools usadas: ${(r.toolNames ?? []).join(", ") || "(nenhuma visível)"}; resposta: ${truncate(r.answerText ?? "", 200)}`,
+    )
+  } else if (skipGenericChecks) {
+    log(`graph: sem hello.txt (cenário de sonda, sem prompt de ficheiro)`)
   } else {
     log(`hello.txt existe com o texto esperado: ${JSON.stringify(content.trim().slice(0, 200))}`)
     log(`${toolParts.size} part(s) tool observada(s): ${[...new Set(toolParts.values())].join(", ")}`)
@@ -2204,6 +2467,7 @@ const SCENARIOS = [
   { name: "commit (T25)", title: "e2e commit (T25)", commit: true },
   { name: "tools (T39)", title: "e2e tools (T39)", tools: true },
   { name: "effort (T41)", title: "e2e effort (T41)", effort: true },
+  { name: "graph (T45)", title: "e2e graph (T45)", graph: true },
 ]
 
 try {
@@ -2217,11 +2481,12 @@ try {
       a !== "--diff" &&
       a !== "--commit" &&
       a !== "--tools" &&
-      a !== "--effort",
+      a !== "--effort" &&
+      a !== "--graph",
   )
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit] [--tools] [--effort]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit] [--tools] [--effort] [--graph]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
@@ -2232,6 +2497,7 @@ try {
   const onlyCommit = args.includes("--commit")
   const onlyTools = args.includes("--tools")
   const onlyEffort = args.includes("--effort")
+  const onlyGraph = args.includes("--graph")
   const scenarios =
     onlyPermissions ||
     onlyAcceptEdits ||
@@ -2240,7 +2506,8 @@ try {
     onlyDiff ||
     onlyCommit ||
     onlyTools ||
-    onlyEffort
+    onlyEffort ||
+    onlyGraph
       ? SCENARIOS.filter(
           (s) =>
             (onlyPermissions && s.requirePermission) ||
@@ -2250,7 +2517,8 @@ try {
             (onlyDiff && s.diff) ||
             (onlyCommit && s.commit) ||
             (onlyTools && s.tools) ||
-            (onlyEffort && s.effort),
+            (onlyEffort && s.effort) ||
+            (onlyGraph && s.graph),
         )
       : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)

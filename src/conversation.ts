@@ -99,6 +99,7 @@ import {
   type QueuedSend,
 } from "./core/queue"
 import { cleanMaxSessions, sessionListItems, sessionsToPrune } from "./core/sessions"
+import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
 import { TracesServer } from "./traces"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
@@ -1077,6 +1078,49 @@ export class ConversationController implements vscode.Disposable {
   }
 
   /**
+   * Comando `opencodeChat.buildGraph` / clique na pílula do grafo (T45):
+   * sem grafo gera (extract + cluster-only) e reinicia o servidor; com
+   * grafo desactualizado corre o update incremental; com grafo fresco
+   * só confirma a fotografia. Erros em pt-PT vão para o chat desta
+   * conversa e para o canal de saída; a pílula repinta-se no fim.
+   */
+  async buildGraph(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) {
+      void vscode.window.showInformationMessage("Abre uma pasta do projeto primeiro.")
+      return
+    }
+    const workspace = folder.uri.fsPath
+    try {
+      const before = await readGraphSnapshot(workspace)
+      const update = before.status === "stale"
+      if (before.status === "fresh") {
+        this.post({ type: "graphChanged", graph: before.state })
+        return
+      }
+      await this.runtime.graphBuilder.buildOrUpdate(workspace, {
+        update,
+        onProgress: (building) => {
+          if (building) {
+            this.post({
+              type: "graphChanged",
+              graph: { ...before.state, label: "Grafo: a gerar…" },
+              building: true,
+            })
+          }
+        },
+      })
+      const after = await readGraphSnapshot(workspace)
+      this.post({ type: "graphChanged", graph: after.state })
+      void this.runtime.refreshGraphPill()
+    } catch (err) {
+      this.output.appendLine(`[chat] gerar grafo falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      void this.runtime.refreshGraphPill()
+    }
+  }
+
+  /**
    * Desliga este controlador (T42): subscriptions próprias (mensagens do
    * webview, contexto implícito) e a propriedade da sessão no registo.
    * Não toca na bridge partilhada, no servidor, na sessão do servidor nem
@@ -1314,6 +1358,10 @@ export class ConversationController implements vscode.Disposable {
         return this.showAgentsFromWebview(msg.sessionID)
       case "showSubagentTrace":
         return this.showSubagentTrace(msg.sessionID)
+      case "buildGraph":
+        // Clique na pílula do grafo (T45): gera quando falta, actualiza
+        // quando está desactualizado; a runtime repinta todas as pílulas.
+        return this.buildGraph()
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
@@ -1344,6 +1392,8 @@ export class ConversationController implements vscode.Disposable {
       this.postTodos()
       this.postFileChanges()
       this.postQueue()
+      // Pílula do grafo (T45): fotografia do disco, como os todos/alterações.
+      void this.postGraph()
       // O editor activo pode ter mudado com a vista fechada: a sugestão
       // implícita repõe-se já (T21), mesmo que igual à anterior.
       this.refreshImplicitContext(true)
@@ -1367,7 +1417,17 @@ export class ConversationController implements vscode.Disposable {
     // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
     this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
     this.flushQueue()
+    // Pílula do grafo (T45): fotografia do disco, também sem ligação ainda.
+    void this.postGraph()
     this.refreshImplicitContext(true)
+  }
+
+  /** Envia ao webview a fotografia actual do grafo do projeto (T45). */
+  private async postGraph(): Promise<void> {
+    if (this.disposed) return
+    const state = await this.runtime.graphSnapshot()
+    if (this.disposed) return
+    this.post({ type: "graphChanged", graph: state })
   }
 
   /** `opencodeChat.models` e se foi o utilizador quem o definiu (não é o default do `package.json`). */
@@ -4142,6 +4202,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * `output` é parâmetro do construtor.
    */
   readonly traces: TracesServer
+  /**
+   * Geração do grafo do projeto (graphify, T45): único para todas as
+   * conversas (uma corrida extract/cluster/update de cada vez); reinicia
+   * o servidor no fim para o MCP ser apanhado. Vive na runtime, como a
+   * bridge e o `traces`.
+   */
+  readonly graphBuilder: GraphBuilder
   private readonly exitSub: vscode.Disposable
   private readonly terminalCloseSub: vscode.Disposable
   private disposed = false
@@ -4155,6 +4222,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     private readonly onStatusBar?: (snapshot: StatusBarSnapshot) => void,
   ) {
     this.traces = new TracesServer(output)
+    this.graphBuilder = new GraphBuilder(output, () => this.restart())
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     this.exitSub = server.onUnexpectedExit((detail) => {
       this.output.appendLine(`[chat] servidor terminou: ${detail}`)
@@ -4239,6 +4307,25 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   refreshStatusBar(): void {
     const primary = this.primaryController()
     if (primary) this.onStatusBar?.(primary.statusSnapshot())
+  }
+
+  /**
+   * Fotografia do grafo do projeto (T45), da primeira pasta do workspace:
+   * existência do `graph.json`, commit do relatório contra o `HEAD` e
+   * rótulos da pílula. Sem pasta aberta, `missing`.
+   */
+  async graphSnapshot(): Promise<import("./protocol").UiGraphState> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    const snap = await readGraphSnapshot(folder?.uri.fsPath)
+    return snap.state
+  }
+
+  /** Repinta a pílula do grafo em todas as conversas (T45). */
+  async refreshGraphPill(): Promise<void> {
+    const state = await this.graphSnapshot()
+    for (const c of this.controllers.values()) {
+      c.sendToWebview({ type: "graphChanged", graph: state })
+    }
   }
 
   /** Uma conversa mudou actividade/modelo: só a principal pinta a barra. */

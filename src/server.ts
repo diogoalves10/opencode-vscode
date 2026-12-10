@@ -5,6 +5,12 @@ import * as net from "node:net"
 import * as path from "node:path"
 import * as vscode from "vscode"
 import type { IOpencodeServer } from "./bridgeTypes"
+import {
+  cleanGraphEnabled,
+  graphJsonPath,
+  graphMcpConfig,
+  mergeGraphConfig,
+} from "./core/graph"
 
 const HOST = "127.0.0.1"
 const POLL_MS = 300
@@ -66,9 +72,35 @@ export class OpencodeServer implements IOpencodeServer {
     const resolved = resolveBinary(binary)
     const args = ["serve", "--port", String(port), "--hostname", HOST]
     const useShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(resolved)
+    // Grafo do projeto (T45): se este workspace já tem graphify-out/graph.json
+    // e a definição está ligada, o servidor arranca com o MCP local `graphify`
+    // (graphify-mcp.exe sobre esse ficheiro, PR tools desactivadas) juntado ao
+    // OPENCODE_CONFIG_CONTENT. Sem grafo, a config vai tal como está — projectos
+    // sem grafo não pagam nada. O fragmento e a fusão são puros (`core/graph.ts`).
+    const graphCfg = vscode.workspace.getConfiguration("opencodeChat.graph")
+    const hasGraph = fs.existsSync(graphJsonPath(cwd))
+    const fragment = graphMcpConfig({
+      workspace: cwd,
+      hasGraph,
+      enabled: cleanGraphEnabled(graphCfg.get("enabled")),
+      graphifyPath: graphCfg.get<string>("graphifyPath"),
+    })
+    const existingConfig = parseExistingConfig(process.env.OPENCODE_CONFIG_CONTENT)
+    const mergedConfig = mergeGraphConfig(existingConfig, fragment)
+    const configContent = mergedConfig ? JSON.stringify(mergedConfig) : undefined
+    if (fragment) {
+      this.output.appendLine(
+        `[server] grafo graphify: MCP local ligado (${fragment.mcp.graphify.command.join(" ")})`,
+      )
+    }
     const proc = spawn(useShell ? `"${resolved}"` : resolved, args, {
       cwd,
-      env: { ...process.env, OPENCODE_SERVER_PASSWORD: password, OPENCODE_CALLER: "vscode" },
+      env: {
+        ...process.env,
+        OPENCODE_SERVER_PASSWORD: password,
+        OPENCODE_CALLER: "vscode",
+        ...(configContent !== undefined ? { OPENCODE_CONFIG_CONTENT: configContent } : {}),
+      },
       windowsHide: true,
       shell: useShell,
     })
@@ -203,4 +235,20 @@ function portInUse(port: number): Promise<boolean> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * `OPENCODE_CONFIG_CONTENT` já presente no ambiente (JSON), como registo;
+ * ausente ou inválido vale `undefined` (o arranque fica como estava).
+ */
+function parseExistingConfig(raw: string | undefined): Record<string, unknown> | undefined {
+  if (!raw || raw.trim() === "") return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
+  } catch {
+    return undefined
+  }
 }

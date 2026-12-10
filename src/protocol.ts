@@ -479,6 +479,31 @@ export type FromWebview =
    * antes de abrir.
    */
   | { type: "showSubagentTrace"; sessionID: string }
+  /**
+   * Clique na pílula do grafo (T45): sem grafo gera (extract + cluster-only)
+   * e reinicia o servidor para o MCP ser apanhado; com grafo desactualizado
+   * corre `graphify update`. Com grafo fresco não faz nada de especial além
+   * de confirmar o estado. A extensão decide pela fotografia em disco.
+   */
+  | { type: "buildGraph" }
+
+/**
+ * Estado do grafo do projeto (T45) para a pílula da barra do compositor,
+ * calculado na extensão (`src/core/graph.ts`): `missing` sem
+ * `graphify-out/graph.json`, `fresh` quando o commit de construção bate
+ * com o `HEAD` (ou sem git/commit conhecido) e `stale` quando não bate.
+ * `label`/`title` já vêm formatados (pt-PT); `now` é o epoch do envio,
+ * para a idade ser recalculada no webview a cada minuto sem nova ronda.
+ */
+export interface UiGraphState {
+  status: "missing" | "fresh" | "stale"
+  label: string
+  title: string
+  /** Hora do `graph.json` (epoch ms); ausente sem grafo ou sem data válida. */
+  builtAt?: number
+  /** Epoch do envio desta fotografia. */
+  now: number
+}
 
 // ---------- Extensão -> Webview ----------
 export type ToWebview =
@@ -596,4 +621,10 @@ export type ToWebview =
    * workspace para a query vazia até 50, dos quais o webview mostra os primeiros 20); o webview ignora respostas obsoletas.
    */
   | { type: "mentionResults"; query: string; files: string[] }
+  /**
+   * Fotografia do grafo do projeto (T45): substitui a anterior, como os
+   * `todos`/`contextUsage`. Vai no `init`/ressincronização e depois de
+   * gerar/actualizar; com `building: true` a pílula mostra "A gerar…".
+   */
+  | { type: "graphChanged"; graph: UiGraphState; building?: boolean }
   | { type: "error"; message: string }

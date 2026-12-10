@@ -91,6 +91,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.controller.showAgents(sessionID)
   }
 
+  /** Comando/pílula do grafo (T45): gerar/actualizar o grafo da conversa da sidebar. */
+  buildGraph(): Promise<void> {
+    return this.controller.buildGraph()
+  }
+
   restart(): Promise<void> {
     return this.runtime.restart()
   }

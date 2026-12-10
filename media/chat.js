@@ -104,6 +104,11 @@
     effortOpen: false,
     // Menu da pílula do modo de permissão aberto.
     modeOpen: false,
+    // Grafo do projeto (T45): a fotografia vem da extensão (`graphChanged`,
+    // substitui a anterior); aqui só se pinta a pílula e se pede a geração
+    // com um clique. Não entra no estado guardado da vista.
+    graph: null,
+    graphBuilding: false,
     slashButtonDraft: null,
     dirty: new Set(),
     raf: 0,
@@ -286,6 +291,31 @@
   function composerSubagentsLabel(running) {
     const n = typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0
     return n === 1 ? "1 subagente" : n + " subagentes"
+  }
+  // Grafo do projeto (T45): cópia mínima de `core/graph.ts` para pintar a
+  // pílula — a extensão é a autoridade (estado, idade e rótulo já vêm em
+  // `graphChanged`); aqui só se recalcula a idade a cada minuto a partir
+  // do `builtAt`/`now` enviados.
+  function graphValidEpoch(v) {
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined
+  }
+  function graphAgeJs(mtime, now) {
+    const at = graphValidEpoch(mtime)
+    if (at === undefined) return ""
+    const current = graphValidEpoch(now) ?? at
+    const seconds = Math.max(0, Math.floor((current - at) / 1000))
+    if (seconds < 60) return "agora"
+    const minutes = Math.floor(seconds / 60)
+    if (minutes < 60) return "há " + minutes + " min"
+    const hours = Math.floor(minutes / 60)
+    if (hours < 24) return "há " + hours + " h"
+    return "há " + Math.floor(hours / 24) + " d"
+  }
+  function graphPillLabelJs(graph, now) {
+    if (!graph || graph.status === "missing") return "Grafo: não gerado"
+    if (graph.status === "stale") return "Grafo: desatualizado"
+    const age = graphAgeJs(graph.builtAt, now)
+    return age ? "Grafo: " + age : "Grafo"
   }
 
   // ---------- tools compactas (T36) ----------
@@ -1167,6 +1197,20 @@
   modelPill.addEventListener("click", () => post({ type: "pickModel" }))
   // Pílula do esforço (T41): mostra a variante guardada do modelo activo
   // (`⚡ high`) ou `Padrão`; esconde-se quando o modelo não tem variantes.
+  // Pílula do grafo (T45): logo a seguir à do esforço — "Grafo: há 2 h",
+  // "Grafo: desatualizado" ou "Grafo: não gerado"; um clique gera quando
+  // falta e actualiza quando está desatualizado (a extensão decide).
+  const graphLabelEl = h("span", "composer-graph-label", "Grafo: não gerado")
+  const graphPill = h("button", "composer-pill composer-graph-pill")
+  graphPill.type = "button"
+  graphPill.title = "Grafo do projeto não gerado. Gerar o grafo"
+  graphPill.setAttribute("aria-label", "Grafo do projeto não gerado. Gerar o grafo")
+  graphPill.append(h("span", "composer-pill-prefix", "Grafo:"), graphLabelEl)
+  graphPill.addEventListener("click", () => {
+    if (!S.graphBuilding) post({ type: "buildGraph" })
+  })
+  const graphWrap = h("span", "composer-graph-wrap")
+  graphWrap.append(graphPill)
   const effortLabelEl = h("span", "composer-effort-label")
   const effortPill = h("button", "composer-pill composer-effort-pill")
   effortPill.type = "button"
@@ -1197,7 +1241,7 @@
   modeWrap.append(modePill, modePop)
   // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, modeWrap, sendBtn)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, modeWrap, sendBtn)
   footer.append(input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
@@ -1247,6 +1291,33 @@
     sessionTimeEl.title = label ? "Tempo desde a primeira mensagem da sessão" : ""
     if (label) sessionTimeEl.setAttribute("aria-label", "Tempo de sessão: " + label)
     else sessionTimeEl.removeAttribute("aria-label")
+    updateGraphPill()
+  }
+  // Pílula do grafo (T45): o rótulo vem da extensão (`graphChanged`); a
+  // idade recalcula-se a cada minuto sobre `builtAt`. Durante a geração
+  // mostra "A gerar…" sem perder a fotografia anterior.
+  function updateGraphPill() {
+    if (S.graphBuilding) {
+      graphLabelEl.textContent = "A gerar…"
+      graphPill.title = "A gerar o grafo do projeto…"
+      graphPill.setAttribute("aria-label", "A gerar o grafo do projeto")
+      graphPill.disabled = true
+      return
+    }
+    graphPill.disabled = false
+    const graph = S.graph
+    const label = graphPillLabelJs(graph, Date.now())
+    graphLabelEl.textContent = label.replace(/^Grafo:\s*/, "")
+    const title =
+      graph && typeof graph.title === "string" && graph.title
+        ? graph.title
+        : label === "Grafo: não gerado"
+          ? "Grafo do projeto não gerado. Gerar o grafo"
+          : label === "Grafo: desatualizado"
+            ? "Grafo do projeto desatualizado. Atualizar o grafo"
+            : label + ". Grafo do projeto"
+    graphPill.title = title
+    graphPill.setAttribute("aria-label", title)
   }
   function renderComposerBar() {
     updateSessionTime()
@@ -3273,6 +3344,13 @@
         // volta a formatar-se a cada minuto no temporizador do fim.
         S.sessionStartedAt = composerValidStart(m.startedAt)
         updateSessionTime()
+        break
+      case "graphChanged":
+        // Grafo do projeto (T45): substitui a fotografia anterior; a
+        // idade recalcula-se a cada minuto a partir de `builtAt`.
+        S.graph = m.graph && typeof m.graph === "object" ? m.graph : null
+        S.graphBuilding = m.building === true
+        updateGraphPill()
         break
       case "userMessage":
         userMessage(m)
