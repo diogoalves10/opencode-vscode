@@ -40,6 +40,15 @@
     mentionPendingQuery: null,
     parts: new Map(), // partID -> { part, el }
     blocks: new Map(), // messageID -> elemento do bloco
+    // Tools compactas (T36): parts expandidas pelo utilizador (por id; o
+    // primeiro id de um grupo guarda o estado do grupo), primeira vez que
+    // uma tool foi vista a correr/pendente e primeira vez concluída/erro
+    // (a duração da linha `task` sai daqui), e a linha única de custo por
+    // turno do assistente, por messageID.
+    toolExpanded: new Set(),
+    toolFirstSeen: new Map(),
+    toolFinishedAt: new Map(),
+    turnTotals: new Map(),
     // Bolhas do utilizador por id corrente -> { box, ref }: o id começa
     // provisório nas enviadas ao vivo e passa ao real do servidor quando
     // chega `userMessageID` (T17); o botão lê sempre o `ref` actual.
@@ -91,9 +100,6 @@
   function saveState() {
     // Sem o modo: persiste-lo aqui faria um acceptEdits sobreviver ao rearranque.
     vscode.setState({ model: S.model, agent: S.agent })
-  }
-  function fmtNum(n) {
-    return typeof n === "number" ? n.toLocaleString("pt-PT") : null
   }
   function esc(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
@@ -223,6 +229,447 @@
   function composerSubagentsLabel(running) {
     const n = typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0
     return n === 1 ? "1 subagente" : n + " subagentes"
+  }
+
+  // ---------- tools compactas (T36) ----------
+  // Duplica src/core/toolSummary.ts (JS puro sem imports): verbo e argumento
+  // curto, resumo recolhido, agrupamento de leituras e totais por turno.
+  const TOOL_VERBS = {
+    read: "Read",
+    bash: "Bash",
+    edit: "Edit",
+    write: "Write",
+    patch: "Patch",
+    apply_patch: "Patch",
+    applypatch: "Patch",
+    multiedit: "Edit",
+    glob: "Glob",
+    grep: "Grep",
+    list: "List",
+    ls: "List",
+    task: "Task",
+    skill: "Skill",
+    webfetch: "WebFetch",
+    websearch: "WebSearch",
+    todowrite: "TodoWrite",
+    todoread: "TodoRead",
+    question: "Question",
+  }
+  const EDIT_TOOL_NAMES = new Set(["edit", "write", "patch", "apply_patch", "applypatch", "multiedit"])
+  const READING_TOOL_NAMES = new Set(["read", "glob", "grep", "list"])
+  function toolKeyOf(tool) {
+    return typeof tool === "string" ? tool.trim().toLowerCase().replace(/[\s-]+/g, "_") : ""
+  }
+  function isReadingToolName(tool) {
+    return typeof tool === "string" && READING_TOOL_NAMES.has(tool.trim().toLowerCase())
+  }
+  function toolVerbOf(tool) {
+    if (typeof tool !== "string" || !tool.trim()) return "Tool"
+    const known = TOOL_VERBS[toolKeyOf(tool)]
+    if (known) return known
+    const trimmed = tool.trim()
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
+  }
+  function parseToolInputJs(input) {
+    if (input && typeof input === "object" && !Array.isArray(input)) return input
+    if (typeof input !== "string" || !input.trim()) return undefined
+    try {
+      const parsed = JSON.parse(input)
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined
+    } catch (e) {
+      return undefined
+    }
+  }
+  function toolTextField(rec, key) {
+    const v = rec ? rec[key] : undefined
+    return typeof v === "string" && v !== "" ? v : undefined
+  }
+  function firstToolText(rec, keys) {
+    if (!rec) return undefined
+    for (const key of keys) {
+      const v = toolTextField(rec, key)
+      if (v) return v
+    }
+    return undefined
+  }
+  function cleanToolLine(v, max) {
+    if (typeof v !== "string") return undefined
+    const cleaned = v.trim().replace(/\s+/g, " ")
+    if (!cleaned) return undefined
+    const limit = typeof max === "number" && max > 0 ? max : 80
+    return cleaned.length > limit ? cleaned.slice(0, limit) + "…" : cleaned
+  }
+  function firstToolLine(v) {
+    if (typeof v !== "string") return undefined
+    for (const line of v.split(/\r\n|\r|\n/)) {
+      const trimmed = line.trim()
+      if (trimmed) return trimmed
+    }
+    return undefined
+  }
+  function fileRefFromTextJs(text) {
+    if (typeof text !== "string") return undefined
+    for (const raw of text.split(/\s+/)) {
+      const token = raw.replace(/^[@`"'([{<]+/, "").replace(/[`"'()[\]{}<>.,;]+$/, "")
+      if (!token || token.includes("://")) continue
+      const suffix = /(:\d+(?:-\d+)?(?::\d+)?|#L\d+(?:-\d+)?)$/.exec(token)
+      const bare = suffix ? token.slice(0, token.length - suffix[0].length) : token
+      const sep = Math.max(bare.lastIndexOf("/"), bare.lastIndexOf("\\"))
+      const base = sep >= 0 ? bare.slice(sep + 1) : bare
+      const dot = base.lastIndexOf(".")
+      if (dot <= 0) continue
+      if (/^[A-Za-z][\w]{0,9}$/.test(base.slice(dot + 1))) return token
+    }
+    return undefined
+  }
+  function toolFileArgument(rec, title) {
+    const fromInput = firstToolText(rec, ["filePath", "filepath", "file_path", "path", "file", "filename", "fileName"])
+    if (fromInput) return cleanToolLine(fromInput, 100000) || fromInput.trim()
+    const fromTitle = fileRefFromTextJs(title)
+    if (fromTitle) return fromTitle
+    return cleanToolLine(title)
+  }
+  function quoteToolPattern(pattern) {
+    const trimmed = String(pattern || "").trim()
+    if (!trimmed) return ""
+    if (
+      trimmed.length >= 2 &&
+      ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+    ) {
+      return trimmed
+    }
+    return trimmed.includes('"') ? trimmed : '"' + trimmed + '"'
+  }
+  function toolTaskPieces(part, rec, durationMs) {
+    const sub = part && part.subagent && typeof part.subagent === "object" ? part.subagent : undefined
+    const title =
+      cleanToolLine(sub && sub.title) ||
+      cleanToolLine(part.title) ||
+      cleanToolLine(firstToolText(rec, ["description", "title"])) ||
+      "Subagente"
+    const pieces = [{ text: title }]
+    const agent =
+      cleanToolLine(firstToolText(rec, ["subagent_type", "subagentType", "agent_type", "agentType", "agent", "subagent"]), 40) ||
+      cleanToolLine(sub ? toolTextField(sub, "agent") : undefined, 40)
+    if (agent) pieces.push({ text: agent })
+    if (sub && Array.isArray(sub.tools)) {
+      pieces.push({ text: sub.tools.length === 1 ? "1 tool" : sub.tools.length + " tools" })
+    }
+    const duration = formatDurationMsJs(durationMs)
+    if (duration) pieces.push({ text: duration, duration: true })
+    return pieces
+  }
+  function toolArgumentOf(part) {
+    if (!part || typeof part !== "object") return ""
+    const rec = parseToolInputJs(part.input)
+    const key = toolKeyOf(part.tool)
+    if (isTaskToolName(part.tool)) return toolTaskPieces(part, rec, undefined).map((p) => p.text).join(" · ")
+    if (key === "bash") {
+      const command = firstToolLine(firstToolText(rec, ["command", "cmd"]))
+      return command ? cleanToolLine(command) || command : cleanToolLine(firstToolLine(part.title)) || ""
+    }
+    if (["read", "edit", "write", "patch", "apply_patch", "applypatch", "multiedit"].includes(key)) {
+      return toolFileArgument(rec, part.title) || ""
+    }
+    if (key === "glob") {
+      const pattern = cleanToolLine(firstToolText(rec, ["pattern", "glob"]))
+      const where = cleanToolLine(firstToolText(rec, ["path", "dir", "directory"]))
+      if (pattern && where && where !== pattern) return pattern + " em " + where
+      return pattern || toolFileArgument(rec, part.title) || ""
+    }
+    if (key === "grep") {
+      const pattern = firstToolText(rec, ["pattern", "query", "regex"])
+      const where = cleanToolLine(firstToolText(rec, ["path", "dir", "directory", "include"]))
+      const quoted = pattern ? quoteToolPattern(pattern) : undefined
+      if (quoted && where) return quoted + " em " + where
+      return quoted || toolFileArgument(rec, part.title) || ""
+    }
+    if (key === "list" || key === "ls") {
+      const dir = firstToolText(rec, ["path", "dir", "directory", "filepath", "filePath"])
+      if (dir) return cleanToolLine(dir, 100000) || dir.trim()
+      return fileRefFromTextJs(part.title) || cleanToolLine(part.title) || ""
+    }
+    if (key === "skill") {
+      return cleanToolLine(firstToolText(rec, ["name", "skill", "skillName", "id"])) || cleanToolLine(part.title) || ""
+    }
+    if (key === "webfetch") {
+      return cleanToolLine(firstToolText(rec, ["url", "href"])) || cleanToolLine(firstToolLine(part.title)) || ""
+    }
+    if (key === "websearch") {
+      return cleanToolLine(firstToolText(rec, ["query", "q", "prompt"])) || cleanToolLine(firstToolLine(part.title)) || ""
+    }
+    if (key === "todowrite" || key === "todoread") {
+      const todos = rec ? rec.todos : undefined
+      if (Array.isArray(todos)) return todos.length === 1 ? "1 tarefa" : todos.length + " tarefas"
+      return cleanToolLine(part.title) || ""
+    }
+    const fromInput =
+      toolFileArgument(rec, undefined) ||
+      cleanToolLine(firstToolLine(firstToolText(rec, ["command", "cmd"]))) ||
+      cleanToolLine(firstToolText(rec, ["pattern", "query", "q", "url", "href", "name"])) ||
+      cleanToolLine(firstToolText(rec, ["description"])) ||
+      cleanToolLine(firstToolLine(firstToolText(rec, ["prompt"])))
+    if (fromInput) return fromInput
+    return fileRefFromTextJs(part.title) || cleanToolLine(part.title) || ""
+  }
+  function diffCountsFromOutputJs(output) {
+    if (typeof output !== "string" || !output) return undefined
+    const lines = output.split(/\r\n|\r|\n/)
+    const looksLikeDiff = lines.some(
+      (line) => line.startsWith("@@ ") || line.startsWith("@@ -") || line.startsWith("--- ") || line.startsWith("diff --git "),
+    )
+    if (!looksLikeDiff) return undefined
+    let additions = 0
+    let deletions = 0
+    for (const line of lines) {
+      if (line.startsWith("+") && !line.startsWith("+++")) additions++
+      else if (line.startsWith("-") && !line.startsWith("---")) deletions++
+    }
+    if (additions === 0 && deletions === 0) return undefined
+    return { additions, deletions }
+  }
+  function toolLineData(part, durationMs) {
+    if (!part || typeof part !== "object") {
+      return { verb: "Tool", argument: "", extra: undefined, label: "Tool", mono: false, isTask: false, taskPieces: undefined }
+    }
+    const verb = toolVerbOf(part.tool)
+    const isTask = isTaskToolName(part.tool)
+    let argument
+    let taskPieces
+    if (isTask) {
+      taskPieces = toolTaskPieces(part, parseToolInputJs(part.input), durationMs)
+      argument = taskPieces.map((p) => p.text).join(" · ")
+    } else {
+      argument = toolArgumentOf(part)
+    }
+    let extra
+    if (!isTask && EDIT_TOOL_NAMES.has(toolKeyOf(part.tool))) {
+      const counts = diffCountsFromOutputJs(part.output)
+      if (counts) extra = "+" + counts.additions + " −" + counts.deletions
+    }
+    const label = [verb, argument, extra].filter((piece) => piece && piece !== "").join(" ")
+    return { verb, argument, extra, label, mono: toolKeyOf(part.tool) === "bash", isTask, taskPieces }
+  }
+  function toolOutputLines(output) {
+    const normalized = output.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+    const body = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized
+    return body === "" ? [] : body.split("\n")
+  }
+  function countNonEmptyToolLines(output) {
+    return toolOutputLines(output).filter((line) => line.trim() !== "").length
+  }
+  function pluralToolWord(n, singular, pluralForm) {
+    return n === 1 ? singular : pluralForm
+  }
+  function toolResultSummary(part) {
+    if (!part || typeof part !== "object") return undefined
+    const status = typeof part.status === "string" ? part.status.trim().toLowerCase() : ""
+    const output = typeof part.output === "string" ? part.output : undefined
+    if (status === "error") {
+      const line = cleanToolLine(firstToolLine(output), 80)
+      return line ? "⎿ erro: " + line : "⎿ erro"
+    }
+    if (status !== "completed" || !output || !output.trim()) return undefined
+    const key = toolKeyOf(part.tool)
+    if (key === "read") {
+      const n = toolOutputLines(output).length
+      if (n === 0) return undefined
+      const plus = output.endsWith("…") ? "+" : ""
+      return "⎿ " + n + plus + " " + pluralToolWord(n, "linha", "linhas")
+    }
+    if (key === "glob") {
+      let n
+      try {
+        const value = JSON.parse(output.trim())
+        if (Array.isArray(value)) n = value.length
+      } catch (e) {
+        // não é JSON: contam-se as linhas não vazias abaixo
+      }
+      if (n === undefined) {
+        const first = firstToolLine(output) || ""
+        n = /^(no files?|nenhum ficheiro)/i.test(first) ? 0 : countNonEmptyToolLines(output)
+      }
+      return n === 0 ? "⎿ 0 ficheiros" : "⎿ " + n + " " + pluralToolWord(n, "ficheiro", "ficheiros")
+    }
+    if (key === "list" || key === "ls") {
+      const n = countNonEmptyToolLines(output)
+      return n === 0 ? undefined : "⎿ " + n + " " + pluralToolWord(n, "entrada", "entradas")
+    }
+    if (key === "grep") {
+      const first = firstToolLine(output) || ""
+      const announced = /(\d[\d ]*)\s*(matches|match|correspond[êe]ncias?|resultados?)/i.exec(first)
+      let n
+      if (announced) {
+        const parsed = Number.parseInt(announced[1].replace(/\s/g, ""), 10)
+        if (Number.isFinite(parsed)) n = parsed
+      }
+      if (n === undefined) {
+        const withLineNumbers = toolOutputLines(output).filter((line) => /:\d+:/.test(line)).length
+        n = withLineNumbers > 0 ? withLineNumbers : countNonEmptyToolLines(output)
+      }
+      return "⎿ " + n + " " + pluralToolWord(n, "correspondência", "correspondências")
+    }
+    if (EDIT_TOOL_NAMES.has(key) || key === "skill" || key === "task") return undefined
+    const line = cleanToolLine(firstToolLine(output), 80)
+    if (!line) return undefined
+    if (key !== "bash" && (line.startsWith("{") || line.startsWith("["))) return undefined
+    return "⎿ " + line
+  }
+  function readingGroupLabelJs(parts) {
+    if (!Array.isArray(parts) || parts.length < 2) return undefined
+    if (parts.some((part) => !part || !isReadingToolName(part.tool) || (part.type !== undefined && part.type !== "tool"))) {
+      return undefined
+    }
+    const counts = { read: 0, grep: 0, glob: 0, list: 0 }
+    for (const part of parts) {
+      const key = typeof part.tool === "string" ? part.tool.trim().toLowerCase() : ""
+      if (key === "ls") counts.list++
+      else if (counts[key] !== undefined) counts[key]++
+    }
+    const bits = []
+    if (counts.read > 0) bits.push("Leu " + counts.read + " " + pluralToolWord(counts.read, "ficheiro", "ficheiros"))
+    if (counts.grep > 0) bits.push("pesquisou " + counts.grep + " " + pluralToolWord(counts.grep, "padrão", "padrões"))
+    if (counts.glob > 0) bits.push("encontrou " + counts.glob + " " + pluralToolWord(counts.glob, "ficheiro", "ficheiros"))
+    if (counts.list > 0) bits.push("listou " + counts.list + " " + pluralToolWord(counts.list, "pasta", "pastas"))
+    return bits.length ? bits.join(", ") : undefined
+  }
+  function readingGroupStatusJs(parts) {
+    let sawRunning = false
+    let sawPending = false
+    for (const part of parts) {
+      const status = part && typeof part.status === "string" ? part.status.trim().toLowerCase() : ""
+      if (status === "error") return "error"
+      if (status === "running") sawRunning = true
+      else if (status !== "completed") sawPending = true
+    }
+    if (sawRunning) return "running"
+    if (sawPending) return "pending"
+    return "completed"
+  }
+  function validToolStatus(status) {
+    return ["pending", "running", "completed", "error"].includes(status) ? status : "pending"
+  }
+  function countFieldJs(v) {
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0
+  }
+  function costFieldJs(v) {
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0
+  }
+  function formatScaledJs(n, divisor, suffix) {
+    const tenths = Math.round(n / (divisor / 10))
+    const whole = Math.floor(tenths / 10)
+    const dec = tenths % 10
+    return dec === 0 ? String(whole) + suffix : String(whole) + "," + dec + suffix
+  }
+  function formatCompactTokensJs(value) {
+    const n = countFieldJs(value)
+    if (n < 1000) return String(n)
+    if (n < 1000000) {
+      const text = formatScaledJs(n, 1000, "k")
+      return text === "1000k" ? "1M" : text
+    }
+    return formatScaledJs(n, 1000000, "M")
+  }
+  function formatTurnCostJs(value) {
+    return "$" + costFieldJs(value).toFixed(2).replace(".", ",")
+  }
+  function formatDurationMsJs(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined
+    const totalSeconds = Math.floor(value / 1000)
+    if (totalSeconds < 60) return String(totalSeconds) + "s"
+    const minutes = Math.floor(totalSeconds / 60)
+    if (minutes < 60) return String(minutes) + "m" + String(totalSeconds % 60).padStart(2, "0") + "s"
+    return String(Math.floor(minutes / 60)) + "h" + String(minutes % 60).padStart(2, "0") + "m"
+  }
+  function cleanStepFinishJs(part) {
+    if (!part || typeof part !== "object" || part.type !== "step-finish") return undefined
+    const tokens = part.tokens && typeof part.tokens === "object" ? part.tokens : undefined
+    const cache = tokens && tokens.cache && typeof tokens.cache === "object" ? tokens.cache : undefined
+    const cacheRead = tokens && tokens.cacheRead !== undefined ? countFieldJs(tokens.cacheRead) : countFieldJs(cache && cache.read)
+    const cacheWrite =
+      tokens && tokens.cacheWrite !== undefined ? countFieldJs(tokens.cacheWrite) : countFieldJs(cache && cache.write)
+    return {
+      input: countFieldJs(tokens && tokens.input),
+      output: countFieldJs(tokens && tokens.output),
+      reasoning: countFieldJs(tokens && tokens.reasoning),
+      cacheRead,
+      cacheWrite,
+      cost: costFieldJs(part.cost),
+    }
+  }
+  function dedupeStepFinishesJs(parts) {
+    const byID = new Map()
+    let anonymous = 0
+    for (const part of parts) {
+      if (!cleanStepFinishJs(part)) continue
+      const id = typeof part.id === "string" && part.id !== "" ? part.id : "__anon_" + anonymous++
+      byID.set(id, part)
+    }
+    return Array.from(byID.values())
+  }
+  function sumStepFinishesJs(parts) {
+    const totals = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }
+    for (const part of dedupeStepFinishesJs(parts)) {
+      const clean = cleanStepFinishJs(part)
+      if (!clean) continue
+      totals.input += clean.input
+      totals.output += clean.output
+      totals.reasoning += clean.reasoning
+      totals.cacheRead += clean.cacheRead
+      totals.cacheWrite += clean.cacheWrite
+      totals.cost += clean.cost
+    }
+    totals.cost = Math.round(totals.cost * 1e6) / 1e6
+    return totals
+  }
+  function formatTurnTotalJs(totals) {
+    if (!totals || typeof totals !== "object") return ""
+    const input = countFieldJs(totals.input)
+    const output = countFieldJs(totals.output)
+    const cost = costFieldJs(totals.cost)
+    if (input === 0 && output === 0 && cost === 0) return ""
+    const bits = []
+    if (input > 0) bits.push("in " + formatCompactTokensJs(input))
+    if (output > 0) bits.push("out " + formatCompactTokensJs(output))
+    bits.push(formatTurnCostJs(cost))
+    return bits.join(" · ")
+  }
+  function stepFinishTitleJs(part) {
+    const totals = cleanStepFinishJs(part)
+    if (!totals) return ""
+    const bits = []
+    if (totals.input > 0) bits.push("in " + formatCompactTokensJs(totals.input))
+    if (totals.output > 0) bits.push("out " + formatCompactTokensJs(totals.output))
+    if (totals.reasoning > 0) bits.push("reasoning " + formatCompactTokensJs(totals.reasoning))
+    const cache = totals.cacheRead + totals.cacheWrite
+    if (cache > 0) bits.push("cache " + formatCompactTokensJs(cache))
+    bits.push(formatTurnCostJs(totals.cost))
+    return bits.join(" · ")
+  }
+  function turnDetailTitleJs(parts) {
+    return dedupeStepFinishesJs(parts)
+      .map((part) => stepFinishTitleJs(part))
+      .filter((line) => line !== "")
+      .join("\n")
+  }
+  function toolDurationMs(partID) {
+    const start = S.toolFirstSeen.get(partID)
+    if (start === undefined) return undefined
+    const end = S.toolFinishedAt.get(partID)
+    return (end !== undefined ? end : Date.now()) - start
+  }
+  // A duração da linha `task` a correr actualiza-se ao segundo sem
+  // re-renderizar a conversa toda: só o texto do span da duração muda.
+  function tickToolDurations() {
+    for (const entry of S.parts.values()) {
+      const part = entry && entry.part
+      if (!part || part.type !== "tool" || !isTaskToolName(part.tool)) continue
+      if (composerTaskStatus(part) !== "running") continue
+      const label = formatDurationMsJs(toolDurationMs(part.id))
+      if (!label) continue
+      const span = entry.el.querySelector ? entry.el.querySelector(".tool-duration") : null
+      if (span && span.textContent !== label) span.textContent = label
+    }
   }
 
   // ---------- markdown seguro ----------
@@ -765,8 +1212,11 @@
     const entry = S.parts.get(partID)
     if (!entry) return
     const el = entry.el
-    const details = el.querySelector ? el.querySelector("details.subagent") : null
-    if (details) details.open = true
+    // A tool `task` é agora uma linha única (T36): focar o bloco é expandir
+    // a linha e pôr o foco no botão da linha.
+    S.toolExpanded.add(partID)
+    renderPart(entry)
+    relayoutReadingGroups(entry.part.messageID)
     if (el.scrollIntoView) {
       try {
         el.scrollIntoView({ block: "center" })
@@ -776,12 +1226,12 @@
     }
     el.classList.add("composer-focus-flash")
     setTimeout(() => el.classList.remove("composer-focus-flash"), 1500)
-    const summary = details ? details.querySelector("summary") : null
-    if (summary && summary.focus) {
+    const lineBtn = el.querySelector ? el.querySelector(".tool-line") : null
+    if (lineBtn && lineBtn.focus) {
       try {
-        summary.focus()
+        lineBtn.focus()
       } catch (e) {
-        // O bloco já ficou visível e destacado; sem foco é aceitável.
+        // A linha já ficou visível e destacada; sem foco é aceitável.
       }
     }
   }
@@ -1488,13 +1938,6 @@
     return b
   }
 
-  const FILE_RE =
-    /(?:[\w@.~\-]*[\/\\][\w@.~\-\/\\]*\.\w{1,8}|[\w@.\-]+\.\w{1,8})(?::\d+-\d+|:\d+|#L\d+-\d+|#L\d+)?/
-  function fileFrom(s) {
-    if (!s) return null
-    const m = FILE_RE.exec(s)
-    return m ? m[0] : null
-  }
   // Envia openFile com as linhas explícitas quando a ref as traz (:42, #L10-20);
   // sem sufixo, a extensão usa só o caminho (e volta a analisar a ref com parseFileRef).
   function postOpenFile(ref) {
@@ -1512,6 +1955,196 @@
     a.title = "Abrir " + path
     a.addEventListener("click", () => postOpenFile(path))
     return a
+  }
+
+  // ---------- tools compactas: linhas únicas (T36) ----------
+  function toolDot(status) {
+    const d = h("span", "tool-dot " + validToolStatus(status))
+    d.setAttribute("aria-hidden", "true")
+    return d
+  }
+  function toggleToolExpanded(entry) {
+    if (S.toolExpanded.has(entry.part.id)) S.toolExpanded.delete(entry.part.id)
+    else S.toolExpanded.add(entry.part.id)
+    renderPart(entry)
+    relayoutReadingGroups(entry.part.messageID)
+  }
+  function toolLineTitleText(part, line) {
+    const lines = [line.label]
+    if (
+      part &&
+      part.subagent &&
+      typeof part.subagent.sessionID === "string" &&
+      part.subagent.sessionID
+    ) {
+      // O id da sessão filha vive só no tooltip (T36).
+      lines.push(part.subagent.sessionID)
+    }
+    return lines.filter((l) => l && l !== "").join("\n")
+  }
+  function buildToolLineButton(entry, line, status, titleText) {
+    const expanded = S.toolExpanded.has(entry.part.id)
+    const btn = h("button", "tool-line")
+    btn.type = "button"
+    btn.setAttribute("aria-expanded", String(expanded))
+    btn.setAttribute(
+      "aria-label",
+      line.label + ". " + statusPt(status) + ". " + (expanded ? "Esconder detalhes" : "Mostrar detalhes"),
+    )
+    if (titleText) btn.title = titleText
+    btn.append(toolDot(status))
+    btn.append(h("span", "tool-verb", line.verb))
+    if (line.isTask && line.taskPieces) {
+      line.taskPieces.forEach((piece, idx) => {
+        if (idx > 0) btn.append(document.createTextNode(" · "))
+        const cls = piece.duration ? "tool-meta tool-duration" : idx === 0 ? "tool-arg" : "tool-meta"
+        btn.append(h("span", cls, piece.text))
+      })
+    } else {
+      if (line.argument) btn.append(h("span", "tool-arg" + (line.mono ? " mono" : ""), line.argument))
+      if (line.extra) btn.append(h("span", "tool-extra", line.extra))
+    }
+    btn.addEventListener("click", () => toggleToolExpanded(entry))
+    return btn
+  }
+  function toolExpandedContent(entry, line) {
+    const p = entry.part
+    const box = h("div", "tool-expanded")
+    let has = false
+    if (line.isTask) {
+      if (p.subagent) {
+        has = true
+        const tools = Array.isArray(p.subagent.tools) ? p.subagent.tools.filter((t) => t && typeof t.tool === "string") : []
+        if (tools.length) {
+          for (const t of tools) {
+            const childLine = toolLineData({ tool: t.tool, status: t.status, title: t.title })
+            const row = h("div", "tool-child-line")
+            row.title = childLine.label
+            row.append(h("span", "tool-child-prefix", "⎿"), toolDot(validToolStatus(t.status)), h("span", "tool-arg", childLine.label))
+            box.append(row)
+          }
+        } else {
+          box.append(h("div", "tool-child-empty", "Sem tools registadas ainda."))
+        }
+      } else if (p.status === "running" || p.status === "pending" || composerTaskStatus(p) === "running") {
+        has = true
+        box.append(h("div", "tool-child-empty", "Subagente a iniciar…"))
+      }
+    } else {
+      const candidate = fileRefFromTextJs(line.argument) || fileRefFromTextJs(p.title)
+      if (candidate) {
+        has = true
+        box.append(fileLink(candidate))
+      }
+    }
+    if (p.input) {
+      has = true
+      box.append(h("div", "label", "Entrada"), h("pre", null, p.input))
+    }
+    if (p.output) {
+      has = true
+      box.append(h("div", "label", p.status === "error" ? "Erro" : "Saída"), h("pre", p.status === "error" ? "err" : null, p.output))
+    }
+    if (!has) box.append(h("div", "tool-child-empty", "Sem detalhes."))
+    return box
+  }
+  function renderToolPart(entry) {
+    const p = entry.part
+    const el = entry.el
+    el.textContent = ""
+    const status = isTaskToolName(p.tool) ? composerTaskStatus(p) : validToolStatus(p.status)
+    const line = toolLineData(p, toolDurationMs(p.id))
+    el.append(buildToolLineButton(entry, line, status, toolLineTitleText(p, line)))
+    const summary = toolResultSummary(p)
+    if (summary) el.append(h("div", "tool-summary", summary))
+    if (S.toolExpanded.has(p.id)) el.append(toolExpandedContent(entry, line))
+  }
+  function renderReadingGroup(entry, runEntries) {
+    const el = entry.el
+    el.textContent = ""
+    const parts = runEntries.map((e) => e.part)
+    const label = readingGroupLabelJs(parts) || "Leituras"
+    const status = readingGroupStatusJs(parts)
+    const expanded = S.toolExpanded.has(entry.part.id)
+    const btn = h("button", "tool-line")
+    btn.type = "button"
+    btn.setAttribute("aria-expanded", String(expanded))
+    btn.setAttribute(
+      "aria-label",
+      label + ". " + statusPt(status) + ". " + (expanded ? "Esconder detalhes" : "Mostrar detalhes"),
+    )
+    const titleText = parts.map((part) => toolLineData(part).label).filter((l) => l && l !== "").join("\n")
+    if (titleText) btn.title = titleText
+    btn.append(toolDot(status), h("span", "tool-arg tool-group-label", label))
+    btn.addEventListener("click", () => toggleToolExpanded(entry))
+    el.append(btn)
+    if (expanded) {
+      const box = h("div", "tool-expanded tool-group-expanded")
+      for (const part of parts) {
+        const child = toolLineData(part)
+        const row = h("div", "tool-child-line")
+        row.title = child.label
+        row.append(h("span", "tool-child-prefix", "⎿"), toolDot(validToolStatus(part.status)), h("span", "tool-arg", child.label))
+        const summary = toolResultSummary(part)
+        if (summary) row.append(h("span", "tool-child-summary", summary))
+        box.append(row)
+      }
+      el.append(box)
+    }
+  }
+  // Reagrupa as leituras seguidas de uma mensagem: a primeira linha da
+  // corrida vira a linha-resumo do grupo e as restantes escondem-se (o
+  // expandido do grupo mostra as linhas individuais).
+  function relayoutReadingGroups(messageID) {
+    if (typeof messageID !== "string" || !messageID) return
+    const entries = []
+    for (const e of S.parts.values()) {
+      if (e && e.part && e.part.messageID === messageID) entries.push(e)
+    }
+    let run = []
+    const flushRun = () => {
+      if (run.length >= 2) {
+        renderReadingGroup(run[0], run)
+        for (let i = 1; i < run.length; i++) {
+          run[i].el.classList.add("hidden")
+          run[i].el.classList.add("tool-group-member")
+          run[i].el.textContent = ""
+        }
+      } else if (run.length === 1) {
+        const single = run[0]
+        if (single.el.classList.contains("tool-group-member")) {
+          single.el.classList.remove("hidden")
+          single.el.classList.remove("tool-group-member")
+          renderToolPart(single)
+        }
+      }
+      run = []
+    }
+    for (const entry of entries) {
+      const part = entry.part
+      if (part.type === "tool" && isReadingToolName(part.tool)) run.push(entry)
+      else flushRun()
+    }
+    flushRun()
+  }
+  // Linha única de custo no fim de cada turno (T36): a part `step-finish`
+  // em si não se desenha; actualiza o total da mensagem, movido para o fim
+  // do bloco, com o detalhe por passo no `title`.
+  function renderTurnTotal(part) {
+    const steps = []
+    for (const e of S.parts.values()) {
+      if (e && e.part && e.part.type === "step-finish" && e.part.messageID === part.messageID) steps.push(e.part)
+    }
+    let el = S.turnTotals.get(part.messageID)
+    if (!el) {
+      el = h("div", "turn-total")
+      S.turnTotals.set(part.messageID, el)
+    }
+    const label = formatTurnTotalJs(sumStepFinishesJs(steps))
+    el.textContent = label
+    el.title = turnDetailTitleJs(steps)
+    el.classList.toggle("hidden", !label)
+    blockFor(part.messageID).append(el)
   }
 
   function renderPart(entry) {
@@ -1534,42 +2167,11 @@
         body.textContent = p.text || ""
         break
       }
-      case "tool": {
-        // Os abertos dos <details> sobrevivem ao re-render: o corpo da tool e
-        // o bloco do subagente (T16) guardam-se em separado.
-        const wasBodyOpen = el.querySelector(".tool-body")?.open
-        const wasSubagentOpen = el.querySelector(".subagent")?.open
-        el.textContent = ""
-        const head = h("div", "tool-head")
-        if (p.status === "running" || p.status === "pending") head.append(h("span", "spinner"))
-        head.append(h("span", "tool-name", p.tool))
-        const f = fileFrom(p.title)
-        if (p.title) head.append(f ? fileLink(f, p.title) : h("span", "tool-title", p.title))
-        head.append(h("span", "badge " + p.status, statusPt(p.status)))
-        el.append(head)
-        // Tool `task` (T16): bloco colapsável com a sessão filha — título e
-        // estado no resumo, tools usadas no corpo. Sem filha conhecida,
-        // só a nota a iniciar enquanto a tool corre.
-        if (isTaskToolName(p.tool)) {
-          if (p.subagent) el.append(subagentBlock(p.subagent, wasSubagentOpen))
-          else if (p.status === "running" || p.status === "pending") {
-            el.append(h("div", "subagent-empty", "Subagente a iniciar…"))
-          }
-        }
-        if (p.input || p.output) {
-          const d = h("details", "tool-body")
-          d.append(h("summary", null, "Detalhes"))
-          if (p.input) {
-            d.append(h("div", "label", "Entrada"), h("pre", null, p.input))
-          }
-          if (p.output) {
-            d.append(h("div", "label", p.status === "error" ? "Erro" : "Saída"), h("pre", p.status === "error" ? "err" : null, p.output))
-          }
-          if (wasBodyOpen) d.open = true
-          el.append(d)
-        }
+      case "tool":
+        // Linha única compacta (T36): o agrupamento de leituras seguidas é
+        // aplicado a seguir ao render, em `relayoutReadingGroups` (flush).
+        renderToolPart(entry)
         break
-      }
       case "patch": {
         el.textContent = ""
         el.append(h("div", "label", "Ficheiros alterados:"))
@@ -1582,19 +2184,13 @@
         el.append(ul)
         break
       }
-      case "step-finish": {
-        const bits = []
-        if (typeof p.cost === "number") bits.push("custo $" + p.cost.toFixed(4))
-        const t = p.tokens
-        if (t) {
-          if (fmtNum(t.input) != null) bits.push("in " + fmtNum(t.input))
-          if (fmtNum(t.output) != null) bits.push("out " + fmtNum(t.output))
-          if (fmtNum(t.cacheRead) != null) bits.push("cache " + fmtNum(t.cacheRead))
-        }
-        el.textContent = bits.join(" · ")
-        el.classList.toggle("hidden", !bits.length)
+      case "step-finish":
+        // Sem linha por passo (T36): a part fica vazia e o total do turno
+        // aparece uma só vez no fim do bloco do assistente.
+        el.textContent = ""
+        el.classList.add("hidden")
+        renderTurnTotal(p)
         break
-      }
     }
   }
   function statusPt(s) {
@@ -1612,38 +2208,9 @@
   function subagentStatusPt(s) {
     return { pending: "pendente", running: "a correr", completed: "concluída", error: "erro" }[s] || s
   }
-  function subagentBlock(sub, wasOpen) {
-    const title = typeof sub.title === "string" && sub.title ? sub.title : "Subagente"
-    const status = subagentStatusPt(sub.status)
-    const details = h("details", "subagent")
-    details.append(h("summary", "subagent-head", "Subagente: " + title + " · " + status))
-    const body = h("div", "subagent-body")
-    body.append(h("div", "subagent-meta", "Estado: " + status))
-    const tools = Array.isArray(sub.tools) ? sub.tools.filter((t) => t && typeof t.tool === "string") : []
-    if (tools.length) {
-      const ul = h("ul", "subagent-tools")
-      for (const t of tools) {
-        const li = h("li", "subagent-tool")
-        li.append(h("span", "subagent-tool-name", t.tool))
-        if (typeof t.title === "string" && t.title) li.append(h("span", "subagent-tool-title", t.title))
-        li.append(h("span", "subagent-tool-status", statusPt(t.status)))
-        ul.append(li)
-      }
-      body.append(h("div", "label", "Tools usadas:"))
-      body.append(ul)
-    } else {
-      body.append(h("div", "subagent-empty", "Sem tools registadas ainda."))
-    }
-    if (typeof sub.sessionID === "string" && sub.sessionID) {
-      body.append(h("div", "subagent-session", sub.sessionID))
-    }
-    details.append(body)
-    // Aberto enquanto corre (se ninguém o fechou ao re-renderizar); o estado
-    // que o utilizador escolheu ganha sempre que já tinha um bloco aberto/fechado.
-    if (wasOpen) details.open = true
-    else if (wasOpen === undefined && (sub.status === "running" || sub.status === "pending")) details.open = true
-    return details
-  }
+  // O bloco grande do subagente (T16) saiu com as linhas compactas (T36):
+  // a tool `task` é uma linha só e as tools da filha aparecem no expandido
+  // dessa linha (ver `toolExpandedContent`).
 
   function partClass(t) {
     return "part " + t.replace("-", "_")
@@ -1657,6 +2224,17 @@
       withScroll(() => blockFor(part.messageID).append(e.el))
     } else {
       e.part = part
+    }
+    // Duração das linhas `task` (T36): só conta a partir da primeira vez em
+    // que a tool aparece pendente/a correr nesta vista — uma task já
+    // concluída no histórico não ganha uma duração inventada.
+    if (part.type === "tool") {
+      if (!S.toolFirstSeen.has(part.id) && (part.status === "pending" || part.status === "running")) {
+        S.toolFirstSeen.set(part.id, Date.now())
+      }
+      if ((part.status === "completed" || part.status === "error") && !S.toolFinishedAt.has(part.id)) {
+        S.toolFinishedAt.set(part.id, Date.now())
+      }
     }
     markDirty(part.id)
   }
@@ -1680,10 +2258,16 @@
     const ids = Array.from(S.dirty)
     S.dirty.clear()
     withScroll(() => {
+      const toolMessages = new Set()
       for (const id of ids) {
         const e = S.parts.get(id)
-        if (e) renderPart(e)
+        if (e) {
+          if (e.part && e.part.type === "tool") toolMessages.add(e.part.messageID)
+          renderPart(e)
+        }
       }
+      // Leituras seguidas da mesma mensagem agrupam-se numa linha só (T36).
+      for (const messageID of toolMessages) relayoutReadingGroups(messageID)
     })
     // As tools task mudaram de estado: a pílula de subagentes segue (T35).
     renderComposerBar()
@@ -1816,6 +2400,10 @@
         S.slashButtonDraft = null
         agentsPop.classList.add("hidden")
         renderComposerBar()
+        S.toolExpanded.clear()
+        S.toolFirstSeen.clear()
+        S.toolFinishedAt.clear()
+        S.turnTotals.clear()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -1948,5 +2536,7 @@
   renderComposerBar()
   // A pílula de tempo actualiza-se a cada minuto sobre o início guardado.
   setInterval(updateSessionTime, 60000)
+  // A duração das linhas `task` a correr actualiza-se ao segundo (T36).
+  setInterval(tickToolDurations, 1000)
   post({ type: "ready" })
 })()

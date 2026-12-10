@@ -240,8 +240,15 @@ O objetivo é um chat informativo mas compacto, como o do Claude Code, e as alte
 - Cálculo das faixas de linhas por hunk em `src/core/` com testes; a parte `vscode` fica fina.
 - **Aceite quando:** gates; testes novos; integração passa; o orquestrador confirma num VS Code de teste (via comando `_test` só no build de integração) que as decorações e as CodeLens aparecem depois de um edit real do Ember.
 
+### T39 `/tools` command: list the tools the active model can use
+- New slash command `/tools` (local, handled by the extension, not sent to the model) that shows which tools the current agent + model gets from the OpenCode server.
+- Data: SDK v1 `client.tool.ids()` (`GET /experimental/tool/ids`) and `client.tool.list({ query: { provider, model } })` (`GET /experimental/tool`). Confirm both in `node_modules/@opencode-ai/sdk/dist/gen/sdk.gen.d.ts` and `types.gen.d.ts` first; probe the real server once with a script in `test/e2e/` (temp folder outside git, T06c guard) and record the real response shape in the report.
+- Output in the chat as a compact, collapsible block (same visual language as T36): header `Tools · <model> · N`, one line per tool with the name and the first sentence of its description; full description and parameter names on expand. Also note which tools the current permission mode would auto-approve, ask, or deny (from T14 `autoReply` and the agent: `plan` cannot edit).
+- Pure formatting in `src/core/toolsList.ts` with tests; contract changes in `src/protocol.ts` first; text only via `textContent`; UI strings in pt-PT.
+- Acceptance: gates; new tests; e2e probe passes against the real server; orchestrator renders the block.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T37 → T38`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.

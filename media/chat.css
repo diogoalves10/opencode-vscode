@@ -73,7 +73,7 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
 }
 .redo-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .redo-btn { flex: none; }
-.msg.assistant { display: flex; flex-direction: column; gap: 6px; }
+.msg.assistant { display: flex; flex-direction: column; gap: 2px; }
 .separator {
   text-align: center; color: var(--vscode-descriptionForeground);
   font-size: 0.85em; display: flex; align-items: center; gap: 8px;
@@ -125,49 +125,55 @@ pre.err { color: var(--vscode-errorForeground); }
 .reasoning summary { cursor: pointer; }
 .reason-body { white-space: pre-wrap; padding: 4px 0 0 12px; font-style: italic; }
 
-/* tools */
-.part.tool {
-  border: 1px solid var(--vscode-panel-border); border-radius: 4px;
-  padding: 4px 6px; font-size: 0.93em;
+/* tools compactas (T36): uma linha por tool, sem cartão nem badge */
+.part.tool { padding: 0; font-size: 0.93em; }
+.tool-line {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  background: none; border: 0; padding: 1px 2px; cursor: pointer;
+  text-align: left; color: inherit; font: inherit; min-width: 0;
 }
-.tool-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.tool-name { font-weight: 600; font-family: var(--vscode-editor-font-family, monospace); }
-.tool-title { color: var(--vscode-descriptionForeground); min-width: 0; overflow-wrap: anywhere; }
+.tool-line:hover { background: var(--vscode-list-hoverBackground, transparent); }
+.tool-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--vscode-descriptionForeground);
+}
+.tool-dot.pending { animation: tool-pulse 1.2s ease-in-out infinite; }
+.tool-dot.running { background: var(--vscode-focusBorder); animation: tool-pulse 1.2s ease-in-out infinite; }
+.tool-dot.completed { background: var(--vscode-charts-green); }
+.tool-dot.error { background: var(--vscode-charts-red); }
+@keyframes tool-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.tool-verb { flex: none; font-weight: 600; }
+.tool-arg {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tool-arg.mono { font-family: var(--vscode-editor-font-family, monospace); }
+.tool-extra { flex: none; color: var(--vscode-descriptionForeground); white-space: nowrap; }
+.tool-meta {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--vscode-descriptionForeground);
+}
+.tool-duration { flex: none; font-variant-numeric: tabular-nums; }
+.tool-summary {
+  margin-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--vscode-descriptionForeground); font-size: 0.85em;
+}
+.tool-expanded { margin: 2px 0 4px 16px; }
+.tool-expanded pre {
+  background: var(--vscode-textCodeBlock-background); border-radius: 3px;
+  max-height: 220px; overflow: auto;
+}
+.tool-child-line { display: flex; align-items: center; gap: 6px; padding: 1px 0; min-width: 0; }
+.tool-child-prefix { flex: none; color: var(--vscode-descriptionForeground); }
+.tool-child-summary {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--vscode-descriptionForeground); font-size: 0.85em;
+}
+.tool-child-empty { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 2px; }
 .file-link {
   background: none; border: 0; padding: 0; cursor: pointer; text-align: left;
   color: var(--vscode-textLink-foreground, var(--vscode-focusBorder));
   text-decoration: underline; overflow-wrap: anywhere; min-width: 0;
 }
-.badge {
-  margin-left: auto; font-size: 0.8em; padding: 0 6px; border-radius: 8px;
-  background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
-}
-.badge.completed { background: var(--vscode-charts-green); color: var(--vscode-editor-background); }
-.badge.error { background: var(--vscode-charts-red); color: var(--vscode-editor-background); }
-.badge.running { background: var(--vscode-charts-yellow); color: var(--vscode-editor-background); }
-.tool-body { margin-top: 4px; }
-.tool-body summary { cursor: pointer; color: var(--vscode-descriptionForeground); }
-.tool-body pre { background: var(--vscode-textCodeBlock-background); border-radius: 3px; max-height: 220px; overflow: auto; }
-
-/* subagente da tool task (T16) */
-.subagent {
-  margin-top: 4px; padding-left: 8px;
-  border-left: 3px solid var(--vscode-panel-border);
-}
-.subagent summary { cursor: pointer; color: var(--vscode-descriptionForeground); }
-.subagent-head { font-weight: 600; color: var(--vscode-foreground); overflow-wrap: anywhere; }
-.subagent-body { padding: 2px 0 2px 8px; }
-.subagent-meta { color: var(--vscode-descriptionForeground); font-size: 0.85em; }
-.subagent-tools { margin: 2px 0 4px; padding-left: 18px; }
-.subagent-tool { display: flex; align-items: baseline; gap: 6px; padding: 1px 0; }
-.subagent-tool-name { flex: none; font-weight: 600; font-family: var(--vscode-editor-font-family, monospace); }
-.subagent-tool-title { min-width: 0; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
-.subagent-tool-status { flex: none; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
-.subagent-session {
-  font-family: var(--vscode-editor-font-family, monospace); font-size: 0.8em;
-  color: var(--vscode-descriptionForeground); overflow-wrap: anywhere;
-}
-.subagent-empty { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 4px; }
 .label { color: var(--vscode-descriptionForeground); font-size: 0.85em; margin: 4px 0 2px; }
 .spinner {
   width: 10px; height: 10px; border-radius: 50%; flex: none;
@@ -177,14 +183,18 @@ pre.err { color: var(--vscode-errorForeground); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; border-top-color: var(--vscode-charts-yellow); }
+  .tool-dot.pending, .tool-dot.running { animation: none; }
 }
 
 /* patch */
 .part.patch { border-left: 3px solid var(--vscode-charts-green); padding-left: 8px; }
 .files { margin: 0; padding-left: 16px; }
 
-/* step-finish */
-.part.step_finish { color: var(--vscode-descriptionForeground); font-size: 0.8em; }
+/* custo do turno (T36): uma linha discreta por turno do assistente */
+.turn-total {
+  color: var(--vscode-descriptionForeground); font-size: 0.8em;
+  text-align: right; padding-right: 2px;
+}
 
 /* permissões */
 .permission {
