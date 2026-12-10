@@ -247,8 +247,15 @@ O objetivo é um chat informativo mas compacto, como o do Claude Code, e as alte
 - Pure formatting in `src/core/toolsList.ts` with tests; contract changes in `src/protocol.ts` first; text only via `textContent`; UI strings in pt-PT.
 - Acceptance: gates; new tests; e2e probe passes against the real server; orchestrator renders the block.
 
+### T40 Release 0.4.0
+- Bump `package.json` (and `package-lock.json` root entries) to `0.4.0`.
+- README (pt-PT, same style as the existing sections): document T36 (compact tool lines, grouped reads, per-turn total), T39 (`/tools` and what the permission badges mean, including that OpenCode allows everything by default unless `permission` is set in `opencode.jsonc`, and that the `plan` agent denies edits), T37 (inline diffs in the chat and the "ficheiros alterados" bar), T38 (editor highlights, CodeLens Manter/Desfazer/Ver diff per file and per block, commands `opencodeChat.nextChange`/`previousChange` without default keybindings, works with and without git). Update the commands/shortcuts table.
+- Add `CHANGELOG.md` (pt-PT) with 0.3.0 and 0.4.0 entries, short bullets; make sure `.vscodeignore` ships it.
+- `npm run package`; paste the `vsce ls` output (use `node node_modules/@vscode/vsce/vsce ls`) in the report. Package must contain only `dist/`, `media/`, `package.json`, `README.md`, `CHANGELOG.md`.
+- Acceptance: gates; package built as `opencode-chat-0.4.0.vsix`; orchestrator runs the integration test.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
