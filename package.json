@@ -2,7 +2,7 @@
   "name": "opencode-chat",
   "displayName": "OpenCode Chat (privado)",
   "description": "Chat na sidebar do VS Code para o OpenCode CLI v1 (opencode serve), com modelos do OpenCode Go.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "local",
   "private": true,
   "license": "UNLICENSED",

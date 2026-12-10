@@ -12,7 +12,7 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 - Ao abrires o painel **OpenCode** na Activity Bar, a extensão arranca o `opencode serve` em `127.0.0.1:4096`, com a pasta aberta como projeto.
 - O servidor fica protegido por uma senha aleatória (basic auth), gerada a cada arranque.
 - O chat usa o SDK `@opencode-ai/sdk@1.19.6`: o prompt é assíncrono e a resposta chega em streaming por SSE.
-- As edições e os comandos `bash` pedem aprovação, segundo a configuração de permissões do OpenCode. Podes permitir uma vez, permitir sempre ou rejeitar.
+- As edições e os comandos `bash` seguem a configuração de permissões do OpenCode em `opencode.jsonc` (`permission`): por omissão o OpenCode permite tudo, por isso sem essa configuração não aparece pedido de aprovação; quando uma chave está em `ask`, o pedido aparece no chat e podes permitir uma vez, permitir sempre ou rejeitar (ver `/tools` e "Modos de permissão" abaixo).
 - O seletor de modelo usa o formato `provider/modelo`:
   - `gateway/...`: passa pelo proxy `llm-gateway`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
   - `opencode-go/...`: vai direto ao OpenCode Go, sem proxy.
@@ -30,7 +30,7 @@ Por baixo da caixa de texto há uma barra única, da esquerda para a direita:
 - **`+`**: anexar um ficheiro ou a seleção — abre o mesmo menu do `@` (ver abaixo);
 - **`/`**: abre o menu de comandos de barra (ver "Comandos de barra");
 - **tempo da sessão**: tempo decorrido desde a primeira mensagem da sessão ativa (ex.: `57m`), atualizado a cada minuto;
-- **pílula de subagentes**: `● N subagentes` (`1 subagente` no singular), com o número de subagentes (tools `task`) a correr agora e o ponto aceso quando esse número é maior que zero; um clique mostra a lista de subagentes da sessão (título e estado) e clicar numa entrada foca o bloco desse subagente na conversa;
+- **pílula de subagentes**: `● N subagentes` (`1 subagente` no singular), com o número de subagentes (tools `task`) a correr agora e o ponto aceso quando esse número é maior que zero; um clique mostra a lista de subagentes da sessão (título e estado) e clicar numa entrada foca a linha da tool `task` desse subagente na conversa;
 - **pílula do modelo**: nome curto do modelo ativo e, se existir, a variante/esforço em cinzento (ex.: `muse-ember  Medium`); um clique abre o seletor de modelos;
 - **pílula do modo** (à direita): ícone e nome do modo de permissão atual (`Perguntar`, `Aceitar edições` ou `Plan`); um clique alterna o modo, como o `Shift+Tab` no input;
 - **enviar**: a seta para cima envia (ou põe em fila, se o agente estiver ocupado); durante um turno vira o botão de parar.
@@ -47,6 +47,17 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 - Com `/` no início do input aparece um menu filtrável (setas, **Enter** ou **Tab** escolhem, **Esc** fecha); o botão `/` da barra do compositor abre o mesmo menu.
 - Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/plan` e `/build` (mudar de agente), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
 
+#### `/tools`: ferramentas do modelo ativo
+
+- `/tools` é um comando **local**, tratado pela extensão e **não enviado ao modelo**: mostra, num bloco colapsável no chat com cabeçalho `Tools · <modelo> · N`, as ferramentas que o agente e o modelo atuais recebem do servidor OpenCode — uma linha por ferramenta, com o nome e a primeira frase da descrição; expandir uma linha mostra a descrição completa e os nomes dos parâmetros.
+- Junto de cada ferramenta, um rótulo indica o efeito do modo de permissão atual, do agente ativo e da configuração de permissões do servidor:
+  - **livre**: sem chave de permissão (ex.: `read`, `glob`, `grep`, `list`, `task`, `skill`) ou com a chave em `allow` na configuração do servidor — nunca pede aprovação;
+  - **automática**: a configuração do servidor está em `ask`, mas o modo **Aceitar edições** auto-aprova a chave `edit` nesta sessão (em qualquer modo, `bash` e `webfetch` nunca são auto-aprovados);
+  - **pergunta**: a configuração do servidor está em `ask` e o modo atual não auto-aprova — cada uso pede aprovação no chat;
+  - **negada**: a configuração do servidor está em `deny`, ou é o agente `plan`, que **nega as edições por omissão** (as tools `edit`/`write`/`patch`/`apply_patch`/`multiedit` aparecem negadas, salvo se a configuração do servidor disser outra coisa);
+  - **depende do comando**: a `bash` está definida na configuração do servidor como um mapa por comando — o efeito varia com o comando concreto.
+- Por trás destes rótulos está a configuração de permissões do OpenCode em `opencode.jsonc`: **por omissão o OpenCode permite tudo** — sem `permission` definido, as chaves `edit`, `bash` e `webfetch` valem `allow` e não aparece nenhum pedido. Só quando defines `permission` (em `allow`/`ask`/`deny`, no global ou por agente, ganhando o do agente ativo) é que uma ferramenta passa a perguntar ou fica negada — com a exceção do agente `plan`, cuja omissão para a `edit` é `deny`. A linha de resumo do bloco (`Livres: N · Perguntam: … · Automáticas: … · Negadas: … · Depende do comando: …`, só com os grupos não vazios) junta o mesmo efeito por grupo.
+
 ### Menções (`@`) e contexto implícito
 
 - Ao escrever `@` no input aparece um menu de ficheiros do workspace (com `@` sozinho a listar ficheiros do workspace); as setas e **Enter** escolhem, e a escolha entra como chip de ficheiro na próxima mensagem. Referências como `@src/a.ts#L10-20` incluem as linhas indicadas.
@@ -60,7 +71,7 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 
 Um seletor de modo (pílula na barra do compositor ou `Shift+Tab` no input, que cicla `Perguntar → Aceitar edições → Plan`):
 
-- **Perguntar** (o modo habitual): cada pedido de edição ou de `bash` aparece no chat para aprovar uma vez, sempre ou rejeitar;
+- **Perguntar** (o modo habitual): cada pedido de edição ou de `bash` aparece no chat para aprovar uma vez, sempre ou rejeitar — quando a configuração de permissões do servidor está em `ask`; por omissão o OpenCode permite tudo (sem `permission` em `opencode.jsonc` não chega a haver pedido, ver `/tools`);
 - **Aceitar edições**: responde automaticamente `always` às permissões `edit` desta sessão, **sem perguntar** — aviso: as edições do agente são aplicadas sem a tua aprovação prévia nesse modo; usa-o só quando quiseres mesmo esse comportamento;
 - **Plan**: usa o agente `plan` (só planeia); sair deste modo volta ao agente `build`.
 
@@ -75,12 +86,28 @@ Em qualquer modo, `bash` **nunca** é aprovado automaticamente: os comandos cont
 - Com o agente ocupado, **Enter** põe a mensagem em fila (visível por cima do input e removível com o `×`); ela é enviada quando o agente passa a `idle`. Se um erro de quota parar a fila, podes **Retomar fila** ou **Limpar**.
 - **Esc** no input para o agente; **↑** com o input vazio recupera a tua última mensagem.
 
-### Alterações (diffs da sessão)
+### Tools compactas
 
-- A secção **“Alterações”**, por cima do input, lista os ficheiros mudados pela sessão, com as linhas adicionadas/removidas (`+`/`-`):
-  - **Ver diff**: abre o diff entre o conteúdo anterior (documento virtual) e o ficheiro atual;
-  - **Manter**: tira o ficheiro da lista;
-  - **Desfazer**: repõe o conteúdo anterior, com confirmação (um documento com alterações não guardadas não é reposto).
+- Cada tool é **uma linha** sem cartão nem texto de estado: ponto de estado (cinzento pendente, acento a pulsar a correr, verde concluído, vermelho erro) + verbo + argumento curto — ex.: `● Read README.md`, `● Bash New-Item -ItemType Directory …` (só a primeira linha do comando, em mono e com reticências), `● Edit src/x.ts +3 −1`, `● Skill deep-research`, `● Grep "padrão" em src/`.
+- Abaixo da linha, só quando há um resultado útil, aparece um resumo recolhido de uma linha ao estilo `⎿ 12 linhas` ou `⎿ erro: <primeira linha do erro>`. Clicar na linha (ou **Enter**/**Espaço**, com `aria-expanded`) expande a entrada e a saída completas; recolhida por omissão.
+- Tools de leitura seguidas (`read`, `glob`, `grep`, `list`) agrupam-se numa linha — ex.: `Leu 3 ficheiros, pesquisou 2 padrões` — expansível para as linhas individuais indentadas.
+- Uma tool `task` é a linha `● Task <título> · <agente> · N tools · <duração>`, com o ponto a pulsar enquanto corre; expandida, mostra as tools da sessão filha como linhas indentadas. O bloco grande de subagente desapareceu: o id da sessão filha fica só no `title` (tooltip) da linha.
+- Já não há linha de custo por passo: no fim de cada turno do assistente fica **uma** linha discreta com o total do turno (ex.: `in 28,6k · out 167 · $0,00`); o detalhe por passo (input, output, reasoning, cache e custo) fica no `title` dessa linha.
+
+### Alterações (diffs no chat e barra de ficheiros alterados)
+
+- A tool de edição mostra o **diff inline** no chat, por baixo da sua linha compacta: a própria linha da tool traz o caminho do ficheiro (clicável), as contagens `+N −M`, o marcador `novo` quando o ficheiro foi criado e os botões **Ver diff**, **Manter** e **Desfazer** à direita (que descem para a linha de baixo quando o painel é estreito); o corpo traz as linhas `+`/`−` coloridas pelas variáveis do tema de diff, com números de linha, o contexto longo recolhido (`… N linhas …`) e no máximo cerca de 30 linhas visíveis, com **Mostrar tudo** para expandir. Depois de **Manter** ou **Desfazer**, o corpo recolhe-se de novo e fica só a linha da tool, com o rótulo `mantido`/`desfeito`.
+  - **Ver diff**: abre o diff do VS Code entre o conteúdo anterior (documento virtual) e o ficheiro atual;
+  - **Manter**: tira o ficheiro da lista de alterações, sem tocar no disco;
+  - **Desfazer**: repõe o conteúdo anterior nesse ficheiro, com confirmação (um documento com alterações não guardadas não é reposto; um ficheiro criado nesta sessão é apagado). Nunca usa `session.revert`.
+- Por cima do compositor, a barra recolhível de ficheiros alterados (`N ficheiros alterados +A −D`, com **Manter tudo** / **Desfazer tudo**) substitui o antigo painel de alterações: ao expandir, lista cada ficheiro mudado pela sessão com as suas contagens e os mesmos **Ver diff** / **Manter** / **Desfazer** por ficheiro. **Desfazer tudo** pede uma só confirmação e repõe todos os ficheiros listados (os criados nesta sessão são apagados). O diff inline vem do metadata da tool de edição e, quando não vem, do `session.diff` da sessão.
+
+### Alterações no editor
+
+- Quando o agente altera um ficheiro aberto — ou um que abras depois — o editor mostra essas alterações: as linhas adicionadas/alteradas com o fundo de linha inserida do tema e uma marca na régua vertical (`overviewRuler`), e as linhas removidas como uma marca na margem junto à linha onde estavam, com o texto antigo no hover (passar o rato sobre a marca).
+- No topo do ficheiro e por cada bloco alterado há CodeLens **Manter | Desfazer | Ver diff**, com a mesma lógica dos botões do chat: **Manter** desmarca sem tocar no disco e **Desfazer** por bloco repõe só esse bloco (`reverseApply` só desse hunk, com confirmação e recusa de editor sujo), deixando o resto das alterações como está; **Ver diff** abre o diff do ficheiro inteiro. As decorações e as CodeLens desaparecem ao Manter/Desfazer (do ficheiro ou do bloco), ao trocar de sessão, ou quando o ficheiro é editado de forma a que o bloco já não bate certo com o patch.
+- Funciona **com ou sem git**: com git, a partir dos snapshots/`session.diff` da sessão; sem git, a partir do diff que a própria tool de edição traz no metadata — quando esse patch está completo e ainda bate certo com o ficheiro atual, caso contrário o bloco simplesmente não decora (nunca se escreve pelo Desfazer se não bate certo).
+- Para navegar entre alterações, os comandos **`OpenCode: Alteração seguinte`** (`opencodeChat.nextChange`) e **`OpenCode: Alteração anterior`** (`opencodeChat.previousChange`) saltam de bloco em bloco no editor ativo; **não têm atalho de teclado por omissão** — atribui-lhes um nas Definições do teclado se os quiseres com tecla.
 
 ### Blocos de código
 
@@ -93,6 +120,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 ### Contexto e custo
 
 - O cabeçalho mostra os tokens da última resposta (input + cache) face ao limite de contexto do modelo, em percentagem, e o custo acumulado da sessão. A partir de 80% aparece um aviso com um botão para `/compact`.
+- No fim de cada turno do assistente, uma linha discreta traz o total desse turno (ex.: `in 28,6k · out 167 · $0,00`) — não há linha de custo por passo; o detalhe por passo fica no `title` dessa linha.
 
 ### Limitação conhecida: root único
 
@@ -105,7 +133,8 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
   - Aviso de conflito: `Ctrl+I` também é o atalho do inline chat do Copilot. O nosso está registado apenas com o editor em foco e sem o inline chat visível (`editorTextFocus && !inlineChatVisible`), por isso não dispara enquanto o do Copilot está aberto — mas com o Copilot desligado, ou sem o inline dele aberto, os dois disputam a mesma tecla; nesse caso usa o comando pelo menu de contexto ou muda um dos atalhos nas Definições do teclado.
 - Na lâmpada do editor (`Ctrl+.`): "Corrigir com OpenCode" sobre um diagnóstico envia a mensagem do erro, o ficheiro e as linhas ao agente `build` — e abre o diff do ficheiro no fim, como no inline; com texto selecionado, "Explicar com OpenCode" pergunta sobre a seleção ao agente `plan`. Só aparece em ficheiros do projeto.
 - No menu de contexto do editor: "Adicionar seleção", "Adicionar ficheiro" e "Chat inline".
-- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`.
+- `OpenCode: Alteração seguinte` (`opencodeChat.nextChange`) e `OpenCode: Alteração anterior` (`opencodeChat.previousChange`) saltam entre os blocos de alteração do agente no editor ativo (ver "Alterações no editor"). **Sem atalho de teclado por omissão**: atribui-lhes um nas Definições do teclado se quiseres.
+- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`.
 
 ## Definições
 
@@ -135,8 +164,9 @@ code --install-extension .\opencode-chat-<versão>.vsix --force
 - `src/server.ts`: processo `opencode serve`.
 - `src/opencodeClient.ts`: ligação ao SDK (sessões, prompt, permissões, eventos).
 - `src/chatView.ts`: webview e o estado do chat.
+- `src/editorDecorations.ts`: decorações e CodeLens das alterações do agente no editor.
 - `src/context.ts`: seleção e ficheiro do editor.
 - `src/protocol.ts` e `src/bridgeTypes.ts`: contratos entre as partes.
-- `src/core/`: lógica pura e testável (sem imports de `vscode`), incluindo a barra do compositor (`composerBar.ts`).
+- `src/core/`: lógica pura e testável (sem imports de `vscode`), incluindo a barra do compositor (`composerBar.ts`), as tools compactas (`toolSummary.ts`), os diffs inline (`inlineDiff.ts`), o mapeamento de blocos no editor (`editorChanges.ts`) e a lista do `/tools` (`toolsList.ts`).
 - `media/chat.js` e `media/chat.css`: interface do chat.
 - `test/unit/`: testes unitários; `test/e2e/` e `test/integration/`: testes com OpenCode/VS Code reais.

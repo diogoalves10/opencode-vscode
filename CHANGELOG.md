@@ -1,0 +1,20 @@
+# Changelog
+
+Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
+
+## [0.4.0] - 2026-12-10
+
+- Tools compactas ao estilo Claude Code: uma linha por tool (estado, verbo e argumento curto), resumo `⎿` de uma linha, tools de leitura agrupadas, linha `Task` compacta e um único total de tokens/custo por turno.
+- Novo comando `/tools`: lista local, no chat, as ferramentas do modelo e agente ativos, com o efeito das permissões (livre, automática, pergunta, negada, depende do comando) segundo o modo, o agente e a configuração `permission` do servidor.
+- Diffs inline no chat ao estilo Copilot: bloco de diff na tool de edição (Ver diff, Manter, Desfazer, Mostrar tudo) e barra recolhível `N ficheiros alterados +A −D` com Manter tudo / Desfazer tudo, a substituir o painel de alterações anterior.
+- Alterações no editor ao estilo Copilot: linhas adicionadas com fundo e marca na régua, linhas removidas na margem com o texto antigo no hover, e CodeLens Manter | Desfazer | Ver diff no topo do ficheiro e por bloco — com ou sem git.
+- Comandos `opencodeChat.nextChange` / `opencodeChat.previousChange` para navegar entre alterações, sem atalho de teclado por omissão.
+
+## [0.3.0] - 2026-12-09
+
+- Sessões persistidas (retomar e apagar), comandos de barra `/` e menções `@` com autocomplete.
+- Lista de tarefas ao vivo, modos de permissão (Perguntar, Aceitar edições, Plan), contexto/custo no cabeçalho, subagentes visíveis, checkpoints com refazer e fila de mensagens.
+- Revisão de alterações da sessão (Ver diff, Manter, Desfazer), contexto implícito do ficheiro ativo, chat inline com `Ctrl+I` e code actions "Corrigir com OpenCode" / "Explicar com OpenCode".
+- Ações nos blocos de código (Copiar, Inserir no cursor, Aplicar ao ficheiro, Correr no terminal) e geração de mensagem de commit na vista Source Control.
+- Modelos dinâmicos a partir dos providers configurados, barra de estado do servidor/modelo e barra do compositor ao estilo Claude Code.
+- Correções de permissões no formato real do servidor, de quota/limite por minuto, de permissões pendentes ao recriar o webview e de segurança de caminhos; testes unitários, e2e com o servidor real isolado em pasta temporária, e integração no VS Code.
