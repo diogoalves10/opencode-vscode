@@ -280,8 +280,15 @@ Do:
 - Tests: pure routing/ownership logic in `src/core/` (e.g. `conversations.ts`: which controller owns which session, moving a session from sidebar to tab, no double ownership) with unit tests. Integration test (`--test-commands` build): open a tab via the command, send a tiny prompt in the tab and one in the sidebar, assert each answer lands only in its own conversation (expose a `_test` command that returns per-controller rendered message IDs).
 - Acceptance: gates; new tests; integration passes; orchestrator renders a panel and the sidebar side by side.
 
+### T43 Release 0.5.0
+- Bump `package.json` and the root entries of `package-lock.json` to `0.5.0`.
+- README (pt-PT, same style): document T41 (effort pill, menu order, `/effort`, `opencodeChat.cycleEffort` without default keybinding, choice saved per model, variant on the turn total; models without `variants` hide the pill; how to declare `variants` for custom providers in `opencode.jsonc`, with a short example using `reasoningEffort`) and T42 (open the chat in an editor tab: editor-title button, command, sidebar "move to tab" button; each tab is an independent conversation; tabs survive a window reload; closing a tab leaves pending permissions on the server). Update the commands table.
+- `CHANGELOG.md`: add a `0.5.0` entry (short pt-PT bullets).
+- `npm run package`; paste `node node_modules/@vscode/vsce/vsce ls` in the report. Package must contain only `dist/`, `media/`, `package.json`, `README.md`, `CHANGELOG.md`.
+- Acceptance: gates; `opencode-chat-0.5.0.vsix` built; orchestrator runs the integration test.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
