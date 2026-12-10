@@ -16,6 +16,7 @@
   "main": "./dist/extension.js",
   "activationEvents": [
     "onView:opencodeChat.view",
+    "onWebviewPanel:opencodeChat.panel",
     "onStartupFinished"
   ],
   "contributes": {
@@ -91,6 +92,16 @@
         "command": "opencodeChat.cycleEffort",
         "title": "OpenCode: Alternar esforço",
         "icon": "$(zap)"
+      },
+      {
+        "command": "opencodeChat.openInEditor",
+        "title": "OpenCode: Abrir chat num separador",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "opencodeChat.moveConversationToEditor",
+        "title": "OpenCode: Mover conversa para um separador",
+        "icon": "$(open-preview)"
       }
     ],
     "menus": {
@@ -98,6 +109,16 @@
         {
           "command": "opencodeChat.codeAction",
           "when": "false"
+        },
+        {
+          "command": "opencodeChat.moveConversationToEditor",
+          "when": "false"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "opencodeChat.openInEditor",
+          "group": "navigation"
         }
       ],
       "scm/title": [
@@ -107,6 +128,11 @@
         }
       ],
       "view/title": [
+        {
+          "command": "opencodeChat.moveConversationToEditor",
+          "when": "view == opencodeChat.view",
+          "group": "navigation"
+        },
         {
           "command": "opencodeChat.newSession",
           "when": "view == opencodeChat.view",

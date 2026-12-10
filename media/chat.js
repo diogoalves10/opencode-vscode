@@ -23,6 +23,9 @@
     models: [],
     model: saved.model || "",
     agent: saved.agent || "",
+    // Sessão desta conversa (T42): entra no estado guardado para o
+    // serializador religar um separador restaurado à mesma sessão.
+    sessionID: saved.sessionID || "",
     // O modo não se guarda no estado da vista: vive só em memória na extensão
     // e cada arranque começa em "ask" (vem no `init`).
     mode: "",
@@ -116,7 +119,7 @@
   }
   function saveState() {
     // Sem o modo: persiste-lo aqui faria um acceptEdits sobreviver ao rearranque.
-    vscode.setState({ model: S.model, agent: S.agent })
+    vscode.setState({ model: S.model, agent: S.agent, sessionID: S.sessionID })
   }
   function esc(s) {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
@@ -2979,6 +2982,10 @@
         setStatus(m.state, m.message)
         break
       case "sessionReset":
+        // A sessão desta conversa (T42): guardada já, para um separador
+        // serializado voltar a ligar a esta mesma sessão após um reload.
+        S.sessionID = m.sessionID || ""
+        saveState()
         list.textContent = ""
         S.parts.clear()
         S.blocks.clear()

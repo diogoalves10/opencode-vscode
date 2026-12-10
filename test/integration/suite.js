@@ -329,6 +329,76 @@ async function run() {
     return `blocos=${blocksSeen}, faixas adicionadas=${addedSeen}, Manter limpa as decorações`;
   });
 
+  // 8) Duas conversas isoladas (T42): um separador do editor e a sidebar
+  //    têm sessões distintas e cada resposta só pinta na sua conversa —
+  //    os ids mostrados ao webview de cada uma (comando interno
+  //    `_test.conversations`) não se cruzam.
+  await step("separador e sidebar têm conversas isoladas (T42)", async () => {
+    if (!serverStarted) {
+      throw new Error("saltado: o passo do servidor falhou (sem servidor não há prompt)");
+    }
+    commands = await vscode.commands.getCommands();
+    for (const id of [
+      "opencodeChat.openInEditor",
+      "opencodeChat._test.openPanel",
+      "opencodeChat._test.sendToPanel",
+      "opencodeChat._test.conversations",
+    ]) {
+      assert.ok(commands.includes(id), `${id} não está registado`);
+    }
+    const panelInfo = await vscode.commands.executeCommand("opencodeChat._test.openPanel");
+    assert.equal(panelInfo.kind, "panel", `o separador devia ser kind panel: ${truncate(JSON.stringify(panelInfo), 300)}`);
+    assert.ok(
+      typeof panelInfo.sessionID === "string" && panelInfo.sessionID !== "",
+      `separador sem sessão: ${truncate(JSON.stringify(panelInfo), 300)}`,
+    );
+    const panelResult = await vscode.commands.executeCommand("opencodeChat._test.sendToPanel", {
+      text: PROMPT_TEXT,
+      modelID: PROMPT_MODEL,
+      agent: "build",
+    });
+    assert.ok(
+      panelResult && panelResult.sessionID === panelInfo.sessionID,
+      `a resposta do separador veio de outra sessão: ${truncate(JSON.stringify(panelResult), 300)}`,
+    );
+    assert.match(
+      String(panelResult.text ?? ""),
+      /ok/i,
+      `o separador devia responder "ok", veio ${truncate(JSON.stringify(panelResult.text), 200)}`,
+    );
+    const sidebarResult = await vscode.commands.executeCommand("opencodeChat._test.sendPrompt", {
+      text: PROMPT_TEXT,
+      modelID: PROMPT_MODEL,
+      agent: "build",
+    });
+    assert.ok(
+      sidebarResult && sidebarResult.sessionID !== panelInfo.sessionID,
+      `sidebar e separador partilham a sessão ${panelInfo.sessionID}`,
+    );
+    const conversations = await vscode.commands.executeCommand("opencodeChat._test.conversations");
+    const sidebar = conversations.find((c) => c.kind === "sidebar");
+    const panel = conversations.find((c) => c.id === panelInfo.id);
+    assert.ok(sidebar, `sem conversa da sidebar: ${truncate(JSON.stringify(conversations), 500)}`);
+    assert.ok(panel, `sem conversa do separador ${panelInfo.id}: ${truncate(JSON.stringify(conversations), 500)}`);
+    assert.equal(panel.sessionID, panelInfo.sessionID);
+    assert.equal(sidebar.sessionID, sidebarResult.sessionID);
+    const panelRendered = new Set(panel.renderedMessageIDs);
+    const sidebarRendered = new Set(sidebar.renderedMessageIDs);
+    const overlap = [...panelRendered].filter((id) => sidebarRendered.has(id));
+    assert.deepEqual(overlap, [], `ids pintados nas duas conversas: ${overlap.join(", ")}`);
+    const partIDs = (result) =>
+      (result.parts ?? []).map((p) => p.id).filter((id) => typeof id === "string" && id !== "");
+    for (const id of partIDs(panelResult)) {
+      assert.ok(panelRendered.has(id), `part ${id} do separador não foi pintada nele`);
+      assert.ok(!sidebarRendered.has(id), `part ${id} do separador foi pintada na sidebar`);
+    }
+    for (const id of partIDs(sidebarResult)) {
+      assert.ok(sidebarRendered.has(id), `part ${id} da sidebar não foi pintada nela`);
+      assert.ok(!panelRendered.has(id), `part ${id} da sidebar foi pintada no separador`);
+    }
+    return `sidebar ${sidebar.sessionID}, separador ${panel.sessionID}, ${panelRendered.size} ids só no separador`;
+  });
+
   if (failures.length > 0) {
     throw new Error(
       `[integration] ${failures.length} passo(s) falharam:\n  - ${failures.join("\n  - ")}`,

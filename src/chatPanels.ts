@@ -1,0 +1,205 @@
+/**
+ * Separadores do chat no editor (T42): cada painel é uma conversa
+ * independente — controlador próprio sobre a runtime partilhada, mesmo
+ * CSP/nonce/raízes de recursos da sidebar, título da sessão. Vários
+ * separadores podem coexistir com a sidebar; o encaminhamento por sessão
+ * (nunca pintar a sessão A no separador B) é da runtime/`conversations.ts`.
+ * Fechar um separador desliga só o controlador dele: a sessão no servidor
+ * e as permissões pendentes ficam intactas (não são rejeitadas) e voltam
+ * a aparecer se a sessão for reaberta — ver o README.
+ */
+import { randomUUID } from "node:crypto"
+import * as vscode from "vscode"
+import { panelTitle, parsePanelState, type PanelState } from "./core/conversations"
+import { ConversationController, type ChatRuntime } from "./conversation"
+
+interface OpenPanel {
+  panel: vscode.WebviewPanel
+  controller: ConversationController
+}
+
+/** Fotografia de uma conversa para os comandos internos de teste (T42). */
+export interface ConversationTestSnapshot {
+  id: string
+  kind: string
+  sessionID?: string
+  renderedMessageIDs: string[]
+}
+
+export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelState>, vscode.Disposable {
+  static readonly viewType = "opencodeChat.panel"
+
+  private readonly panels = new Map<string, OpenPanel>()
+
+  constructor(
+    private readonly runtime: ChatRuntime,
+    context: vscode.ExtensionContext,
+  ) {
+    this.mediaRoot = vscode.Uri.joinPath(context.extensionUri, "media")
+    this.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "icon.svg")
+    // Título do separador = título da sessão: sempre que a conversa do
+    // painel muda de sessão ou aprende o título, refresca-se o título dele.
+    this.runtime.onSessionChanged = (controller) => {
+      if (controller.kind === "panel") void this.refreshTitle(controller)
+    }
+  }
+
+  private readonly mediaRoot: vscode.Uri
+  private readonly iconPath: vscode.Uri
+
+  /**
+   * Abre uma conversa nova num separador (`opencodeChat.openInEditor`):
+   * ao lado do editor activo (`Beside`), ou na coluna activa se não houver
+   * editor de texto. Devolve o controlador criado.
+   */
+  async openInEditor(): Promise<ConversationController> {
+    const column = vscode.window.activeTextEditor
+      ? vscode.ViewColumn.Beside
+      : vscode.ViewColumn.Active
+    const panel = vscode.window.createWebviewPanel(
+      ChatPanelManager.viewType,
+      panelTitle(),
+      column,
+      {
+        enableScripts: true,
+        localResourceRoots: [this.mediaRoot],
+        retainContextWhenHidden: true,
+      },
+    )
+    const controller = this.adoptPanel(panel, {})
+    panel.reveal(column, false)
+    return controller
+  }
+
+  /**
+   * Move a conversa actual da sidebar para um separador novo (botão da
+   * sidebar, T42): a propriedade da sessão transfere-se atomicamente para
+   * o controlador do painel, a sidebar larga a sessão e cria logo uma
+   * nova. A conversa continua a mesma no servidor; só muda quem a pinta.
+   */
+  async moveSidebarConversationToEditor(): Promise<ConversationController | undefined> {
+    const sidebar = this.runtime
+      .allControllers()
+      .find((c) => c.kind === "sidebar")
+    if (!sidebar) return undefined
+    try {
+      await sidebar.testEnsureConnected()
+    } catch (err) {
+      void vscode.window.showErrorMessage(
+        `Não foi possível ligar ao servidor: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return undefined
+    }
+    const sid = sidebar.activeSessionID
+    const bridge = this.runtime.bridge
+    if (!sid || !bridge) return this.openInEditor()
+    const knownTitle = sidebar.sessionTitle
+    const column = vscode.window.activeTextEditor
+      ? vscode.ViewColumn.Beside
+      : vscode.ViewColumn.Active
+    const panel = vscode.window.createWebviewPanel(
+      ChatPanelManager.viewType,
+      panelTitle(knownTitle, sid),
+      column,
+      {
+        enableScripts: true,
+        localResourceRoots: [this.mediaRoot],
+        retainContextWhenHidden: true,
+      },
+    )
+    const controller = this.adoptPanel(panel, { sessionID: sid })
+    // Transferência síncrona (sem awaits no meio): o registo passa a sessão
+    // ao painel, a sidebar larga-a e o painel toma-a — nunca há duas
+    // conversas a reclamar a mesma sessão nem um vazio de encaminhamento
+    // entre elas. O `adoptSession` só repõe depois pelo histórico.
+    this.runtime.registry.transfer(sid, controller.id)
+    sidebar.detachSessionForMove()
+    if (knownTitle) controller.noteSessionTitle(knownTitle)
+    void controller.adoptSession(bridge, sid, true, knownTitle)
+    panel.reveal(column, false)
+    await sidebar.newSessionFromScratch()
+    return controller
+  }
+
+  /** Último separador aberto (para os comandos internos de teste). */
+  latestPanelController(): ConversationController | undefined {
+    let latest: ConversationController | undefined
+    for (const entry of this.panels.values()) latest = entry.controller
+    return latest
+  }
+
+  /** Fotografia de todas as conversas (só testes de integração T42). */
+  conversationsSnapshot(): ConversationTestSnapshot[] {
+    return this.runtime.allControllers().map((c) => ({
+      id: c.id,
+      kind: c.kind,
+      sessionID: c.activeSessionID,
+      renderedMessageIDs: c.testRenderedMessageIDs(),
+    }))
+  }
+
+  dispose(): void {
+    for (const entry of [...this.panels.values()]) entry.panel.dispose()
+    this.panels.clear()
+  }
+
+  // ---------- Serialização (tabs sobrevivem a um reload da janela) ----------
+
+  deserializeWebviewPanel(
+    panel: vscode.WebviewPanel,
+    state: PanelState,
+  ): Thenable<void> {
+    // O estado vem do `setState` do webview (`sessionReset` guarda a
+    // sessão): sem sessão válida, o separador arranca com uma nova.
+    this.adoptPanel(panel, parsePanelState(state))
+    return Promise.resolve()
+  }
+
+  // ---------- Internos ----------
+
+  /**
+   * Liga um painel (novo ou restaurado) a um controlador seu: mesmas
+   * opções de webview da sidebar, HTML pelo controlador e subscrição do
+   * fecho — fechar o painel desliga o controlador (a runtime liberta a
+   * propriedade da sessão; nada mais é tocado).
+   */
+  private adoptPanel(panel: vscode.WebviewPanel, state: PanelState): ConversationController {
+    const mediaRoot = this.mediaRoot
+    panel.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] }
+    panel.iconPath = this.iconPath
+    const id = `panel-${randomUUID()}`
+    const controller = this.runtime.createController(id, {
+      kind: "panel",
+      initialSessionID: state.sessionID,
+      focus: () => panel.reveal(panel.viewColumn, false),
+    })
+    this.panels.set(id, { panel, controller })
+    panel.title = panelTitle(controller.sessionTitle, state.sessionID)
+    panel.webview.html = controller.renderHtml(panel.webview, mediaRoot)
+    controller.attachWebview(panel.webview)
+    panel.onDidDispose(() => {
+      this.panels.delete(id)
+      controller.dispose()
+    })
+    void this.refreshTitle(controller)
+    return controller
+  }
+
+  /** Título do painel a partir da sessão dele, aprendendo-o se preciso. */
+  private async refreshTitle(controller: ConversationController): Promise<void> {
+    const entry = this.panels.get(controller.id)
+    if (!entry) return
+    if (!controller.sessionTitle) {
+      const sid = controller.activeSessionID ?? controller.desiredInitialSession()
+      if (sid) {
+        const title = await this.runtime.findSessionTitle(sid)
+        if (title) controller.noteSessionTitle(title)
+      }
+    }
+    if (this.panels.get(controller.id) !== entry) return
+    entry.panel.title = panelTitle(
+      controller.sessionTitle,
+      controller.activeSessionID ?? controller.desiredInitialSession(),
+    )
+  }
+}

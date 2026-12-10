@@ -1,0 +1,4384 @@
+/**
+ * Controlador por conversa (T42) e a runtime partilhada: a lógica que era
+ * `ChatViewProvider` com um único anfitrião (a sidebar) passa a correr uma
+ * instância por conversa — sidebar ou separador — sobre uma só
+ * ligação/servidor. `ConversationController` guarda o estado de uma
+ * conversa (sessão, fila, permissões, working set, chips…) e fala com o
+ * webview dela; `ChatRuntime` guarda o que é único (a bridge, o catálogo
+ * de modelos, o emissor dos documentos virtuais, o gestor de decorações do
+ * editor, o terminal e o mapa de esforços) e encaminha os eventos da
+ * bridge só ao controlador dono da sessão (`src/core/conversations.ts`).
+ * Os anfitriões ficam em `src/chatView.ts` (sidebar) e `src/chatPanels.ts`
+ * (separadores): cada um só liga um `vscode.Webview` a um controlador.
+ */
+import { randomBytes, randomUUID } from "node:crypto"
+import * as path from "node:path"
+import * as vscode from "vscode"
+import type {
+  BridgeEvent,
+  IOpencodeBridge,
+  IOpencodeServer,
+  PromptPart,
+  ProviderCatalog,
+} from "./bridgeTypes"
+import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
+import { realPathResolver } from "./fsPaths"
+import { PendingUserMessageIDs } from "./core/checkpoints"
+import {
+  COMMAND_PREVIEW_MAX_LENGTH,
+  commandPreview,
+  isShellLanguage,
+  prepareRunInTerminal,
+  TERMINAL_NAME,
+  usableCodeText,
+} from "./core/codeBlocks"
+import { firstUserMessageStartedAt, validStartedAt } from "./core/composerBar"
+import { contextLimitFor, SessionUsage } from "./core/contextUsage"
+import {
+  cleanEffortByModel,
+  cleanVariants,
+  cycleVariant,
+  normalizeVariant,
+  parseEffortArg,
+  resolveVariantForModel,
+} from "./core/effort"
+import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
+import { ImplicitContextTracker } from "./core/implicitContext"
+import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
+import {
+  fileChangeFromUiFileDiff,
+  fileDiffFromFileChange,
+  isEditTool,
+  relativeDisplayPath,
+} from "./core/inlineDiff"
+import {
+  fileChangeKey,
+  findFileChange,
+  mergeFileChanges,
+  restoreBefore,
+  toUiFileChange,
+  undoActionFor,
+  WorkingSet,
+  type FileChange,
+} from "./core/diff"
+import {
+  editorHunksForChange,
+  fileChangeWithoutEditorHunk,
+  mergeEditorFileChanges,
+  reverseApplyEditorHunk,
+} from "./core/editorChanges"
+import { EditorChangesManager, type EditorChangeSnapshot } from "./editorDecorations"
+import { safeExternalUrl } from "./core/links"
+import { parseModelID, resolveModelOptions } from "./core/model"
+import type { ServerActivity, StatusBarSnapshot } from "./core/statusBar"
+import {
+  findModelOption,
+  hasUserMessage,
+  lastUserMessageID,
+  parseSlash,
+  slashCommandOptions,
+  toServerMessageID,
+} from "./core/slash"
+import {
+  buildWorkspaceMentionExcludeGlob,
+  EMPTY_MENTION_MAX_FILES,
+  isEmptyMentionQuery,
+  workspaceMentionResults,
+} from "./core/mentions"
+import { hasDirtyDocument, isFileNotFoundError, isInsideFolders, parseFileRef } from "./core/paths"
+import {
+  autoReply,
+  isPermissionMode,
+  PendingPermissions,
+  validatePermissionReply,
+} from "./core/permissions"
+import {
+  MessageQueue,
+  shouldPauseQueueOnError,
+  shouldQueueMessage,
+  type QueuedSend,
+} from "./core/queue"
+import { sessionListItems } from "./core/sessions"
+import { ConversationRegistry, routeEvent } from "./core/conversations"
+import type {
+  AgentName,
+  FromWebview,
+  ModelOption,
+  PermissionMode,
+  PermissionRequest,
+  ToWebview,
+  UiFileChange,
+  UiPart,
+  UiTodo,
+} from "./protocol"
+
+type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
+
+const DEFAULT_MODELS: ModelOption[] = [{ label: "executor · proxy", modelID: "gateway/executor" }]
+
+/** Chave em `workspaceState` onde se guarda a sessão activa, para a repor ao reabrir o VS Code. */
+export const ACTIVE_SESSION_KEY = "opencodeChat.activeSessionID"
+
+/** Tipo de conversa (T42): a sidebar é a principal; os separadores são painéis. */
+export type ConversationKind = "sidebar" | "panel"
+
+/** Opções de um controlador novo, dadas pelo anfitrião (sidebar ou separador). */
+export interface ConversationOptions {
+  kind: ConversationKind
+  /** Sessão a retomar já (separador restaurado/movido); sem ela, uma nova. */
+  initialSessionID?: string
+  /** Foca o anfitrião desta conversa (a vista ou o painel dela). */
+  focus?: () => void | Promise<void> | Thenable<void>
+}
+
+/**
+ * Chave em `workspaceState` do mapa de esforços guardados por modelo
+ * (T41: `"provider/modelo"` -> variante): preferência de utilização, não
+ * uma definição de segurança — por isso vive no estado do workspace e
+ * não em `configuration`.
+ */
+const EFFORT_BY_MODEL_KEY = "opencodeChat.effortByModel"
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/**
+ * Caminho candidato de uma tool de edição (T37), para casar a part com a
+ * alteração do working set quando ela não traz diff: o `filePath` do
+ * input (JSON truncado pela bridge, mas o caminho vem no início) ou, na
+ * falta dele, o título da tool (o basename que o servidor põe, ex.:
+ * `"existente.txt"` — o `find` do working set só casa sufixo único).
+ */
+function toolFileHint(part: Extract<UiPart, { type: "tool" }>): string | undefined {
+  if (typeof part.input === "string" && part.input.trim() !== "") {
+    try {
+      const rec = JSON.parse(part.input) as Record<string, unknown>
+      for (const key of ["filePath", "filepath", "path", "file", "filename"]) {
+        const v = rec[key]
+        if (typeof v === "string" && v.trim() !== "") return v.trim()
+      }
+    } catch {
+      // Input truncado/ilegível: cai para o título.
+    }
+  }
+  return typeof part.title === "string" && part.title.trim() !== "" ? part.title.trim() : undefined
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Espera máxima pela resposta da sessão temporária da mensagem de commit (T25). */
+const COMMIT_TIMEOUT_MS = 180_000
+
+/** Espera máxima do comando de teste interno pelo texto do assistente (T30). */
+const TEST_PROMPT_TIMEOUT_MS = 180_000
+
+/** Resultado de `testEnsureConnected` (T30): o servidor está de pé e há sessão. */
+export interface TestServerResult {
+  running: boolean
+  sessionID: string
+}
+
+/**
+ * Resultado de `testSendPrompt` (T30): as parts do assistente recebidas do
+ * servidor para o turno enviado (do histórico convertido pela bridge, já
+ * finais — não os deltas em streaming), o texto delas e se o servidor
+ * continuava de pé no fim.
+ */
+export interface TestPromptResult {
+  sessionID: string
+  text: string
+  parts: UiPart[]
+  serverRunning: boolean
+}
+
+export class ConversationController implements vscode.Disposable {
+  /** A runtime partilhada (bridge, catálogo, decorações…) que serve todas as conversas. */
+  readonly runtime: ChatRuntime
+  /** Identidade única desta conversa no registo (`sidebar` ou `panel-…`). */
+  readonly id: string
+  /** Anfitrião: a sidebar (principal) ou um separador do editor. */
+  readonly kind: ConversationKind
+  private readonly focusHost: ConversationOptions["focus"]
+  /**
+   * Sessão a retomar quando a ligação (re)nasce: a inicial de um separador
+   * restaurado/movido e, depois, a última sessão deste controlador — é o
+   * que religa um separador à sua sessão depois de um restart do servidor.
+   * A sidebar não o usa: a dela vem do `workspaceState`.
+   */
+  private desiredSessionID: string | undefined
+  /** Título da sessão conhecido (para o título do separador, T42). */
+  sessionTitle: string | undefined
+  private webview: vscode.Webview | undefined
+  private webviewReady = false
+  private disposed = false
+  private queue: ToWebview[] = []
+  private chips = new Map<string, ChipWithPart>()
+  private sessionID: string | undefined
+  private messageSub: vscode.Disposable | undefined
+  /**
+   * Ids de mensagens/parts já mostradas ao webview desta conversa, por
+   * ordem de chegada (só para os comandos internos de teste do T42:
+   * provar que o que cada conversa pinta é só dela). Acumula de propósito:
+   * um `sessionReset` não apaga a prova do que já foi pintado.
+   */
+  private readonly renderedIDs: string[] = []
+
+  /** A bridge partilhada da runtime (uma só ligação para todas as conversas). */
+  private get bridge(): IOpencodeBridge | undefined {
+    return this.runtime.bridge
+  }
+
+  /** O servidor partilhado (a runtime é quem o arranca/para). */
+  private get server(): IOpencodeServer {
+    return this.runtime.server
+  }
+
+  /** Contexto da extensão, via runtime (o estado do workspace é único). */
+  readonly context: vscode.ExtensionContext
+  /** Canal de saída, via runtime. */
+  readonly output: vscode.OutputChannel
+
+  /** Sessão actual desta conversa, para anfitriões e testes. */
+  get activeSessionID(): string | undefined {
+    return this.sessionID
+  }
+
+  /** O agente desta conversa está ocupado? (encaminhamento puro, T42) */
+  get isBusy(): boolean {
+    return this.busy
+  }
+
+  /** Esta conversa já foi desligada? (anfitrião fechado: nada mais se posta) */
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+  private busy = false
+  /** Permissões pendentes da sessão activa, para repor no webview recriado (o SDK v1 não as lista). */
+  private readonly pending = new PendingPermissions()
+  /**
+   * Ids provisórios das mensagens enviadas ao vivo nesta sessão, por
+   * associar ao id real do servidor (T17): é o que liga a bolha otimista
+   * ao `message.updated` do utilizador, para o "Voltar a este ponto"
+   * funcionar logo na primeira conversa e não só no histórico reposto.
+   */
+  private readonly pendingUserMessages = new PendingUserMessageIDs()
+  /**
+   * Mensagens escritas com o agente ocupado (T18): ficam em fila, visíveis e
+   * removíveis no webview, e são enviadas uma a uma quando a sessão passa a
+   * `idle`. Parar o agente limpa a fila; trocar de sessão também (`setSessionID`).
+   */
+  private readonly messageQueue = new MessageQueue()
+  /** Um dreno da fila em curso: dois eventos `idle` seguidos não disparam dois envios. */
+  private drainingQueue = false
+  /** Última lista de tarefas da sessão activa (`todo.updated`/`session.todo`), para repor no webview recriado. */
+  private todos: UiTodo[] = []
+  /**
+   * Início da sessão activa para a pílula de tempo (T35): epoch (ms) da
+   * primeira mensagem do utilizador — do `time.created` dela no histórico
+   * reposto, ou do momento do primeiro envio ao vivo. `undefined` enquanto
+   * a sessão não tem mensagens; recomeça a cada troca de sessão
+   * (`setSessionID`).
+   */
+  private sessionStartedAt: number | undefined
+  /**
+   * Modo de permissão actual (T14): a extensão é quem auto-responde, por isso
+   * o modo vive aqui — só em memória, nunca em `workspaceState`. Cada arranque
+   * da extensão começa em `ask` (como o Claude Code): um `acceptEdits`
+   * esquecido entre sessões aprovaria edições sem ninguém presente.
+   */
+  private permissionMode: PermissionMode = "ask"
+  /** IDs com auto-resposta em curso ou à espera do `permission.replied`: nunca se responde duas vezes. */
+  private readonly autoReplied = new Set<string>()
+  /**
+   * Uso da sessão activa para o cabeçalho (T15): tokens da última resposta e
+   * custo acumulado, alimentado pelos `step-finish` ao vivo e pelo histórico
+   * reposto. Recomeça do zero ao mudar de sessão (`setSessionID`).
+   */
+  private readonly usage = new SessionUsage()
+  /**
+   * `"provider/modelo"` da última resposta conhecida (do envio ao vivo ou da
+   * última mensagem do assistente no histórico): é contra o limite deste
+   * modelo que a percentagem é calculada. Sem modelo conhecido, o cabeçalho
+   * mostra só tokens e custo.
+   */
+  private usageModelID: string | undefined
+  /**
+   * Ficheiros alterados pela sessão activa (T20), com os patches do
+   * `session.diff`: é daqui que vêm o documento virtual `opencode-before:`
+   * do "Ver diff" e o conteúdo reposto pelo "Desfazer". Recomeça do zero ao
+   * mudar de sessão (`setSessionID`).
+   */
+  private readonly changes = new WorkingSet()
+  /**
+   * Decorações/CodeLens das alterações no editor (T38): o gestor é único e
+   * vive na runtime (regista comandos globais, não pode multiplicar-se por
+   * conversa); ele pinta a agregação de todas as conversas e devolve cada
+   * clique ao controlador dono do ficheiro. Aqui é só a porta de entrada.
+   */
+  get editorChanges(): EditorChangesManager {
+    return this.runtime.editorChanges
+  }
+  /**
+   * Parts de tools de edição mostradas sem diff (T37): ficam aqui até uma
+   * fotografia do `session.diff` trazer o ficheiro, altura em que voltam a
+   * ser enviadas já com o `UiFileDiff` da reserva. Por id de part, só as
+   * que ainda não têm diff; cai com a sessão (`setSessionID`).
+   */
+  private readonly diffBackfill = new Map<string, UiPart>()
+  /**
+   * Alterações que só existem no metadata das tools de edição (T38,
+   * revisão): por id de part, o `FileChange` sintetizado do `UiFileDiff`
+   * do metadata (`state.metadata.filediff`/`diff`, T37). Servem as
+   * decorações/CodeLens do editor onde o working set não tem entrada —
+   * em workspaces sem git o OpenCode não guarda snapshots e o
+   * `session.diff` vem vazio, por isso sem isto o editor nunca pintava.
+   * Não entram na lista do webview (`fileChanges`): só mandam no editor,
+   * e o working set ganha sempre que conhece o ficheiro (ver
+   * `editorFileChanges`). Caem com a sessão (`setSessionID`), ao Manter
+   * e ao Desfazer bem-sucedidos.
+   */
+  private readonly metadataDiffs = new Map<string, FileChange>()
+  /**
+   * Conteúdo de antes já reconstruído por ficheiro (chave de `fileChangeKey`):
+   * o texto quando o patch bate no ficheiro actual, `undefined` quando já
+   * não bate (o ficheiro mudou depois do agente). A ausência na mapa quer
+   * dizer "ainda não calculado" — ver `resolveBefore`.
+   */
+  private readonly beforeByKey = new Map<string, string | undefined>()
+  /**
+   * Conteúdo proposto pelo "Aplicar ao ficheiro" (T24), por ficheiro
+   * (chave de `fileChangeKey` do caminho absoluto): é o que serve o
+   * documento virtual `opencode-apply:` do lado direito do diff que se
+   * mostra antes de gravar — o mesmo padrão do `opencode-before:` do
+   * T20, servido por este provider. Fica guardado depois de aplicar ou
+   * cancelar, para um diff já aberto continuar a mostrar o proposto tal
+   * como foi confirmado; o próximo "Aplicar" ao mesmo ficheiro
+   * substitui-o.
+   */
+  private readonly proposedByKey = new Map<string, string>()
+  /** Um "Aplicar ao ficheiro" com diff/confirmação em curso: um segundo clique não abre outro diff por cima. */
+  private applyingCodeBlock = false
+  /** Um "Correr no terminal" à espera de confirmação: outro clique não manda o texto outra vez para o terminal. */
+  private confirmingTerminalRun = false
+  /** Avisos de mudança dos documentos virtuais (T20): emissor único da runtime. */
+  private get beforeEmitter(): vscode.EventEmitter<vscode.Uri> {
+    return this.runtime.beforeEmitter
+  }
+  /**
+   * Sugestão de contexto implícito (T21): o rastreador puro guarda a última
+   * sugestão mostrada e diz quando ela muda (para não avisar o webview por
+   * cada movimento do cursor); `implicitItem` é o chip já construído dessa
+   * sugestão, pronto a activar com um clique — a selecção é lida do editor
+   * a cada actualização, por isso activar nunca manda texto velho.
+   */
+  private readonly implicitTracker = new ImplicitContextTracker()
+  private implicitItem: ChipWithPart | undefined
+  /** Subscrições do contexto implícito (editor activo, selecção, configuração). */
+  private readonly implicitSubs: vscode.Disposable[]
+  /**
+   * Esperas do "abrir o diff no fim" dos envios inline (T22): cada envio
+   * entregue regista a sua (em `deliverPrompt`, a partir dos candidatos da
+   * mensagem) e a primeira fotografia do `session.diff` a seguir ao `idle`
+   * da volta resolve-a, abrindo esse ficheiro com o mesmo `viewFileDiff` do
+   * T20. Cai com a sessão (`setSessionID`), com a ligação e com os erros que
+   * cancelam a volta — ver `InlineDiffWaiter` em `src/core/inlineChat.ts`.
+   */
+  private readonly inlineDiff = new InlineDiffWaiter()
+
+  /**
+   * Catálogo de `config.providers` da ligação actual (T26/T15): vive na
+   * runtime — UMA leitura por ligação para todas as conversas.
+   */
+  private get catalog(): ProviderCatalog | undefined {
+    return this.runtime.catalog
+  }
+  private get catalogPromise(): Promise<ProviderCatalog> | undefined {
+    return this.runtime.catalogPromise
+  }
+  /**
+   * Barra de estado (T26): actividade do servidor e modelo do seletor
+   * (`activeModelID`, o último `selectModel` do webview ou o escolhido por
+   * `/model`; o primeiro da lista enquanto nada foi escolhido nesta execução).
+   * Quem pinta é o `extension.ts`, através de `onStatusBar`.
+   */
+  private serverActivity: ServerActivity = "off"
+  private activeModelID: string | undefined
+  /**
+   * Esforço guardado por modelo (T41): mapa único da runtime, persistido no
+   * `workspaceState` — a escolha é do utilizador por modelo, não da conversa.
+   */
+  private get effortByModel(): Record<string, string> {
+    return this.runtime.effortByModel
+  }
+  private set effortByModel(next: Record<string, string>) {
+    this.runtime.effortByModel = next
+  }
+  /**
+   * Variante do prompt ao vivo em curso (T41): a que `deliverPrompt` (ou
+   * um comando do projeto) enviou nesta volta, para a anexar aos
+   * `step-finish` dela e fechar a linha de total do turno. Nasce e morre
+   * com a volta: o próximo envio substitui-a, o `idle` e a troca de
+   * sessão limpam-na.
+   */
+  private liveTurnVariant: string | undefined
+
+  constructor(runtime: ChatRuntime, id: string, options: ConversationOptions) {
+    this.runtime = runtime
+    this.id = id
+    this.kind = options.kind
+    this.focusHost = options.focus
+    this.desiredSessionID = options.initialSessionID
+    this.context = runtime.context
+    this.output = runtime.output
+    // Contexto implícito (T21): trocar de editor ou de selecção recalcula a
+    // sugestão (a selecção substitui o ficheiro) e mudar a definição
+    // `opencodeChat.implicitContext` liga/desliga-a já, sem reabrir a vista.
+    // `refreshImplicitContext` só posta com a vista pronta; sem ela, guarda
+    // a sugestão para o `ready` a repôr. Uma subscrição por conversa: cada
+    // webview recebe a sua própria sugestão.
+    this.implicitSubs = [
+      vscode.window.onDidChangeActiveTextEditor(() => this.refreshImplicitContext()),
+      vscode.window.onDidChangeTextEditorSelection(() => this.refreshImplicitContext()),
+      vscode.workspace.onDidChangeConfiguration((ev) => {
+        if (ev.affectsConfiguration("opencodeChat.implicitContext")) {
+          this.refreshImplicitContext(true)
+        }
+        // `opencodeChat.models` só filtra/ordena os modelos já descobertos
+        // (T26): recalcula sem nova leitura dos providers e reenvia a lista.
+        if (ev.affectsConfiguration("opencodeChat.models")) {
+          this.onModelsConfigurationChanged()
+        }
+      }),
+    ]
+    // Barra de estado inicial (T26): desligado, com o primeiro modelo da lista
+    // actual como activo até o webview confirmar o guardado com `selectModel`.
+    // (Quem pinta é a runtime, pelo controlador principal — ver `emitStatusBar`.)
+    this.activeModelID = this.modelOptions()[0].modelID
+  }
+
+  /** Fotografia para a barra de estado (T26): actividade e modelo desta conversa. */
+  statusSnapshot(): StatusBarSnapshot {
+    return { activity: this.serverActivity, modelID: this.activeModelID }
+  }
+
+  /** Foca o anfitrião desta conversa (a sidebar ou o separador dela). */
+  async focusConversation(): Promise<void> {
+    await this.focusHost?.()
+  }
+
+  /**
+   * Liga um webview a esta conversa (T42): o anfitrião já pôs as opções e o
+   * HTML (mesmo CSP/nonce/raízes para a vista e para os separadores); aqui
+   * só se subscrevem as mensagens dele. Uma vista recriada substitui a
+   * subscrição anterior, como no `resolveWebviewView` original.
+   */
+  attachWebview(webview: vscode.Webview): void {
+    this.messageSub?.dispose()
+    this.webview = webview
+    this.webviewReady = false
+    this.messageSub = webview.onDidReceiveMessage((msg: FromWebview) => {
+      void this.onMessage(msg)
+    })
+  }
+
+  /** Desliga o webview corrente (a vista fechou; a conversa continua na runtime). */
+  detachWebview(webview?: vscode.Webview): void {
+    if (this.webview === webview || webview === undefined) {
+      this.webview = undefined
+      this.webviewReady = false
+    }
+  }
+
+  /** Posta no webview desta conversa a partir de fora (anúncios da runtime). */
+  sendToWebview(msg: ToWebview): void {
+    this.post(msg)
+  }
+
+  /** Ids mostrados ao webview desta conversa, por ordem (só testes T42). */
+  testRenderedMessageIDs(): string[] {
+    return [...this.renderedIDs]
+  }
+
+  /**
+   * Larga a sessão sem a apagar (T42, mover a conversa para um separador):
+   * limpa o estado como uma troca para `undefined`, mas a propriedade no
+   * registo já foi transferida para o destino — o `release` daqui é no-op
+   * e a sessão guardada no `workspaceState` é substituída logo a seguir
+   * pela sessão nova que a sidebar cria.
+   */
+  detachSessionForMove(): void {
+    this.setSessionID(undefined)
+    this.busy = false
+  }
+
+  /**
+   * Cria já uma sessão nova sem passar pela resolução inicial (T42, mover
+   * a conversa para um separador): a sidebar largou a sua e o `newSession`
+   * normal ligaria primeiro a guardada — que agora é do separador — e
+   * gastaria uma sessão vazia no servidor antes de criar a sua.
+   */
+  async newSessionFromScratch(): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) {
+      await this.newSession()
+      return
+    }
+    const sid = await bridge.createSession()
+    if (this.bridge !== bridge || this.disposed) return
+    await this.adoptSession(bridge, sid, false)
+  }
+
+  /** Traz a sessão indicada para esta conversa depois de a apagar noutra (T42). */
+  async replaceDeletedSession(): Promise<void> {
+    const bridge = this.bridge
+    if (this.disposed || !bridge) return
+    try {
+      const sid = await bridge.createSession()
+      if (this.bridge !== bridge || this.disposed) return
+      await this.adoptSession(bridge, sid, false)
+    } catch (err) {
+      this.output.appendLine(`[chat] conversa substituta após apagar a sessão falhou: ${errorMessage(err)}`)
+    }
+  }
+  // ---------- API pública para os comandos ----------
+
+  async addChip(item: ChipWithPart): Promise<void> {
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+    // Um chip explícito igual ao sugerido suprime o contexto implícito (T21).
+    this.refreshImplicitContext()
+    await this.focusConversation()
+  }
+
+  /**
+   * Chat inline (T22, `Ctrl+I`): envia a instrução da caixa com o contexto
+   * já fotografado do editor (seleção ou ficheiro, `item`) pelo agente
+   * `build` e o modelo predefinido, sem tocar nos chips do input do chat.
+   * O contexto vai como part e como chip da bolha, para a conversa mostrar
+   * com o que a instrução foi escrita. Com o agente ocupado (ou fila à
+   * frente) entra na fila de T18 como qualquer envio manual — incluindo
+   * retomar uma fila pausada; a espera do diff só nasce quando a mensagem
+   * é mesmo entregue (`deliverPrompt`). No fim da volta, `resolveInlineDiff`
+   * abre o ficheiro com o `viewFileDiff` do T20, sem duplicar essa lógica.
+   * `candidates` são os caminhos do alvo (relativo do chip e absoluto do
+   * editor) para casar com o `file` que o servidor devolver no diff.
+   */
+  async sendInlineChat(
+    item: ChipWithPart,
+    instruction: string,
+    candidates: readonly string[],
+  ): Promise<void> {
+    const request = prepareInlineChat(instruction, item.chip.kind === "selection")
+    if (!request) return
+    await this.sendPreparedPrompt(item, request.text, request.agent, candidates, "envio inline")
+  }
+
+  /**
+   * Acção de código (T23, lâmpada do editor): "Corrigir com OpenCode" e
+   * "Explicar com OpenCode" chegam já com texto e agente decididos pelo
+   * núcleo (`buildFixPrompt`/`buildExplainPrompt` e `agentForCodeAction`
+   * em `src/core/codeActions.ts`) e o contexto já fotografado
+   * (`rangeToPart`/`fileToPart` em `src/context.ts`). O envio é o mesmo
+   * do inline — modelo predefinido, fila de T18 se ocupado, retomar a
+   * fila pausada, sem tocar nos chips do input — com duas diferenças:
+   * ao fim foca a vista do chat, para a resposta (ou o erro) se ver sem
+   * ir procurar a sidebar, e só com candidatos de caminho (o corrigir)
+   * se regista a espera do diff do ficheiro de T22 — explicar não mexe
+   * em ficheiros, não há diff para abrir. Texto vazio não envia nada.
+   */
+  async sendCodeAction(
+    item: ChipWithPart,
+    text: string,
+    agent: AgentName,
+    candidates: readonly string[] = [],
+  ): Promise<void> {
+    const prepared = text.trim()
+    if (!prepared) return
+    await this.sendPreparedPrompt(item, prepared, agent, candidates, "ação de código")
+    await this.focusConversation()
+  }
+
+  /**
+   * Mensagem de commit (T25): cria uma sessão temporária só para isto,
+   * manda o prompt já montado (`buildCommitPrompt` em `src/core/commit.ts`,
+   * com o diff dentro) com o agente `plan` — que não tem ferramentas que
+   * mexam em ficheiros — e o modelo configurado
+   * (`opencodeChat.commitModel`), espera a resposta por polling ao
+   * histórico (os eventos SSE da sessão temporária são filtrados pelo
+   * `sessionID` em `onEvent`, como os de qualquer outra sessão que não a
+   * activa), limpa-a (`cleanCommitMessage`) e devolve-a. A sessão é
+   * apagada no fim, tenha a geração corrido bem ou falhado; uma falha a
+   * apagar fica só no canal de saída, para não esconder a mensagem já
+   * gerada. O chamador (o comando SCM em `src/extension.ts`) é quem lê o
+   * diff do git e mete o resultado na caixa de input do repositório.
+   */
+  async generateCommitMessage(promptText: string, modelID: string): Promise<string> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+    const parsed = this.parseModel(modelID.trim() || this.modelOptions()[0].modelID)
+    // Esforço guardado desse modelo (T41): este prompt também o leva.
+    const variant = this.variantForModel(`${parsed.providerID}/${parsed.modelID}`)
+    let tempID: string | undefined
+    try {
+      tempID = await bridge.createSession("Mensagem de commit")
+      await bridge.prompt(tempID, {
+        parts: [{ type: "text", text: promptText }],
+        providerID: parsed.providerID,
+        modelID: parsed.modelID,
+        agent: "plan",
+        ...(variant ? { variant } : {}),
+      })
+      const raw = await this.waitForCommitText(bridge, tempID)
+      const cleaned = cleanCommitMessage(raw)
+      if (cleaned === "") throw new Error("O modelo não devolveu uma mensagem de commit.")
+      return cleaned
+    } finally {
+      if (tempID) {
+        try {
+          await bridge.deleteSession(tempID)
+        } catch (err) {
+          this.output.appendLine(
+            `[chat] apagar a sessão temporária da mensagem de commit falhou: ${errorMessage(err)}`,
+          )
+        }
+      }
+    }
+  }
+
+  /**
+   * Espera até a sessão temporária do commit (T25) ter uma resposta de
+   * texto final: `idle` com texto do assistente no histórico. O `idle`
+   * logo a seguir ao envio ainda não vale (a geração pode nem ter
+   * arrancado): sem texto, só se desiste depois de se ter visto a sessão
+   * ocupada (a volta acabou vazia ou com erro) ou passados 15 s sem sinal
+   * dela — e ainda assim com três leituras seguidas vazias. Timeout de
+   * 180 s como o e2e.
+   */
+  private async waitForCommitText(bridge: IOpencodeBridge, tempID: string): Promise<string> {
+    const started = Date.now()
+    let seenBusy = false
+    let emptyIdlePolls = 0
+    while (Date.now() - started < COMMIT_TIMEOUT_MS) {
+      const status = await bridge.getStatus(tempID)
+      if (status === "busy") {
+        seenBusy = true
+        emptyIdlePolls = 0
+      } else {
+        const text = assistantTextFromHistory(await bridge.history(tempID))
+        if (text.trim() !== "") return text
+        if (seenBusy || Date.now() - started > 15_000) {
+          emptyIdlePolls++
+          if (emptyIdlePolls >= 3) {
+            throw new Error(
+              "A sessão temporária terminou sem resposta do modelo. Vê o canal de saída do OpenCode.",
+            )
+          }
+        }
+      }
+      await sleep(1000)
+    }
+    throw new Error("A geração da mensagem de commit demorou demais (180 s).")
+  }
+
+  /**
+   * Só para os testes de integração (T30): liga (arrancando o servidor, se
+   * for preciso) e diz se ele ficou de pé, com a sessão activa. Sem ligação
+   * o `connect` engole o erro e só o posta — aqui lança-se, para o teste
+   * falhar com a causa visível em vez de passar à frente sem servidor.
+   * Só é chamado pelo comando interno de teste do arranque do servidor,
+   * que só existe no bundle de integração (`__OPENCODE_TEST__` + `OPENCODE_CHAT_TEST=1`, ver `src/extension.ts`).
+   */
+  async testEnsureConnected(): Promise<TestServerResult> {
+    await this.ensureConnected()
+    const sid = this.sessionID
+    if (!this.bridge || !sid) {
+      throw new Error("Sem ligação ao servidor OpenCode (ver o canal de saída do OpenCode).")
+    }
+    return { running: this.server.running, sessionID: sid }
+  }
+
+  /**
+   * Só para os testes de integração (T30): envia um prompt pela mesma
+   * entrega do chat (`deliverPrompt` → `bridge.prompt`, com a bolha e o
+   * `busy` habituais, só sem chips nem fila) e espera pela resposta como o
+   * turno de commit: `idle` com texto do assistente no histórico. Devolve
+   * as parts finais desse turno lidas do histórico convertido pela bridge
+   * (as das mensagens do assistente depois da marca de antes do envio) e o
+   * texto das parts `text`. Timeout de 180 s; sessão que acaba ocupada e
+   * volta sem texto (ou 15 s sem sinal de ocupada, com três leituras
+   * vazias) falha já, sem esperar o timeout todo. Só é chamado pelo
+   * comando interno de teste do envio de prompt, que só existe no
+   * bundle de integração (`__OPENCODE_TEST__` + `OPENCODE_CHAT_TEST=1`, ver `src/extension.ts`).
+   */
+  async testSendPrompt(
+    text: string,
+    modelID: string,
+    agent: AgentName = "build",
+  ): Promise<TestPromptResult> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) {
+      throw new Error("Sem ligação ao servidor OpenCode (ver o canal de saída do OpenCode).")
+    }
+    const before = await bridge.history(sid)
+    let baselineAssistants = 0
+    for (const h of before) {
+      if (h.role === "assistant") baselineAssistants++
+    }
+    const entry: QueuedSend = {
+      id: randomUUID(),
+      sessionID: sid,
+      text,
+      modelID,
+      agent,
+      chips: [],
+      parts: [{ type: "text", text }],
+    }
+    await this.deliverPrompt(bridge, sid, entry)
+    const started = Date.now()
+    let seenBusy = false
+    let emptyIdlePolls = 0
+    while (Date.now() - started < TEST_PROMPT_TIMEOUT_MS) {
+      const status = await bridge.getStatus(sid)
+      if (status === "busy") {
+        seenBusy = true
+        emptyIdlePolls = 0
+      } else {
+        const hist = await bridge.history(sid)
+        const parts: UiPart[] = []
+        let assistantsSeen = 0
+        for (const h of hist) {
+          if (h.role !== "assistant") continue
+          if (assistantsSeen++ < baselineAssistants) continue
+          parts.push(...h.parts)
+        }
+        const answerText = parts
+          .flatMap((p) => (p.type === "text" ? [p.text] : []))
+          .join("")
+        if (answerText.trim() !== "") {
+          return { sessionID: sid, text: answerText, parts, serverRunning: this.server.running }
+        }
+        if (seenBusy || Date.now() - started > 15_000) {
+          emptyIdlePolls++
+          if (emptyIdlePolls >= 3) {
+            throw new Error(
+              "O servidor terminou o turno sem texto do assistente. Vê o canal de saída do OpenCode.",
+            )
+          }
+        }
+      }
+      await sleep(1000)
+    }
+    throw new Error("A resposta do servidor demorou demais (180 s).")
+  }
+
+  /**
+   * Só para os testes de integração (T38): devolve a fotografia actual
+   * das decorações e das CodeLens de um ficheiro (caminho absoluto ou
+   * relativo à primeira pasta do workspace; sem caminho, o ficheiro do
+   * editor activo), recalculada no texto do momento — é o que permite à
+   * suite confirmar, depois de um edit real do Ember, que as faixas e
+   * as CodeLens apareceram sem depender de eventos assíncronos. Só é
+   * chamado pelo comando interno de teste, que só existe no bundle de
+   * integração (`__OPENCODE_TEST__` + `OPENCODE_CHAT_TEST=1`).
+   */
+  async testEditorChanges(file?: string): Promise<EditorChangeSnapshot> {
+    let uri: vscode.Uri | undefined
+    if (file && file.trim() !== "") {
+      const folders = vscode.workspace.workspaceFolders
+      const folder = folders?.[0]
+      uri = path.isAbsolute(file)
+        ? vscode.Uri.file(file)
+        : folder
+          ? vscode.Uri.joinPath(folder.uri, file)
+          : undefined
+      if (!uri) throw new Error("Abre uma pasta primeiro.")
+      const inside =
+        !!folders &&
+        folders.length > 0 &&
+        isInsideFolders(
+          uri.fsPath,
+          folders.map((f) => f.uri.fsPath),
+          process.platform,
+          realPathResolver,
+        )
+      if (!inside) throw new Error("Caminho fora do projeto.")
+    } else {
+      const editor = vscode.window.activeTextEditor
+      if (!editor || editor.document.uri.scheme !== "file") {
+        throw new Error("Abre um ficheiro no editor primeiro.")
+      }
+      uri = editor.document.uri
+    }
+    return this.editorChanges.snapshotForUri(uri)
+  }
+
+  /** `opencodeChat.nextChange` (T38): salta para a próxima alteração do editor activo. */
+  async nextEditorChange(): Promise<void> {
+    await this.editorChanges.moveToChange(1)
+  }
+
+  /** `opencodeChat.previousChange` (T38): salta para a alteração anterior do editor activo. */
+  async previousEditorChange(): Promise<void> {
+    await this.editorChanges.moveToChange(-1)
+  }
+
+  /**
+   * Envio partilhado do inline (T22) e das acções de código (T23): texto
+   * e agente já preparados por quem chama, contexto `item` já
+   * fotografado. Com candidatos de caminho a entrega regista a espera
+   * do diff do ficheiro-alvo (`deliverPrompt`); sem eles, não há espera
+   * nenhuma. Falha ao ligar/entregar só fica registada no canal de
+   * saída e mostrada no chat — quem chama não precisa de a apanhar.
+   */
+  private async sendPreparedPrompt(
+    item: ChipWithPart,
+    text: string,
+    agent: AgentName,
+    candidates: readonly string[],
+    logContext: string,
+  ): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      const preparedModelID = this.modelOptions()[0].modelID
+      const preparedVariant = this.variantForModel(preparedModelID)
+      const entry: QueuedSend = {
+        id: randomUUID(),
+        sessionID: sid,
+        text,
+        modelID: preparedModelID,
+        agent,
+        ...(preparedVariant ? { variant: preparedVariant } : {}),
+        chips: [item.chip],
+        parts: [item.part, { type: "text", text }],
+        // O rótulo da seleção traz `#L10-20`: para o casamento com o diff
+        // fica só o caminho (`parseFileRef`); o absoluto não tem sufixo.
+        // Sem candidatos (explicar, T23) não há espera do diff de T22.
+        ...(candidates.length > 0
+          ? { inlineFileCandidates: candidates.map((c) => parseFileRef(c).path) }
+          : {}),
+      }
+      // Enviar à mão retoma a fila pausada, como no `send` (T18).
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+        if (this.messageQueue.enqueue(entry)) {
+          this.postQueue()
+          void this.drainQueue()
+        }
+        return
+      }
+      await this.deliverPrompt(bridge, sid, entry)
+      // Mensagem nova depois de um revert: o "Refazer" deixa de fazer sentido.
+      this.post({ type: "redoAvailable", available: false })
+    } catch (err) {
+      this.output.appendLine(`[chat] ${logContext} falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  async newSession(): Promise<void> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    if (!bridge) return
+    const old = this.sessionID
+    if (this.busy && old) {
+      try {
+        await bridge.abort(old)
+      } catch (err) {
+        this.output.appendLine(`[chat] abort falhou: ${errorMessage(err)}`)
+      }
+    }
+    const sid = await bridge.createSession()
+    if (this.bridge !== bridge) return
+    this.setSessionID(sid)
+    this.busy = false
+    this.setServerActivity("ready")
+    this.post({ type: "sessionReset", sessionID: sid })
+    this.post({ type: "status", state: "ready" })
+  }
+
+  /**
+   * QuickPick de sessões (comando "Sessões" e botão homónimo): Enter retoma a
+   * sessão escolhida; o botão de apagar de cada item pede confirmação e apaga.
+   */
+  async showSessions(): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+      const sessions = await bridge.listSessions()
+      if (this.bridge !== bridge) return
+      if (sessions.length === 0) {
+        void vscode.window.showInformationMessage("Não há sessões para mostrar.")
+        return
+      }
+      type SessionPickItem = vscode.QuickPickItem & { sessionID: string }
+      const deleteButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("trash"),
+        tooltip: "Apagar sessão",
+      }
+      const picker = vscode.window.createQuickPick<SessionPickItem>()
+      picker.title = "Sessões"
+      picker.placeholder = "Escolhe uma sessão para retomar, ou apaga com o ícone de apagar"
+      picker.matchOnDescription = true
+      picker.items = sessionListItems(sessions, this.sessionID).map((entry) => ({
+        label: entry.label,
+        description: entry.description,
+        detail: entry.detail,
+        sessionID: entry.sessionID,
+        buttons: [deleteButton],
+      }))
+      picker.onDidAccept(() => {
+        const selected = picker.selectedItems[0]
+        picker.hide()
+        if (selected) void this.switchSession(selected.sessionID)
+      })
+      picker.onDidTriggerItemButton((ev) => {
+        if (ev.button.tooltip !== deleteButton.tooltip) return
+        const item = ev.item
+        picker.hide()
+        void this.deleteSession(item.sessionID, item.label).then((deleted) => {
+          if (deleted) void vscode.window.showInformationMessage("Sessão apagada.")
+        })
+      })
+      picker.onDidHide(() => picker.dispose())
+      picker.show()
+    } catch (err) {
+      this.reportError(err, "listar sessões falhou")
+    }
+  }
+
+  /** Retoma outra sessão: valida-a no servidor, repõe o histórico e guarda-a como activa. */
+  async switchSession(sessionID: string): Promise<void> {
+    try {
+      if (sessionID === this.sessionID && this.bridge) {
+        await this.focusConversation()
+        return
+      }
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const current = this.sessionID
+      if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+      // Como em newSession: sair de uma sessão ocupada pára-a, para não ficar
+      // a correr invisível (com pedidos de permissão sem ninguém para responder).
+      if (current && this.busy) {
+        try {
+          await bridge.abort(current)
+        } catch (err) {
+          this.output.appendLine(`[chat] abort falhou: ${errorMessage(err)}`)
+        }
+      }
+      const summary = await bridge.switchSession(sessionID)
+      if (this.bridge !== bridge) return
+      if (summary.title) this.sessionTitle = summary.title
+      const owner = this.runtime.registry.ownerOf(sessionID)
+      if (owner !== undefined && owner !== this.id) {
+        this.post({
+          type: "error",
+          message: "Esta sessão já está aberta noutra conversa (sidebar ou separador).",
+        })
+        return
+      }
+      this.setSessionID(sessionID)
+      this.busy = false
+      this.post({ type: "sessionReset", sessionID })
+      this.post({ type: "status", state: "ready" })
+      await this.replayHistory(bridge, sessionID)
+      if (this.bridge !== bridge || this.sessionID !== sessionID) return
+      await this.resync()
+      await this.focusConversation()
+    } catch (err) {
+      this.reportError(err, "mudar de sessão falhou")
+    }
+  }
+
+  /**
+   * Apaga uma sessão, com confirmação. Se era a activa, cria uma sessão nova
+   * a seguir (e o `setSessionID` dela substitui a guardada no workspaceState).
+   * Devolve false se for cancelado ou falhar.
+   */
+  async deleteSession(sessionID: string, title?: string): Promise<boolean> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+      const label = title ?? (await bridge.listSessions()).find((s) => s.id === sessionID)?.title ?? sessionID
+      if (this.bridge !== bridge) return false
+      const confirm = await vscode.window.showWarningMessage(`Apagar a sessão "${label}"?`, { modal: true }, "Apagar")
+      if (confirm !== "Apagar") return false
+      const wasActive = this.sessionID === sessionID
+      await bridge.deleteSession(sessionID)
+      this.runtime.notifySessionDeleted(sessionID, this)
+      if (this.bridge !== bridge) return true
+      if (wasActive) {
+        // Sessão nova em vez de newSession(): a activa acabou de ser apagada
+        // (abortá-la falharia) e a bridge continua a mesma.
+        try {
+          const sid = await bridge.createSession()
+          if (this.bridge === bridge) {
+            this.busy = false
+            this.setSessionID(sid)
+            this.post({ type: "sessionReset", sessionID: sid })
+            this.post({ type: "status", state: "ready" })
+          }
+        } catch (err) {
+          this.reportError(err, "criar sessão após apagar a activa falhou")
+        }
+      }
+      return true
+    } catch (err) {
+      this.reportError(err, "apagar sessão falhou")
+      return false
+    }
+  }
+
+  private reportError(err: unknown, context: string): void {
+    const message = errorMessage(err)
+    this.output.appendLine(`[chat] ${context}: ${message}`)
+    this.post({ type: "error", message })
+  }
+
+  async restart(): Promise<void> {
+    await this.runtime.restart()
+  }
+
+  /**
+   * Desliga este controlador (T42): subscriptions próprias (mensagens do
+   * webview, contexto implícito) e a propriedade da sessão no registo.
+   * Não toca na bridge partilhada, no servidor, na sessão do servidor nem
+   * em permissões pendentes: fechar um separador não apaga a conversa nem
+   * rejeita pedidos — eles voltam se a sessão for reaberta.
+   */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.messageSub?.dispose()
+    for (const sub of this.implicitSubs) sub.dispose()
+    this.webview = undefined
+    this.webviewReady = false
+    this.runtime.unregister(this)
+  }
+  // ---------- Webview ----------
+
+  /** HTML do webview (CSP com nonce, T42: o mesmo para vista e separadores). */
+  renderHtml(webview: vscode.Webview, mediaRoot: vscode.Uri): string {
+    const nonce = randomBytes(16).toString("base64")
+    const css = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, "chat.css"))
+    const js = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, "chat.js"))
+    const csp = [
+      "default-src 'none'",
+      `style-src ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}'`,
+      `img-src ${webview.cspSource} data:`,
+      `font-src ${webview.cspSource}`,
+    ].join("; ")
+    return `<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp};">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${css}">
+</head>
+<body>
+<div id="app"></div>
+<script nonce="${nonce}" src="${js}"></script>
+</body>
+</html>`
+  }
+
+  /**
+   * Envia já se o webview estiver pronto; senão guarda em fila. Controlador
+   * desligado não posta nem acumula (fechar o separador cala a conversa).
+   * Regista os ids mostrados (mensagens do utilizador e parts) só para os
+   * comandos internos de teste provarem o isolamento entre conversas.
+   */
+  private post(msg: ToWebview): void {
+    if (this.disposed) return
+    if (msg.type === "userMessage") this.renderedIDs.push(msg.id)
+    else if (msg.type === "partUpdate") this.renderedIDs.push(msg.part.id)
+    else if (msg.type === "partDelta") this.renderedIDs.push(msg.partID)
+    if (this.webview && this.webviewReady) {
+      void this.webview.postMessage(msg)
+    } else {
+      this.queue.push(msg)
+    }
+  }
+  private flushQueue(): void {
+    const pending = this.queue
+    this.queue = []
+    pending.forEach((m) => this.post(m))
+  }
+
+  private postChips(): void {
+    this.post({ type: "chips", chips: [...this.chips.values()].map((c) => c.chip) })
+  }
+
+  /** Definição `opencodeChat.implicitContext` (T21), ligada por defeito. */
+  private implicitContextEnabled(): boolean {
+    return vscode.workspace.getConfiguration("opencodeChat").get<boolean>("implicitContext") ?? true
+  }
+
+  /**
+   * Recalcula a sugestão de contexto implícito (T21) do editor activo e
+   * avisa o webview só quando ela muda (ou com `force`, ao repor a vista).
+   * Só um ficheiro do workspace entra: esquema que não `file` ou caminho
+   * fora das pastas abertas não gera sugestão nenhuma — nada que depois se
+   * pudesse anexar viola a guarda de caminhos. Sem vista pronta a sugestão
+   * fica guardada no rastreador e o `ready` repô-la-á; o chip a activar é
+   * reconstruído a cada leitura, para a selecção nunca sair velha.
+   */
+  private refreshImplicitContext(force = false): void {
+    const enabled = this.implicitContextEnabled()
+    const editor = vscode.window.activeTextEditor
+    const folders = vscode.workspace.workspaceFolders
+    const inside =
+      !!editor &&
+      !!folders &&
+      folders.length > 0 &&
+      isInsideFolders(
+        editor.document.uri.fsPath,
+        folders.map((f) => f.uri.fsPath),
+        process.platform,
+        realPathResolver,
+      )
+    const usable =
+      enabled && editor && editor.document.uri.scheme === "file" && inside ? editor : undefined
+    const candidate = usable ? implicitCandidateForEditor(usable) : null
+    const explicit = [...this.chips.values()].map((c) => c.chip)
+    const { suggestion, changed } = this.implicitTracker.update(candidate, enabled, explicit)
+    this.implicitItem =
+      suggestion && usable
+        ? suggestion.kind === "selection"
+          ? selectionToPart(usable)
+          : fileToPart(usable.document.uri)
+        : undefined
+    if ((changed || force) && this.webview && this.webviewReady) {
+      this.post({ type: "implicitContext", suggestion })
+    }
+  }
+
+  /**
+   * Clique no chip esbatido (T21): activa a sugestão guardada, recalculada
+   * do editor já — o webview não manda caminho nem texto, por isso não há
+   * nada para validar do lado dele. Activar é meter o chip nos explícitos
+   * como qualquer `addFileChip`; o recálculo a seguir, já com ele anexado,
+   * esconde a sugestão. Sem sugestão (desligado, sem editor, ou já anexado)
+   * não faz nada.
+   */
+  private activateImplicitContext(): void {
+    this.refreshImplicitContext()
+    const item = this.implicitItem
+    if (!item) return
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+    this.refreshImplicitContext()
+  }
+
+  private async onMessage(msg: FromWebview): Promise<void> {
+    try {
+      await this.dispatch(msg)
+    } catch (err) {
+      this.output.appendLine(`[chat] erro: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+    }
+  }
+
+  private async dispatch(msg: FromWebview): Promise<void> {
+    switch (msg.type) {
+      case "ready":
+        return this.onReady()
+      case "selectModel":
+        // Modelo do seletor (T26): alimenta a barra de estado; a escolha em
+        // si continua guardada no estado da vista, como hoje.
+        this.setActiveModel(msg.modelID)
+        return
+      case "pickModel":
+        // Clique na pílula do modelo (T35): o mesmo QuickPick do `/model`.
+        return this.pickModel("")
+      case "setEffort":
+        // Escolha no menu da pílula do esforço (T41): valida, guarda por
+        // modelo e confirma com `effortChanged`.
+        return this.setEffortFromWebview(msg.modelID, msg.variant)
+      case "send":
+        this.setActiveModel(msg.modelID)
+        return this.send(msg.text, msg.modelID, msg.agent)
+      case "removeQueued":
+        if (this.messageQueue.remove(msg.id)) this.postQueue()
+        return
+      case "resumeQueue":
+        // "Retomar fila" (revisão T18): levanta a pausa do erro de quota/
+        // `session.error` e drena já a mais antiga, se a sessão estiver idle.
+        this.messageQueue.resume()
+        this.postQueue()
+        void this.drainQueue()
+        return
+      case "clearQueue":
+        // "Limpar" da fila pausada (revisão T18): esvazia e levanta a pausa.
+        if (this.messageQueue.size > 0 || this.messageQueue.paused) {
+          this.messageQueue.clear()
+          this.postQueue()
+        }
+        return
+      case "slash":
+        this.setActiveModel(msg.modelID)
+        return this.slash(msg.name, msg.args, msg.modelID, msg.agent)
+      case "abort":
+        // Parar (botão "Parar" ou `Esc` no input, T18) limpa também a fila:
+        // senão a mensagem seguinte era enviada mal o agente parasse e o
+        // "parar" não parava nada. Limpar levanta também a pausa (revisão T18).
+        if (this.messageQueue.size > 0 || this.messageQueue.paused) {
+          this.messageQueue.clear()
+          this.postQueue()
+        }
+        if (this.bridge && this.sessionID) await this.bridge.abort(this.sessionID)
+        return
+      case "newSession":
+        return this.newSession()
+      case "listSessions":
+        return this.showSessions()
+      case "removeChip":
+        this.chips.delete(msg.id)
+        this.postChips()
+        // Tirado um chip explícito, a sugestão implícita pode voltar (T21).
+        this.refreshImplicitContext()
+        return
+      case "activateImplicitContext":
+        this.activateImplicitContext()
+        return
+      case "mentionQuery":
+        return this.mentionQuery(msg.query)
+      case "addFileChip":
+        return this.addFileChip(msg.path)
+      case "permissionReply":
+        return this.permissionReply(msg.sessionID, msg.permissionID, msg.response)
+      case "revertToMessage":
+        return this.revertToMessage(msg.messageID)
+      case "redoRevert":
+        return this.redoRevert()
+      case "setMode":
+        if (isPermissionMode(msg.mode)) this.setPermissionMode(msg.mode)
+        return
+      case "viewFileDiff":
+        return this.viewFileDiff(msg.file)
+      case "keepFileChange":
+        return this.keepFileChange(msg.file)
+      case "undoFileChange":
+        return this.undoFileChange(msg.file)
+      case "keepAllFileChanges":
+        return this.keepAllFileChanges()
+      case "undoAllFileChanges":
+        return this.undoAllFileChanges()
+      case "openFile":
+        return this.openFile(msg.path, msg.startLine, msg.endLine)
+      case "openExternal":
+        return this.openExternal(msg.url)
+      case "insertCodeBlock":
+        return this.insertCodeBlock(msg.text)
+      case "applyCodeBlock":
+        return this.applyCodeBlock(msg.file, msg.text)
+      case "runCodeBlock":
+        return this.runCodeBlock(msg.language, msg.text)
+    }
+  }
+
+  private async onReady(): Promise<void> {
+    this.webviewReady = true
+    if (this.bridge && this.sessionID) {
+      // Catálogo ainda a caminho (vista aberta durante a ligação): espera a
+      // mesma leitura em curso, para o `init` não sair com a lista provisória.
+      if (!this.catalog) await this.loadProviderCatalog(this.bridge)
+      this.post(this.initMessage())
+      // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
+      this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+      this.flushQueue()
+      // Vista re-resolvida: repõe o estado já existente.
+      this.post({ type: "sessionReset", sessionID: this.sessionID })
+      // As bolhas voltam do histórico já com o id real (T17): os provisórios
+      // pendentes eram da vista anterior e já não têm bloco onde trocar.
+      this.pendingUserMessages.clear()
+      await this.replayHistory(this.bridge, this.sessionID)
+      this.postChips()
+      this.postPendingPermissions()
+      this.postTodos()
+      this.postFileChanges()
+      this.postQueue()
+      // O editor activo pode ter mudado com a vista fechada: a sugestão
+      // implícita repõe-se já (T21), mesmo que igual à anterior.
+      this.refreshImplicitContext(true)
+      void this.postSlashCommands()
+      await this.resync()
+      return
+    }
+    // Sem ligação, liga-se primeiro (T26): o `connect` lê o catálogo de
+    // `config.providers`, e o primeiro `init` já traz os modelos dos
+    // providers — uma lista provisória primeiro faria o webview deitar fora
+    // o modelo guardado no estado da vista por não o encontrar nela.
+    try {
+      await this.ensureConnected()
+    } catch (err) {
+      // Só escapa da ligação o erro anterior ao try do `connect` (sem pasta
+      // aberta); os outros já foram registados e mostrados lá dentro.
+      this.output.appendLine(`[chat] erro: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+    }
+    this.post(this.initMessage())
+    // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
+    this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+    this.flushQueue()
+    this.refreshImplicitContext(true)
+  }
+
+  /** `opencodeChat.models` e se foi o utilizador quem o definiu (não é o default do `package.json`). */
+  private configuredModels(): { models: ModelOption[]; userDefined: boolean } {
+    const cfg = vscode.workspace.getConfiguration("opencodeChat")
+    const inspected = cfg.inspect<ModelOption[]>("models")
+    return {
+      models: cfg.get<ModelOption[]>("models") ?? [],
+      userDefined:
+        inspected?.globalValue !== undefined ||
+        inspected?.workspaceValue !== undefined ||
+        inspected?.workspaceFolderValue !== undefined,
+    }
+  }
+
+  /**
+   * Modelos do seletor (T26): os de `config.providers` (catálogo da ligação),
+   * filtrados/ordenados por `opencodeChat.models` quando o utilizador o definiu
+   * (`resolveModelOptions` em `core/model.ts`). Antes da leitura do catálogo —
+   * ou se ela falhar — vale a lista configurada (o default do `package.json`),
+   * como antes; o primeiro é o predefinido, como hoje.
+   */
+  private modelOptions(): ModelOption[] {
+    const { models, userDefined } = this.configuredModels()
+    const resolved = resolveModelOptions(this.catalog?.models ?? [], models, userDefined).models
+    return resolved.length > 0 ? resolved : DEFAULT_MODELS
+  }
+
+  /** Reenvia a lista de modelos ao webview (catálogo lido ou definição mudada), sem tocar no resto do `init`. */
+  private postModels(): void {
+    const models = this.modelOptions()
+    this.post({ type: "models", models, defaultModelID: models[0].modelID })
+  }
+
+  /**
+   * Uma linha por modelo configurado que não existe nos providers (T26): fica
+   * de fora do seletor. Sem modelos descobertos, uma linha só para a reserva.
+   */
+  private logMissingConfiguredModels(): void {
+    const discovered = this.catalog?.models ?? []
+    if (discovered.length === 0) {
+      this.output.appendLine("[modelos] config.providers não devolveu modelos; a usar a lista configurada.")
+      return
+    }
+    const { models, userDefined } = this.configuredModels()
+    if (!userDefined) return
+    for (const missing of resolveModelOptions(discovered, models, userDefined).missing) {
+      this.output.appendLine(
+        `[modelos] modelo configurado não encontrado nos providers, fica de fora do seletor: ${missing.modelID}`,
+      )
+    }
+  }
+
+  /** Mudou `opencodeChat.models`: recalcula dos modelos já descobertos (sem nova leitura) e reenvia a lista. */
+  private onModelsConfigurationChanged(): void {
+    if ((this.catalog?.models.length ?? 0) > 0) this.logMissingConfiguredModels()
+    this.syncActiveModelWithList()
+    this.postModels()
+    // A lista pode ter mudado de variantes (T41): repõe o esforço do activo.
+    this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+  }
+
+  /**
+   * Se o modelo activo da barra já não está na lista actual, acerta-o para o
+   * primeiro (o predefinido); o webview confirma depois com `selectModel`
+   * quando o modelo guardado dele existe na lista.
+   */
+  private syncActiveModelWithList(): void {
+    const models = this.modelOptions()
+    if (!this.activeModelID || !models.some((m) => m.modelID === this.activeModelID)) {
+      this.activeModelID = models[0].modelID
+      this.emitStatusBar()
+    }
+  }
+
+  // ---------- Barra de estado (T26) ----------
+
+  private emitStatusBar(): void {
+    this.runtime.emitStatusBarFor(this)
+  }
+  /** Actualiza a actividade desta conversa (a runtime pinta se for a principal). */
+  setServerActivity(activity: ServerActivity): void {
+    this.serverActivity = activity
+    this.emitStatusBar()
+  }
+
+  /** Modelo activo da barra: só um da lista actual; vazio ou desconhecido não mexe em nada. */
+  private setActiveModel(modelID: string): void {
+    const id = modelID.trim()
+    if (!id || this.activeModelID === id) return
+    if (!this.modelOptions().some((m) => m.modelID === id)) return
+    this.activeModelID = id
+    this.emitStatusBar()
+    // Ao mudar de modelo, o esforço repõe-se do guardado desse modelo (T41).
+    this.postEffortChangedFor(id)
+  }
+
+  // ---------- Esforço (variante) por modelo (T41) ----------
+
+  /** Variantes que um modelo oferece, pela escala conhecida; lista vazia se não oferecer nenhuma. */
+  private variantsForModel(modelID: string): string[] {
+    const option = this.modelOptions().find((m) => m.modelID === modelID)
+    return option ? cleanVariants(option.variants) : []
+  }
+
+  /**
+   * Variante a enviar com um modelo: a guardada para ele quando ainda é
+   * oferecida, senão `undefined` (o "Padrão": prompt sem `variant`).
+   */
+  private variantForModel(modelID: string): string | undefined {
+    return resolveVariantForModel(this.effortByModel, modelID, this.variantsForModel(modelID))
+  }
+
+  /** Guarda (ou apaga, no "Padrão") a escolha de um modelo no `workspaceState`. */
+  private persistEffort(modelID: string, variant: string | undefined): void {
+    const next = { ...this.effortByModel }
+    if (variant) next[modelID] = variant
+    else delete next[modelID]
+    this.effortByModel = next
+    this.runtime.persistEffortMap(next)
+  }
+
+  /**
+   * Fixa a variante de um modelo (T41): só uma que ele ofereça (ou o
+   * "Padrão", `undefined`); guarda-a e confirma ao webview. Devolve
+   * `false` — sem guardar nada — para modelo desconhecido ou variante
+   * não oferecida.
+   */
+  private setEffortVariant(modelID: string, variant: string | undefined): boolean {
+    const id = typeof modelID === "string" ? modelID.trim() : ""
+    if (!id || !this.modelOptions().some((m) => m.modelID === id)) return false
+    const variants = this.variantsForModel(id)
+    const chosen = variant === undefined ? undefined : normalizeVariant(variants, variant)
+    if (variant !== undefined && chosen === undefined) return false
+    this.persistEffort(id, chosen)
+    this.postEffortChangedFor(id)
+    return true
+  }
+
+  /** Escolha da pílula do esforço (`setEffort`): valida e confirma; inválida avisa no chat. */
+  private setEffortFromWebview(modelID: string, variant: string | undefined): void {
+    if (this.setEffortVariant(modelID, variant)) return
+    const variants = this.variantsForModel(typeof modelID === "string" ? modelID.trim() : "")
+    this.post({
+      type: "error",
+      message:
+        variants.length > 0
+          ? `Esforço desconhecido: ${String(variant ?? "")}. Opções: Padrão, ${variants.join(", ")}.`
+          : "Este modelo não tem variantes de esforço.",
+    })
+  }
+
+  /**
+   * `opencodeChat.cycleEffort` (T41): foca o chat e passa à próxima
+   * paragem do ciclo do modelo activo (`Padrão` -> variantes -> `Padrão`),
+   * guardando por modelo e confirmando com `effortChanged`. Sem variantes
+   * nesse modelo, só avisa.
+   */
+  async cycleEffort(): Promise<void> {
+    try {
+      await this.focusConversation()
+    } catch (err) {
+      this.output.appendLine(`[chat] focar a vista para ciclar o esforço falhou: ${errorMessage(err)}`)
+    }
+    if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
+    const modelID = this.activeModelID ?? this.modelOptions()[0].modelID
+    const variants = this.variantsForModel(modelID)
+    if (variants.length === 0) {
+      void vscode.window.showInformationMessage("Este modelo não tem variantes de esforço.")
+      return
+    }
+    const next = cycleVariant(variants, this.variantForModel(modelID))
+    this.persistEffort(modelID, next)
+    this.postEffortChangedFor(modelID)
+  }
+
+  /** Esforço de um modelo para o webview (T41): variantes oferecidas e a escolhida (restaurada). */
+  private postEffortChangedFor(modelID: string): void {
+    const variants = this.variantsForModel(modelID)
+    const variant = resolveVariantForModel(this.effortByModel, modelID, variants)
+    this.post({
+      type: "effortChanged",
+      modelID,
+      variants,
+      ...(variant ? { variant } : {}),
+    })
+  }
+
+  private initMessage(): ToWebview {
+    const list = this.modelOptions()
+    return {
+      type: "init",
+      models: list,
+      defaultModelID: list[0].modelID,
+      defaultAgent: vscode.workspace.getConfiguration("opencodeChat").get<AgentName>("defaultAgent") ?? "build",
+      mode: this.permissionMode,
+    }
+  }
+
+  /** Lista completa do menu de slash commands para o webview; falha só fica no canal de saída. */
+  async postSlashCommands(): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) return
+    try {
+      const project = await bridge.listCommands()
+      if (this.bridge !== bridge) return
+      this.post({ type: "slashCommands", commands: slashCommandOptions(project) })
+    } catch (err) {
+      this.output.appendLine(`[chat] listar comandos falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * Sugestões do menu `@` (`mentionQuery`): o debounce de 150 ms é do webview,
+   * por isso aqui só se responde à query pedida. Com a query vazia (logo
+   * após o `@`) lista até `EMPTY_MENTION_MAX_FILES` ficheiros do workspace
+   * com `vscode.workspace.findFiles`, em vez de chamar o servidor, cujo
+   * `find.files` com query vazia devolve `[]` e deixava o menu vazio (T33).
+   * A exclusão é explícita (`buildWorkspaceMentionExcludeGlob`): sem ela a
+   * API só aplicaria `files.exclude`, que por omissão não cobre
+   * `node_modules`, `.git`, `dist`, `out` ou `.vscode-test`, e essas pastas
+   * enchiam o menu; as chaves de `search.exclude` a `true` juntam-se ao
+   * glob. Os resultados vêm ordenados por profundidade e depois
+   * alfabeticamente (`workspaceMentionResults`). Nesse ramo nem é preciso
+   * ligação. Com texto, quem procura é o servidor (`find.files`). Sem
+   * ligação (ou se a procura falhar) responde com a lista vazia — nunca um
+   * erro visível por tecla.
+   */
+  private async mentionQuery(query: string): Promise<void> {
+    if (isEmptyMentionQuery(query)) {
+      try {
+        const folders = vscode.workspace.workspaceFolders ?? []
+        const searchExclude = vscode.workspace.getConfiguration("search").get("exclude")
+        const exclude = buildWorkspaceMentionExcludeGlob(searchExclude)
+        const uris = await vscode.workspace.findFiles("**/*", exclude, EMPTY_MENTION_MAX_FILES)
+        const files = workspaceMentionResults(
+          uris.map((u) => u.fsPath),
+          folders.map((f) => f.uri.fsPath),
+          EMPTY_MENTION_MAX_FILES,
+          process.platform,
+        )
+        this.post({ type: "mentionResults", query, files })
+      } catch (err) {
+        this.output.appendLine(`[chat] listar ficheiros do workspace falhou: ${errorMessage(err)}`)
+        this.post({ type: "mentionResults", query, files: [] })
+      }
+      return
+    }
+    const bridge = this.bridge
+    if (!bridge) {
+      this.post({ type: "mentionResults", query, files: [] })
+      return
+    }
+    try {
+      const files = await bridge.findFiles(query)
+      if (this.bridge !== bridge) return
+      this.post({ type: "mentionResults", query, files })
+    } catch (err) {
+      this.output.appendLine(`[chat] procurar ficheiros falhou: ${errorMessage(err)}`)
+      if (this.bridge === bridge) this.post({ type: "mentionResults", query, files: [] })
+    }
+  }
+
+  /**
+   * Resposta manual a uma permissão (`permissionReply`, T33): valida a
+   * ligação e que a sessão respondida é a activa (`validatePermissionReply`
+   * em `core/permissions.ts`). Em qualquer falha — sem ligação, outra
+   * sessão ou erro ao enviar ao servidor — avisa o webview com
+   * `permissionFailed`, que volta a activar os botões do cartão (o clique
+   * desactivou-os e a remoção do cartão depende do `permission.replied`,
+   * que em falha nunca chega) e mostra o erro; o pedido fica pendente para
+   * nova tentativa. Em sucesso nada se resolve aqui: o cartão sai pelo
+   * evento `permissionResolved`, como antes.
+   */
+  private async permissionReply(
+    sessionID: string,
+    permissionID: string,
+    response: "once" | "always" | "reject",
+  ): Promise<void> {
+    const bridge = this.bridge
+    const invalid = validatePermissionReply({
+      activeSessionID: this.sessionID,
+      hasBridge: bridge !== undefined,
+      sessionID,
+      permissionID,
+    })
+    if (invalid) {
+      this.failPermissionReply(permissionID, invalid)
+      return
+    }
+    try {
+      await bridge?.replyPermission(sessionID, permissionID, response)
+    } catch (err) {
+      const message = `Não foi possível responder ao pedido de permissão: ${errorMessage(err)}`
+      this.output.appendLine(`[chat] responder à permissão ${permissionID} falhou: ${errorMessage(err)}`)
+      this.failPermissionReply(permissionID, message)
+    }
+  }
+
+  /** Avisa o webview de que responder a uma permissão falhou: reactivar o cartão e mostrar o erro (T33). */
+  private failPermissionReply(permissionID: string, message: string): void {
+    this.post({ type: "permissionFailed", permissionID, message })
+  }
+
+  /**
+   * Ficheiro escolhido no menu `@` (`addFileChip`): vira chip com o mesmo
+   * formato de `fileToPart`, depois de confirmar que está dentro do
+   * workspace (como `openFile`) e existe. Um caminho já anexado como chip
+   * de ficheiro não se duplica.
+   */
+  private async addFileChip(raw: string): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return
+    const p = parseFileRef(raw).path
+    if (p === "") return
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+      realPathResolver,
+    )
+    if (!inside) {
+      this.post({ type: "error", message: "Caminho fora do projeto." })
+      return
+    }
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      this.post({ type: "error", message: `Ficheiro não encontrado: ${p}` })
+      return
+    }
+    const item = fileToPart(target)
+    const already = [...this.chips.values()].some(
+      (c) => c.chip.kind === "file" && c.chip.label === item.chip.label,
+    )
+    if (already) {
+      // Já anexado por outra via: a sugestão implícita igual também cai (T21).
+      this.refreshImplicitContext()
+      return
+    }
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+    this.refreshImplicitContext()
+  }
+
+  /** `"provider/modelo"` do input, com o provider configurado como reserva. */
+  private parseModel(modelID: string): { providerID: string; modelID: string } {
+    const fallbackProviderID =
+      vscode.workspace.getConfiguration("opencodeChat").get<string>("providerID") ?? "opencode-go"
+    return parseModelID(modelID, fallbackProviderID)
+  }
+
+  // ---------- Ligação ao servidor ----------
+
+  /**
+   * Repõe o histórico da sessão no webview. Os `step-finish` dele voltam a
+   * alimentar o uso do cabeçalho (T15, com o modelo da última mensagem do
+   * assistente): como o acumulador é por id de part, repor não duplica o
+   * custo já visto ao vivo. Quem repõe depois de desfazer/refazer limpa o
+   * acumulador antes (ver `serverSlash`), para não contar mensagens
+   * revertidas; a troca de sessão já o limpa em `setSessionID`.
+   */
+  private async replayHistory(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      // Início da sessão (T35): a primeira mensagem do utilizador do
+      // histórico, com o `time.created` dela quando a bridge o traz. Vale
+      // também a seguir a um revert, onde o histórico já vem cortado.
+      const derivedStart = firstUserMessageStartedAt(history)
+      if (derivedStart !== undefined) this.sessionStartedAt = derivedStart
+      for (const h of history) {
+        if (h.role === "user") {
+          this.post({ type: "userMessage", id: h.id, text: h.text, chips: [] })
+        } else {
+          if (h.modelID) this.usageModelID = h.modelID
+          for (const part of h.parts) {
+            this.usage.addPart(part)
+            // Diff inline (T37): completa o diff pela reserva do working
+            // set quando o metadata não o traz. Nos `step-finish`, carimba
+            // a variante que essa mensagem do assistente usou (T41).
+            const enriched = this.enrichStepFinish(this.enrichToolPart(part), h.variant)
+            this.rememberDiffBackfill(enriched)
+            // Histórico reposto (T38, revisão): idem ao vivo — o metadata
+            // volta a alimentar as decorações do editor sem working set.
+            this.rememberMetadataDiff(part, enriched)
+            this.post({ type: "partUpdate", part: enriched })
+          }
+        }
+      }
+      // Depois das bolhas: a pílula de tempo repõe-se com o início derivado
+      // (ou desconhecido, se o histórico não trouxer datas) — um
+      // `sessionReset` anterior já limpou o valor da vista (T35).
+      this.postSessionTime()
+      this.postUsage()
+    } catch (err) {
+      this.output.appendLine(`[chat] histórico falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * Regista o início da sessão na primeira mensagem do utilizador (T35).
+   * `at` é o `time.created` do servidor quando a bridge o traz (evento
+   * `userMessage`); sem ele vale o momento presente do envio. Só a primeira
+   * vez por sessão: envios seguintes não mexem no valor.
+   */
+  private noteFirstUserMessage(at?: number): void {
+    if (!this.sessionID || this.sessionStartedAt !== undefined) return
+    this.sessionStartedAt = validStartedAt(at) ?? Date.now()
+    this.postSessionTime()
+  }
+
+  /** Envia ao webview o início da sessão activa (T35); sem início conhecido, vai ausente e a pílula esconde-se. */
+  private postSessionTime(): void {
+    this.post(
+      this.sessionStartedAt !== undefined
+        ? { type: "sessionTime", startedAt: this.sessionStartedAt }
+        : { type: "sessionTime" },
+    )
+  }
+
+  /** Ressincroniza estado e permissões pendentes (após reconexão ou vista nova). */
+  private async resync(): Promise<void> {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) return
+    try {
+      const state = await bridge.getStatus(sid)
+      const perms = await bridge.pendingPermissions(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.busy = state === "busy"
+      this.setServerActivity(state === "busy" ? "busy" : "ready")
+      this.post({ type: "status", state })
+      // O SDK v1 devolve [] aqui; as pendentes vêm do mapa guardado nos eventos.
+      for (const request of perms) this.pending.add(request)
+      this.postPendingPermissions()
+    } catch (err) {
+      this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
+    }
+    await this.resyncTodos(bridge, sid)
+    await this.resyncChanges(bridge, sid)
+    await this.resyncRedo(bridge, sid)
+    // O agente pode ter terminado enquanto estávamos desligados: idle repõe
+    // a fila ao caminho (a próxima mensagem em fila é enviada, T18).
+    await this.drainQueue()
+  }
+
+  /**
+   * Relê o ponto de retorno da sessão (`Session.revert` no servidor) e repõe
+   * a barra do "Refazer" (T17): cobre a vista recriada e o rearranque, onde
+   * o `redoAvailable` do revert ao vivo já não existe. Falha só fica no canal
+   * de saída e mantém o estado que o webview já tem.
+   */
+  private async resyncRedo(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const revertID = await bridge.getRevertMessageID(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.post({ type: "redoAvailable", available: revertID !== undefined })
+    } catch (err) {
+      this.output.appendLine(`[chat] ler ponto de retorno falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * Relê as tarefas via `session.todo` e repõe a lista no webview (o
+   * `todo.updated` perdido numa reconexão não volta). Falha só fica no
+   * canal de saída e mantém a última lista conhecida.
+   */
+  private async resyncTodos(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const todos = await bridge.getTodos(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.todos = todos
+      this.postTodos()
+    } catch (err) {
+      this.output.appendLine(`[chat] ler tarefas falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Volta a enviar ao webview a última lista de tarefas da sessão activa. */
+  private postTodos(): void {
+    this.post({ type: "todos", todos: this.todos })
+  }
+
+  /**
+   * Relê as alterações via `session.diff` (endpoint) e repõe a secção
+   * "Alterações" (T20): cobre a vista recriada, a reconexão e o rearranque,
+   * onde o evento `session.diff` ao vivo já passou. Os ficheiros mantidos
+   * continuam fora da lista (`WorkingSet.replace`). Falha só fica no canal
+   * de saída e mantém a última lista conhecida.
+   */
+  private async resyncChanges(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    try {
+      const files = await bridge.getDiff(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      this.changes.replace(sid, files)
+      this.backfillPartDiffs()
+      for (const f of files) this.fireBeforeChange(f.file)
+      // Reconstrói os "antes" contra o disco e publica a lista já com os
+      // "Desfazer" desactivados onde o patch já não bate (T20).
+      await this.refreshResolvedBefores(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      // Uma ressincronização a seguir ao `idle` do inline (T22) pode ser a
+      // fotografia que faltava para abrir o diff do ficheiro.
+      this.resolveInlineDiff(sid, files)
+    } catch (err) {
+      this.output.appendLine(`[chat] ler alterações falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Volta a enviar ao webview a lista visível de alterações da sessão activa (T20). */
+  private postFileChanges(): void {
+    this.post({ type: "fileChanges", files: this.uiChanges() })
+    // Alterações no editor (T38): a lista visível manda nas decorações —
+    // ficheiro mantido/desfeito sai do editor, ficheiro novo entra.
+    void this.editorChanges.refreshAll()
+  }
+
+  /**
+   * Diff inline de uma part de tool de edição (T37), pronto para o webview:
+   * com diff do metadata, o `file` é canonizado para a entrada do working
+   * set quando ela casa (absoluto do servidor → relativo do `session.diff`)
+   * ou relativizado contra as pastas do workspace; sem diff, cai para a
+   * alteração do working set desse ficheiro (`fileDiffFromFileChange`),
+   * quando ela já é conhecida.
+   */
+  private enrichToolPart(part: UiPart): UiPart {
+    if (part.type !== "tool") return part
+    if (part.diff) {
+      const matched = this.changes.find(part.diff.file)
+      const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)
+      const file = matched
+        ? matched.file
+        : relativeDisplayPath(part.diff.file, folders, process.platform === "win32")
+      return file === part.diff.file ? part : { ...part, diff: { ...part.diff, file } }
+    }
+    if (!isEditTool(part.tool)) return part
+    const hint = toolFileHint(part)
+    const change = hint ? this.changes.find(hint) : undefined
+    if (!change) return part
+    const diff = fileDiffFromFileChange(change)
+    return diff ? { ...part, diff } : part
+  }
+
+  /**
+   * Carimba a variante do prompt nos `step-finish` (T41): ao vivo é a da
+   * volta em curso (`liveTurnVariant`), no histórico reposto a que a bridge
+   * leu da mensagem do assistente (`h.variant`). Sem ela, a part vai como
+   * veio — a linha de total do turno simplesmente não a mostra.
+   */
+  private enrichStepFinish(part: UiPart, variant: string | undefined): UiPart {
+    if (part.type !== "step-finish" || part.variant || !variant) return part
+    return { ...part, variant }
+  }
+
+  /** Guarda (ou limpa) a espera de reserva do diff inline desta part (T37). */
+  private rememberDiffBackfill(part: UiPart): void {
+    if (part.type !== "tool") return
+    if (!part.diff && isEditTool(part.tool)) this.diffBackfill.set(part.id, part)
+    else if (part.diff) this.diffBackfill.delete(part.id)
+  }
+
+  /**
+   * Reenvia, já com diff, as parts de edição que foram mostradas sem ele
+   * e cujo ficheiro entrou no working set entretanto (T37): corre depois
+   * de cada fotografia nova do `session.diff`.
+   */
+  private backfillPartDiffs(): void {
+    for (const [id, part] of [...this.diffBackfill]) {
+      const enriched = this.enrichToolPart(part)
+      if (enriched.type === "tool" && enriched.diff) {
+        this.diffBackfill.delete(id)
+        this.post({ type: "partUpdate", part: enriched })
+      }
+    }
+  }
+
+  /**
+   * Guarda o diff do metadata desta part para o editor (T38, revisão):
+   * só quando a part ORIGINAL já trazia `diff` do metadata — um diff
+   * acabado de completar pela reserva do working set não entra, para um
+   * "Desfazer" do working set não ressuscitar decorações por esta via. O
+   * ficheiro guardado é o já canonizado pelo `enrichToolPart` (relativo
+   * quando casa com o workspace). Repintar o editor aqui é o que faz as
+   * faixas aparecerem logo sem esperar pelo `session.diff` (que, sem
+   * git, nunca chega).
+   */
+  private rememberMetadataDiff(source: UiPart, enriched: UiPart): void {
+    if (source.type !== "tool" || !source.diff) return
+    if (enriched.type !== "tool" || !enriched.diff) return
+    const change = fileChangeFromUiFileDiff(enriched.diff)
+    if (!change) return
+    const prev = this.metadataDiffs.get(source.id)
+    if (
+      prev &&
+      prev.file === change.file &&
+      prev.patches.join("\n") === change.patches.join("\n") &&
+      prev.additions === change.additions &&
+      prev.deletions === change.deletions
+    ) {
+      return
+    }
+    this.metadataDiffs.set(source.id, change)
+    void this.editorChanges.refreshAll()
+  }
+
+  /** Alterações só do metadata, já juntas por ficheiro (patches pela ordem das parts). */
+  private metadataFileChanges(): FileChange[] {
+    if (this.metadataDiffs.size === 0) return []
+    return mergeFileChanges([...this.metadataDiffs.values()])
+  }
+
+  /**
+   * Alterações que mandam no editor (T38, revisão): as visíveis do working
+   * set mais as só do metadata onde este não tem entrada. Um ficheiro
+   * mantido no working set continua fora também pela via do metadata:
+   * `changes.find` procura em todas as entradas (incluindo as mantidas),
+   * por isso o filtro aqui é contra essa lista toda, não só a visível.
+   */
+  /** Alterações que mandam no editor, agregadas pela runtime (T38/T42). */
+  editorFileChanges(): FileChange[] {
+    const visible = this.changes.visible()
+    if (this.metadataDiffs.size === 0) return visible
+    const metadataOnly = this.metadataFileChanges().filter((c) => !this.changes.find(c.file))
+    return mergeEditorFileChanges(visible, metadataOnly)
+  }
+
+  /** Alteração só do metadata de um ficheiro (caminho em qualquer das formas conhecidas). */
+  private metadataChangeFor(file: string): FileChange | undefined {
+    if (!file || this.metadataDiffs.size === 0) return undefined
+    return findFileChange(this.metadataFileChanges(), file)
+  }
+
+  /** Alteração de um ficheiro para o editor/`Ver diff`: working set primeiro, metadata depois. */
+  /** Alteração de um ficheiro para editor/diff (runtime T42). */
+  editorChangeFor(file: string): FileChange | undefined {
+    return this.changes.find(file) ?? this.changes.get(file) ?? this.metadataChangeFor(file)
+  }
+
+  /** Esquece as entradas do metadata de um ficheiro (Manter/Desfazer dele). */
+  private forgetMetadataFileChange(file: string): boolean {
+    const target = this.metadataChangeFor(file)
+    if (!target) return false
+    const key = fileChangeKey(target.file)
+    const lower = key.toLowerCase()
+    let removed = false
+    for (const [partId, change] of [...this.metadataDiffs]) {
+      const k = fileChangeKey(change.file)
+      if (k === key || k.toLowerCase() === lower) {
+        this.metadataDiffs.delete(partId)
+        removed = true
+      }
+    }
+    return removed
+  }
+
+  /** Substitui as entradas do metadata de um ficheiro por `next` (ou as apaga, se `undefined`). */
+  private replaceMetadataFileChange(file: string, next: FileChange | undefined): boolean {
+    const removed = this.forgetMetadataFileChange(file)
+    if (next) this.metadataDiffs.set(`metadata:${fileChangeKey(next.file)}`, next)
+    return removed || next !== undefined
+  }
+
+  /**
+   * Resolve a espera do inline (T22) com uma fotografia nova das alterações
+   * desta sessão: se a volta já acabou (`idle` visto) e a fotografia traz o
+   * ficheiro-alvo, abre o diff dele pelo mesmo `viewFileDiff` do T20 — sem
+   * duplicar a reconstrução do "antes" nem os documentos virtuais. Volta
+   * sem alteração nesse ficheiro só fica registada no canal de saída.
+   */
+  private resolveInlineDiff(sessionID: string, files: readonly FileChange[]): void {
+    const decision = this.inlineDiff.takeOnDiff(sessionID, files)
+    if (!decision) return
+    if (decision.file) {
+      void this.viewFileDiff(decision.file).catch((err) => {
+        this.output.appendLine(`[chat] abrir diff do inline falhou: ${errorMessage(err)}`)
+        this.post({ type: "error", message: errorMessage(err) })
+      })
+    } else {
+      this.output.appendLine("[chat] inline: a volta não alterou o ficheiro; diff não aberto")
+    }
+  }
+
+  /** Lista para o webview: caminho/contagens e, onde o patch já não bate, `undoDisabled`. */
+  private uiChanges(): UiFileChange[] {
+    return this.changes
+      .visible()
+      .map((c) => toUiFileChange(c, this.beforeByKey.has(fileChangeKey(c.file)) && this.beforeByKey.get(fileChangeKey(c.file)) === undefined))
+  }
+
+  /** Volta a enviar ao webview a fila de mensagens actual (T18); substitui a anterior. */
+  private postQueue(): void {
+    this.post({
+      type: "queueChanged",
+      items: this.messageQueue.list(),
+      paused: this.messageQueue.paused,
+    })
+  }
+
+  /**
+   * Envia ao webview o uso actual da sessão (T15): tokens da última resposta
+   * contra o limite do modelo em uso e custo acumulado. Os limites vêm do
+   * catálogo de `config.providers`, lido uma vez por ligação (a mesma leitura
+   * dos modelos do seletor, T26); se ainda não estiver (ou a leitura falhar),
+   * sai sem percentagem em vez de bloquear o `step-finish` que despoletou a
+   * chamada. A sessão/modelo são capturados já: uma leitura tardia não pode
+   * pintar o uso de outra sessão.
+   */
+  private postUsage(): void {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!sid) return
+    const modelID = this.usageModelID
+    const emit = (): void => {
+      if (this.sessionID !== sid) return
+      if (bridge && this.bridge !== bridge) return
+      const limit = contextLimitFor(this.catalog?.contextLimits, modelID)
+      this.post({ type: "contextUsage", usage: this.usage.snapshot(limit) })
+    }
+    if (this.catalog) {
+      emit()
+      return
+    }
+    void this.loadProviderCatalog(bridge).then(emit, emit)
+  }
+
+  /**
+   * Lê (uma vez por ligação) o catálogo de `config.providers` — modelos e
+   * limites da mesma resposta na bridge. Ao chegar: guarda-o, regista os
+   * configurados em falta e reenvia a lista de modelos ao webview. Falha fica
+   * no canal de saída e vale por catálogo vazio (a lista configurada e
+   * modelos sem percentagem, como antes); a promessa em curso é partilhada,
+   * por isso pedidos seguidos não repetem a leitura.
+   */
+  private loadProviderCatalog(
+    bridge: IOpencodeBridge | undefined,
+  ): Promise<ProviderCatalog> {
+    void bridge
+    return this.runtime.loadProviderCatalog()
+  }
+
+  /** O catálogo chegou/chamou-se: repõe modelos e esforço do activo (T26/T41). */
+  onCatalogLoaded(): void {
+    this.logMissingConfiguredModels()
+    this.syncActiveModelWithList()
+    this.postModels()
+    // Com o catálogo vêm as variantes (T41): repõe o esforço do activo.
+    this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+  }
+  /**
+   * Liga (via runtime partilhada) e garante sessão própria a esta conversa.
+   * A runtime é quem arranca o servidor e cria a bridge — uma só para todas
+   * as conversas — e resolve a sessão inicial de cada uma (sidebar: a
+   * guardada; separador: a sua, ou uma nova).
+   */
+  private ensureConnected(): Promise<void> {
+    return this.runtime.ensureConnected(this)
+  }
+
+  /**
+   * Sessão a retomar quando a ligação nasce: a da sidebar vem do
+   * `workspaceState` (validada no servidor); a de um separador é a que o
+   * anfitrião deu ao criá-lo (restaurado do serializador ou movido da
+   * sidebar), ou a última sua depois de um restart. `undefined` = nova.
+   */
+  desiredInitialSession(): string | undefined {
+    if (this.kind === "sidebar") {
+      return this.context.workspaceState.get<string>(ACTIVE_SESSION_KEY)
+    }
+    return this.desiredSessionID
+  }
+
+  /**
+   * Toma posse de uma sessão já resolvida pela runtime: reclama-a no
+   * registo (recusa silenciosa se outra conversa já a tem — a runtime
+   * escolhe então outra), posta o reset/estado e, se a sessão já existia
+   * (guardada/restaurada), repõe o histórico e ressincroniza — o mesmo
+   * caminho do `connect` original, agora por conversa.
+   */
+  async adoptSession(
+    bridge: IOpencodeBridge,
+    sid: string,
+    restored: boolean,
+    title?: string,
+  ): Promise<boolean> {
+    if (this.disposed || this.runtime.bridge !== bridge) return false
+    const owner = this.runtime.registry.ownerOf(sid)
+    if (owner !== undefined && owner !== this.id && this.sessionID !== sid) return false
+    if (title) this.sessionTitle = title
+    this.setSessionID(sid)
+    if (this.sessionID !== sid) return false
+    this.busy = false
+    this.post({ type: "sessionReset", sessionID: sid })
+    this.post({ type: "status", state: "ready" })
+    this.setServerActivity("ready")
+    if (restored) {
+      await this.replayHistory(bridge, sid)
+      if (this.runtime.bridge !== bridge || this.sessionID !== sid) return true
+      await this.resync()
+    }
+    return true
+  }
+
+  /**
+   * A ligação partilhada caiu (dispose da bridge no restart/saída do
+   * servidor): esta conversa perde a sessão em memória — o estado da
+   * conversa limpa-se todo pelo `setSessionID(undefined)` — e volta a
+   * desligado na barra. A sessão no servidor não é tocada.
+   */
+  onBridgeLost(): void {
+    this.setSessionID(undefined)
+    this.busy = false
+    this.setServerActivity("off")
+  }
+
+  /**
+   * Muda a sessão activa e, com ela, as permissões pendentes guardadas (as da
+   * sessão anterior caem) e a propriedade no registo da runtime (T42): uma
+   * sessão já de outra conversa não se reclama aqui (quem chama escolhe
+   * outra); só a sidebar persiste a sua no `workspaceState` — a dos
+   * separadores vive no estado serializado do painel. `undefined` (perda
+   * da ligação) não apaga a guardada — só uma sessão nova a substitui.
+   */
+  private setSessionID(sid: string | undefined): void {
+    const previous = this.sessionID
+    // Mudar de sessão (ou perder a ligação) descarta as tarefas da anterior;
+    // a nova lista chega por `todo.updated` ou pelo resync (`session.todo`).
+    // As auto-respostas em curso são da sessão anterior: esquece-as também.
+    if (sid !== previous) {
+      this.todos = []
+      // As alterações eram da sessão anterior (T20): caem com ela; a nova
+      // lista chega pelo evento `session.diff` ou pelo resync (`resyncChanges`).
+      this.changes.setSession(sid)
+      // As decorações/CodeLens eram das alterações da sessão anterior (T38):
+      // o gestor partilhado repinta-se da agregação (esta conversa já saiu).
+      void this.runtime.editorChanges.refreshAll()
+      this.diffBackfill.clear()
+      // As alterações só do metadata eram também da sessão anterior (T38, revisão).
+      this.metadataDiffs.clear()
+      this.beforeByKey.clear()
+      this.postFileChanges()
+      this.autoReplied.clear()
+      // Os provisórios por associar são da sessão anterior: trocá-la (ou
+      // perder a ligação) descarta a fila do checkpoint ao vivo (T17).
+      this.pendingUserMessages.setSession(sid)
+      // As mensagens em fila eram para a sessão anterior (T18): caem com ela.
+      this.messageQueue.setSession(sid)
+      this.postQueue()
+      // As esperas do diff do inline (T22) eram da sessão anterior: caem também.
+      this.inlineDiff.clear()
+      // O uso (tokens/custo) é da sessão anterior: a nova recomeça do zero e
+      // o histórico reposto volta a enchê-lo.
+      this.usage.reset()
+      this.usageModelID = undefined
+      // O tempo da pílula era o da sessão anterior (T35): a nova só o ganha
+      // com a sua primeira mensagem (histórico reposto ou envio ao vivo).
+      this.sessionStartedAt = undefined
+      this.postSessionTime()
+      // A variante ao vivo era da sessão anterior (T41): cai com ela.
+      this.liveTurnVariant = undefined
+      if (previous !== undefined) this.runtime.registry.release(this.id)
+      if (sid !== undefined) {
+        const claimed = this.runtime.registry.claim(this.id, sid)
+        if (!claimed) {
+          // Outra conversa já é dona: não se muda (o chamador trata).
+          this.sessionID = previous
+          return
+        }
+        if (this.kind === "panel") this.desiredSessionID = sid
+      }
+      if (sid === undefined) this.sessionTitle = undefined
+    }
+    this.sessionID = sid
+    this.pending.setSession(sid)
+    if (sid !== undefined && this.kind === "sidebar") {
+      void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sid)
+    }
+    if (sid !== previous) this.runtime.notifySessionChanged(this)
+  }
+
+  /** Actualiza o título conhecido da sessão (anfitriões/runtime, T42). */
+  noteSessionTitle(title: string | undefined): void {
+    const cleanTitle = title?.trim() ? title.trim() : undefined
+    if (this.sessionTitle === cleanTitle) return
+    this.sessionTitle = cleanTitle
+    if (this.sessionID) this.runtime.notifySessionChanged(this)
+  }
+
+  /** Pendentes conhecidas desta conversa (encaminhamento sem sessão, T42). */
+  pendingPermissionIDs(): string[] {
+    const sid = this.sessionID
+    return sid ? this.pending.forSession(sid).map((r) => r.id) : []
+  }
+  /**
+   * Volta a enviar ao webview as permissões ainda pendentes da sessão activa.
+   * São pedidos que já cá estavam (reposição após recrear a vista/reconectar),
+   * por isso vão sempre para o ecrã: a auto-aprovação só se aplica aos pedidos
+   * que chegam depois de entrar em `acceptEdits`, nunca retroativamente.
+   */
+  private postPendingPermissions(): void {
+    const sid = this.sessionID
+    if (!sid) return
+    for (const request of this.pending.forSession(sid)) {
+      this.post({ type: "permission", request })
+    }
+  }
+
+  /**
+   * Mostra um pedido de permissão que acabou de chegar, ou auto-responde-lhe
+   * quando o modo manda (`autoReply` em `src/core/permissions.ts`): em
+   * `acceptEdits` só as `edit` levam `always`; `bash` nunca é aprovado
+   * automaticamente. Só é chamado para eventos novos (`forward`) — a
+   * reposição de pendentes (`postPendingPermissions`) mostra sempre o cartão.
+   */
+  private offerPermission(request: PermissionRequest): void {
+    const response = autoReply(this.permissionMode, request.type)
+    if (!response) {
+      this.post({ type: "permission", request })
+      return
+    }
+    void this.autoReplyPermission(request, response)
+  }
+
+  /**
+   * Auto-responde a um pedido de permissão uma só vez. Se a resposta falhar,
+   * o pedido volta a aparecer no chat para decisão manual — a sessão nunca
+   * fica presa à espera de uma resposta que ninguém viu falhar.
+   */
+  private async autoReplyPermission(request: PermissionRequest, response: "always"): Promise<void> {
+    if (this.autoReplied.has(request.id)) return
+    const bridge = this.bridge
+    if (!bridge || this.sessionID !== request.sessionID) {
+      this.post({ type: "permission", request })
+      return
+    }
+    this.autoReplied.add(request.id)
+    try {
+      await bridge.replyPermission(request.sessionID, request.id, response)
+      if (this.bridge === bridge && this.sessionID === request.sessionID) {
+        this.output.appendLine(
+          `[chat] permissão ${request.type} aprovada automaticamente (Aceitar edições): ${request.id}`,
+        )
+        // Tira já do mapa: o `permission.replied` a seguir também resolve (sem efeito).
+        this.pending.resolve(request.id)
+      }
+    } catch (err) {
+      this.autoReplied.delete(request.id)
+      this.output.appendLine(`[chat] auto-resposta à permissão falhou: ${errorMessage(err)}`)
+      if (this.bridge === bridge && this.sessionID === request.sessionID) {
+        this.post({ type: "error", message: `Não foi possível aprovar automaticamente: ${errorMessage(err)}` })
+        this.post({ type: "permission", request })
+      }
+    }
+  }
+
+  /**
+   * Muda o modo de permissão (seletor/`Shift+Tab` do webview, ou `/plan` e
+   * `/build`): fica só em memória (cada arranque da extensão volta a `ask`),
+   * confirma ao webview com `modeChanged` e mantém o agente em sincronia —
+   * `plan` põe o agente `plan`, sair de `plan` volta ao `build`. Entrar em
+   * `acceptEdits` NÃO aprova os pedidos `edit` que já estão pendentes: essas
+   * continuam à frente do utilizador para ele responder; a auto-aprovação só
+   * vale para os pedidos que chegarem a partir daqui.
+   */
+  private setPermissionMode(mode: PermissionMode): void {
+    const previous = this.permissionMode
+    this.permissionMode = mode
+    this.output.appendLine(`[chat] modo de permissão: ${mode}`)
+    this.post({ type: "modeChanged", mode })
+    if (mode === "plan" && previous !== "plan") {
+      this.post({ type: "agentChanged", agent: "plan" })
+    } else if (previous === "plan" && mode !== "plan") {
+      this.post({ type: "agentChanged", agent: "build" })
+    }
+  }
+
+  // ---------- Ações ----------
+
+  private async send(text: string, modelID: string, agent: AgentName): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      const items = [...this.chips.values()]
+      const parts: PromptPart[] = [...items.map((i) => i.part), { type: "text", text }]
+      // Esforço do modelo do envio, resolvido já (T41): se a mensagem ficar
+      // em fila (T18), leva a variante captada aqui, não a do modelo activo
+      // quando ela for entregue.
+      const sendVariant = this.variantForModel(modelID)
+      const entry: QueuedSend = {
+        id: randomUUID(),
+        sessionID: sid,
+        text,
+        modelID,
+        agent,
+        ...(sendVariant ? { variant: sendVariant } : {}),
+        chips: items.map((i) => i.chip),
+        parts,
+      }
+      // Enviar à mão retoma a fila pausada por um erro (revisão T18): a pausa
+      // levanta já. A mensagem nova não salta ninguém — com fila à frente
+      // entra no fim dela, como sempre — e o dreno abaixo é quem arranca,
+      // com a mais antiga primeiro; com a fila vazia vai directa.
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      // Com o agente ocupado (ou com fila à frente, T18) a mensagem entra na
+      // fila tal como está escrita — texto, modelo, agente e a fotografia
+      // dos chips deste momento — e só ganha bolha quando for enviada ao
+      // passar a idle (`drainQueue`). Os chips são consumidos já, para o
+      // input começar limpo para a mensagem seguinte.
+      if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+        if (this.messageQueue.enqueue(entry)) {
+          for (const i of items) this.chips.delete(i.chip.id)
+          this.postChips()
+          // Os chips foram para a fila: a sugestão implícita volta para a
+          // mensagem seguinte à espera de um clique (T21).
+          this.refreshImplicitContext()
+          this.postQueue()
+          // Sem estar ocupado (fila que estava parada e foi retomada pelo
+          // envio), a mais antiga arranca já; ocupado, é no-op e o próximo
+          // `idle` a envia.
+          void this.drainQueue()
+        }
+        return
+      }
+      await this.deliverPrompt(bridge, sid, entry)
+      for (const i of items) this.chips.delete(i.chip.id)
+      this.postChips()
+      // Os chips foram na mensagem: a sugestão implícita volta (T21).
+      this.refreshImplicitContext()
+      // Mensagem nova depois de um revert: a conversa segue outro ramo e o
+      // "Refazer" (T17) deixa de fazer sentido nesta vista.
+      this.post({ type: "redoAvailable", available: false })
+    } catch (err) {
+      this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  /**
+   * Envia de facto uma mensagem já preparada (directa do `send` ou vinda da
+   * fila, T18): bolha otimista com id provisório à espera do id real
+   * (`userMessage` da bridge, T17) e `prompt` no servidor. Não mexe nos
+   * chips actuais do input — no envio directo quem os limpa é o `send`
+   * depois do sucesso; nas da fila já foram consumidos ao entrar na fila.
+   * Se o servidor recusar, descarta o provisório (nunca vai ter id real e
+   * não pode roubar a associação da mensagem seguinte, T17), repõe `busy` a
+   * falso e lança: quem chama mostra o erro.
+   *
+   * Um envio inline (T22, com `inlineFileCandidates`) regista aqui a espera
+   * do diff do ficheiro-alvo — é neste momento, e só nele, que a volta
+   * começa, mesmo que tenha esperado em fila; se o servidor recusar a
+   * entrega, a espera cancela-se com o resto.
+   */
+  private async deliverPrompt(bridge: IOpencodeBridge, sid: string, entry: QueuedSend): Promise<void> {
+    const tempID = randomUUID()
+    this.pendingUserMessages.add(tempID, sid)
+    // Primeira mensagem da sessão: o tempo da pílula começa já (T35), antes
+    // de a bolha chegar ao webview.
+    this.noteFirstUserMessage()
+    this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
+    this.busy = true
+    this.post({ type: "status", state: "busy" })
+    const inlineWaitID = entry.inlineFileCandidates
+      ? this.inlineDiff.start(sid, entry.inlineFileCandidates)
+      : undefined
+    // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
+    const parsed = this.parseModel(entry.modelID)
+    // A resposta que vem é deste modelo: é contra o limite dele que o
+    // cabeçalho (T15) mede os tokens do próximo `step-finish`.
+    this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
+    // Variante desta volta (T41): carimba os `step-finish` que chegarem ao
+    // vivo, para a linha de total do turno a mostrar (T36).
+    this.liveTurnVariant = entry.variant
+    try {
+      await bridge.prompt(sid, {
+        parts: entry.parts,
+        providerID: parsed.providerID,
+        modelID: parsed.modelID,
+        agent: entry.agent,
+        ...(entry.variant ? { variant: entry.variant } : {}),
+      })
+    } catch (err) {
+      this.liveTurnVariant = undefined
+      this.pendingUserMessages.discard(tempID)
+      if (inlineWaitID !== undefined) this.inlineDiff.cancel(inlineWaitID)
+      this.busy = false
+      throw err
+    }
+  }
+
+  /**
+   * Envia a mensagem mais antiga em fila, se a sessão estiver idle (T18) e a
+   * fila não estiver pausada por um erro (revisão T18): um erro de quota
+   * cancela o pedido e a bridge manda logo a seguir um `idle` — sem esta
+   * guarda, a mensagem seguinte era drenada para o mesmo modelo esgotado.
+   * É chamada quando o estado passa a `idle` (`onEvent`) e no fim do
+   * `resync` (o agente pode ter terminado durante uma desconexão). Só uma
+   * de cada vez — a seguinte espera pelo próximo `idle`. Falha ao enviar
+   * mostra o erro e deixa o resto da fila como está, sem tentar a seguinte
+   * em cadeia; um envio novo com fila à frente volta a entrar no fim (e um
+   * envio à mão é também quem retoma uma fila pausada).
+   */
+  private async drainQueue(): Promise<void> {
+    if (this.drainingQueue || this.busy || this.messageQueue.paused) return
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) return
+    const entry = this.messageQueue.takeNext()
+    if (!entry) return
+    this.drainingQueue = true
+    this.postQueue()
+    try {
+      await this.deliverPrompt(bridge, sid, entry)
+      if (this.bridge === bridge && this.sessionID === sid) {
+        this.post({ type: "redoAvailable", available: false })
+      }
+    } catch (err) {
+      this.output.appendLine(`[chat] envio da fila falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    } finally {
+      this.drainingQueue = false
+    }
+  }
+
+  /**
+   * Slash commands (T11). `/new`/`/sessions` reusam T10; `/plan`/`/build` mudam
+   * o modo/agente (T14, `setPermissionMode`); `/model` abre um QuickPick (ou escolhe pelos
+   * argumentos); `/tools` (T39) é local e só lê. Os restantes exigem sessão
+   * idle e os que geram resposta mostram a invocação e deixam-na chegar por eventos.
+   */
+  private async slash(name: string, args: string, modelID: string, agent: AgentName): Promise<void> {
+    const parsed = parseSlash(`/${name}${args ? ` ${args}` : ""}`)
+    if (!parsed || parsed.kind === "unknown") {
+      this.post({ type: "error", message: `Comando desconhecido: /${name}` })
+      return
+    }
+    switch (parsed.kind) {
+      case "new":
+        return this.newSession()
+      case "sessions":
+        return this.showSessions()
+      case "plan":
+        // `/plan` entra no modo plan (agente `plan`): `setPermissionMode`
+        // confirma com `modeChanged` e muda o agente.
+        this.setPermissionMode("plan")
+        return
+      case "build":
+        // Sair do modo plan volta ao modo `ask`; fora dele, `/build` só troca o agente.
+        if (this.permissionMode === "plan") this.setPermissionMode("ask")
+        else this.post({ type: "agentChanged", agent: "build" })
+        return
+      case "model":
+        return this.pickModel(parsed.args)
+      case "tools":
+        // `/tools` (T39): local, como `/model` — lista as ferramentas do
+        // modelo activo no chat e nunca é enviado ao servidor como prompt.
+        return this.showTools(modelID, agent)
+      case "effort":
+        // `/effort` (T41): local — mostra/escolhe/limpa o esforço do modelo.
+        return this.effortSlash(parsed.args, modelID)
+      default:
+        return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
+    }
+  }
+
+  private async pickModel(args: string): Promise<void> {
+    // Com ligação mas sem catálogo ainda, espera a leitura em curso (a mesma).
+    if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
+    const models = this.modelOptions()
+    if (args.trim()) {
+      const found = findModelOption(models, args)
+      if (!found) {
+        this.post({ type: "error", message: `Modelo não encontrado: ${args.trim()}` })
+        return
+      }
+      this.setActiveModel(found.modelID)
+      this.post({ type: "modelChanged", modelID: found.modelID })
+      return
+    }
+    const pick = await vscode.window.showQuickPick(
+      models.map((m) => ({ label: m.label, description: m.modelID, modelID: m.modelID })),
+      { title: "Modelo", placeHolder: "Escolhe um modelo" },
+    )
+    if (pick) {
+      this.setActiveModel(pick.modelID)
+      this.post({ type: "modelChanged", modelID: pick.modelID })
+    }
+  }
+
+  /**
+   * `/effort` (T41): local, como `/model`. Sem argumentos abre um QuickPick
+   * com `Padrão` e as variantes do modelo do input; com argumento fixa essa
+   * variante (`/effort high`) ou volta ao `Padrão` (`/effort default`). A
+   * análise é pura (`parseEffortArg` em `core/effort.ts`); aqui só se
+   * aplica, guarda por modelo e confirma com `effortChanged`.
+   */
+  private async effortSlash(args: string, modelID: string): Promise<void> {
+    // Com ligação mas sem catálogo ainda, espera a leitura em curso (a mesma).
+    if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
+    const options = this.modelOptions()
+    const wanted = typeof modelID === "string" ? modelID.trim() : ""
+    const target =
+      wanted && options.some((m) => m.modelID === wanted) ? wanted : (this.activeModelID ?? options[0].modelID)
+    const variants = this.variantsForModel(target)
+    const parsed = parseEffortArg(args, variants)
+    if (parsed.kind === "show") {
+      if (variants.length === 0) {
+        this.post({ type: "error", message: "Este modelo não tem variantes de esforço." })
+        return
+      }
+      const current = this.variantForModel(target)
+      const pick = await vscode.window.showQuickPick(
+        [
+          {
+            label: "Padrão",
+            description: current === undefined ? "actual" : undefined,
+            variant: undefined as string | undefined,
+          },
+          ...variants.map((v) => ({
+            label: v,
+            description: v === current ? "actual" : undefined,
+            variant: v as string | undefined,
+          })),
+        ],
+        { title: "Esforço", placeHolder: "Escolhe o esforço do modelo" },
+      )
+      if (pick) this.setEffortVariant(target, pick.variant)
+      return
+    }
+    if (parsed.kind === "invalid") {
+      this.post({ type: "error", message: parsed.message })
+      return
+    }
+    this.setEffortVariant(target, parsed.kind === "clear" ? undefined : parsed.variant)
+  }
+
+  /**
+   * `/tools` (T39): lista, num bloco colapsável no chat, as ferramentas que
+   * o servidor dá ao modelo activo (`tool.list` da bridge), anotadas com o
+   * efeito do modo/agente actuais. É só leitura e local: não precisa de
+   * sessão parada (funciona com o agente ocupado), não mostra bolha de
+   * utilizador nem envia nada ao modelo, e os argumentos do comando são
+   * ignorados. O modelo é o do input (`modelID` do webview), com o activo
+   * da barra de estado como reserva; o agente efectivo é o do input, com o
+   * modo `plan` a contar sempre como agente `plan`.
+   */
+  private async showTools(modelID: string, agent: AgentName): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      const chosen =
+        typeof modelID === "string" && modelID.trim() ? modelID : this.activeModelID
+      const parsed = this.parseModel(chosen?.trim() || this.modelOptions()[0].modelID)
+      const effectiveAgent: AgentName =
+        agent === "plan" || this.permissionMode === "plan" ? "plan" : "build"
+      const list = await bridge.listTools(
+        parsed.providerID,
+        parsed.modelID,
+        effectiveAgent,
+        this.permissionMode,
+      )
+      if (this.bridge !== bridge) return
+      this.post({ type: "toolsList", list })
+    } catch (err) {
+      this.reportError(err, "listar ferramentas falhou")
+    }
+  }
+
+  /**
+   * Confirmação modal de `/undo`, de `/redo` e dos checkpoints (T17): o
+   * revert/unrevert do OpenCode repõem ficheiros do projeto inteiro a partir
+   * de snapshots e podem apagar alterações feitas fora do agente (incidente
+   * T06c/T11). O texto é o mesmo nos três sítios; só muda o rótulo do botão.
+   */
+  private async confirmRevertRedo(action: string): Promise<boolean> {
+    const confirm = await vscode.window.showWarningMessage(
+      "Isto repõe ficheiros do projeto para o estado desse ponto. Alterações feitas depois, incluindo as tuas, podem perder-se.",
+      { modal: true },
+      action,
+    )
+    return confirm === action
+  }
+
+  /**
+   * Reverte a sessão a partir de `targetID` (T11/T17): a confirmação modal, o
+   * `session.revert`, o reset da vista com o histórico cortado
+   * (`sliceBeforeRevert` na bridge) e o ressincronizar são exactamente os do
+   * `/undo` — só muda o alvo e o texto do separador. Depois do reset vem o
+   * `redoAvailable: true`, para o "Refazer" aparecer já a seguir ao reset.
+   */
+  private async applyRevert(
+    bridge: IOpencodeBridge,
+    sid: string,
+    targetID: string,
+    label: string,
+  ): Promise<void> {
+    if (!(await this.confirmRevertRedo("Desfazer"))) return
+    await bridge.revertSession(sid, targetID)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    this.post({ type: "sessionReset", sessionID: sid, label })
+    // O reset apaga as bolhas e o histórico reposto já traz os ids reais:
+    // nenhum provisório pendente tem bloco onde possa ser trocado (T17).
+    this.pendingUserMessages.clear()
+    // E a conversa voltou atrás: as mensagens em fila foram escritas para o
+    // ramo que acabou de cair, por isso caem também (T18).
+    this.messageQueue.clear()
+    this.postQueue()
+    this.post({ type: "redoAvailable", available: true })
+    this.usage.reset()
+    await this.replayHistory(bridge, sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    await this.resync()
+  }
+
+  /** Repõe as mensagens revertidas (T11/T17): o mesmo caminho de `applyRevert` ao contrário, com o "Refazer" a desaparecer. */
+  private async applyUnrevert(bridge: IOpencodeBridge, sid: string): Promise<void> {
+    if (!(await this.confirmRevertRedo("Refazer"))) return
+    await bridge.unrevertSession(sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
+    this.pendingUserMessages.clear()
+    this.messageQueue.clear()
+    this.postQueue()
+    this.post({ type: "redoAvailable", available: false })
+    this.usage.reset()
+    await this.replayHistory(bridge, sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    await this.resync()
+  }
+
+  /**
+   * Botão "Voltar a este ponto" de uma mensagem do utilizador (T17): valida o
+   * id contra o histórico da sessão activa. As bolhas enviadas ao vivo já
+   * trazem o id real (`userMessageID` troca o provisório quando o servidor
+   * anuncia a mensagem), mas um id que aí não esteja — por exemplo o
+   * provisório de uma invocação de slash, que nunca é associado — falha
+   * aqui com um aviso em vez de ir para o `session.revert`. Com id válido,
+   * é o mesmo caminho do `/undo`.
+   */
+  private async revertToMessage(messageID: string): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const targetID = typeof messageID === "string" ? messageID.trim() : ""
+      const history = targetID ? await bridge.history(sid) : []
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (!hasUserMessage(history, targetID)) {
+        this.post({
+          type: "error",
+          message: "Esta mensagem não está no histórico desta sessão, por isso não há ponto a que voltar.",
+        })
+        return
+      }
+      await this.applyRevert(bridge, sid, targetID, "Voltou a este ponto")
+    } catch (err) {
+      this.reportError(err, "voltar a este ponto falhou")
+    }
+  }
+
+  /** Botão "Refazer" da barra de checkpoint (T17): o mesmo caminho do `/redo`. */
+  private async redoRevert(): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      await this.applyUnrevert(bridge, sid)
+    } catch (err) {
+      this.reportError(err, "refazer falhou")
+    }
+  }
+
+  private async serverSlash(
+    name: string,
+    args: string,
+    kind: "compact" | "undo" | "redo" | "init" | "command",
+    modelID: string,
+    agent: AgentName,
+  ): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const invocation = `/${name}${args ? ` ${args}` : ""}`
+      const parsed = this.parseModel(modelID || this.modelOptions()[0].modelID)
+      // Como em `send`: a resposta deste comando (compactar incluído) roda
+      // com este modelo, para o limite do cabeçalho (T15) ser o dele.
+      this.usageModelID = `${parsed.providerID}/${parsed.modelID}`
+
+      if (kind === "undo") {
+        const targetID = lastUserMessageID(await bridge.history(sid))
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        if (!targetID) {
+          this.post({ type: "error", message: "Não há mensagem para desfazer." })
+          return
+        }
+        await this.applyRevert(bridge, sid, targetID, "Última mensagem desfeita")
+        return
+      }
+      if (kind === "redo") {
+        await this.applyUnrevert(bridge, sid)
+        return
+      }
+
+      if (kind === "command") {
+        const project = await bridge.listCommands()
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        const found = project.find((c) => c.name.toLowerCase() === name.toLowerCase())
+        if (!found) {
+          this.post({ type: "error", message: `Comando desconhecido: /${name}` })
+          return
+        }
+        this.noteFirstUserMessage()
+        this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
+        this.busy = true
+        this.post({ type: "status", state: "busy" })
+        // Um comando do projeto também cria um prompt (T41): leva o esforço
+        // guardado do modelo e carimba-o nos `step-finish` desta volta.
+        const commandVariant = this.variantForModel(`${parsed.providerID}/${parsed.modelID}`)
+        this.liveTurnVariant = commandVariant
+        await bridge.runCommand(sid, {
+          command: found.name,
+          arguments: args,
+          agent,
+          model: `${parsed.providerID}/${parsed.modelID}`,
+          ...(commandVariant ? { variant: commandVariant } : {}),
+        })
+        if (this.bridge === bridge && this.sessionID === sid) await this.resync()
+        return
+      }
+
+      // compact / init: mostram a invocação; a resposta chega por eventos.
+      // Nenhum dos dois envia variante (T41): a volta não carimba esforço.
+      this.liveTurnVariant = undefined
+      this.noteFirstUserMessage()
+      this.post({ type: "userMessage", id: randomUUID(), text: invocation, chips: [] })
+      this.busy = true
+      this.post({ type: "status", state: "busy" })
+      if (kind === "compact") {
+        await bridge.summarizeSession(sid, parsed.providerID, parsed.modelID)
+      } else {
+        // O servidor exige messageID "msg_"+26 no session.init (um UUID puro
+        // é rejeitado); ver toServerMessageID em src/core/slash.ts.
+        await bridge.initSession(sid, parsed.providerID, parsed.modelID, toServerMessageID(randomUUID()))
+      }
+      if (this.bridge === bridge && this.sessionID === sid) await this.resync()
+    } catch (err) {
+      this.busy = false
+      this.output.appendLine(`[chat] comando /${name} falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  // ---------- Alterações da sessão (T20) ----------
+
+  /** URI do documento virtual com o conteúdo de antes de um ficheiro. */
+  private beforeUriFor(file: string): vscode.Uri {
+    return vscode.Uri.parse(`opencode-before:///antes?file=${encodeURIComponent(file)}`)
+  }
+
+  /** URI do documento virtual com o patch cru de um ficheiro (só leitura). */
+  private patchUriFor(file: string): vscode.Uri {
+    return vscode.Uri.parse(`opencode-patch:///patch?file=${encodeURIComponent(file)}`)
+  }
+
+  /**
+   * URI do documento virtual com o conteúdo proposto por um "Aplicar
+   * ao ficheiro" (T24): o irmão do `opencode-before:` do T20 — mesmo
+   * provider, mesmo emissor de alterações — para o lado direito do
+   * diff que se mostra antes de gravar. `file` é o caminho absoluto;
+   * o conteúdo vem de `proposedByKey`.
+   */
+  private applyUriFor(file: string): vscode.Uri {
+    return vscode.Uri.parse(`opencode-apply:///proposto?file=${encodeURIComponent(file)}`)
+  }
+
+  /**
+   * Conteúdo dos documentos virtuais abertos: em `opencode-before:` o
+   * "antes" reconstruído (cache de `resolveBefore`, populada antes de abrir
+   * o diff) e em `opencode-patch:` o patch cru do servidor, para quando o
+   * ficheiro já mudou e não há "antes" fiável.
+   */
+  /** Alteração (working set ou metadata) de um ficheiro, para os documentos virtuais. */
+  documentChangeFor(file: string): FileChange | undefined {
+    return this.editorChangeFor(file)
+  }
+
+  /** Conteúdo proposto do "Aplicar" guardado por esta conversa, se houver. */
+  proposedContentFor(file: string): string | undefined {
+    return this.proposedByKey.get(fileChangeKey(file))
+  }
+
+  /** Reconstrói o "antes" de uma alteração desta conversa contra o disco. */
+  async resolveBeforeFor(change: FileChange): Promise<string | undefined> {
+    return this.resolveBefore(change)
+  }
+
+  /** A alteração de um ficheiro já tem o "antes" calculado em cache? */
+  cachedBeforeFor(change: FileChange): { hit: boolean; before?: string } {
+    const key = fileChangeKey(change.file)
+    if (!this.beforeByKey.has(key)) return { hit: false }
+    return { hit: true, before: this.beforeByKey.get(key) }
+  }
+
+  async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+    const file = new URLSearchParams(uri.query).get("file") ?? ""
+    if (uri.scheme === "opencode-before") {
+      const key = fileChangeKey(file)
+      // Sem entrada no working set (T38, revisão): o "antes" pode vir do
+      // patch do metadata — é o mesmo `resolveBefore` contra o disco.
+      const change = this.changes.get(file) ?? this.metadataChangeFor(file)
+      if (!change) return ""
+      if (this.beforeByKey.has(key)) {
+        // Em conflito não há antes fiável: um documento já aberto passa a
+        // mostrar o patch cru em vez de ficar vazio.
+        return this.beforeByKey.get(key) ?? change.patches.join("\n")
+      }
+      if (change.patches.length === 0) return change.before
+      const before = await this.resolveBefore(change)
+      return before ?? change.patches.join("\n")
+    }
+    if (uri.scheme === "opencode-apply") {
+      // Conteúdo proposto pelo "Aplicar ao ficheiro" (T24) guardado em
+      // `proposedByKey`; sem proposta conhecida, o lado direito do diff
+      // fica vazio em vez de rebentar com um URI antigo.
+      return this.proposedByKey.get(fileChangeKey(file)) ?? ""
+    }
+    if (uri.scheme === "opencode-patch") {
+      return this.changes.get(file)?.patches.join("\n") ?? this.metadataChangeFor(file)?.patches.join("\n") ?? ""
+    }
+    return ""
+  }
+
+  /** Avisa que o conteúdo de antes (ou o patch) de um ficheiro mudou. */
+  private fireBeforeChange(file: string): void {
+    this.beforeEmitter.fire(this.beforeUriFor(file))
+    this.beforeEmitter.fire(this.patchUriFor(file))
+  }
+
+  /**
+   * Reconstrói o conteúdo de antes de uma alteração contra o ficheiro actual
+   * (`restoreBefore` em `core/diff.ts`) e guarda o resultado na cache: texto
+   * quando todos os patches batem, `undefined` quando o ficheiro mudou depois
+   * do agente. É esta cache que desactiva o "Desfazer" na lista e alimenta o
+   * documento `opencode-before:`. Na forma com `before`/`after` devolve o
+   * `before` do servidor sem ler o disco.
+   */
+  private async resolveBefore(change: FileChange): Promise<string | undefined> {
+    const key = fileChangeKey(change.file)
+    if (change.patches.length === 0) {
+      this.beforeByKey.set(key, change.before)
+      return change.before
+    }
+    const target = this.resolveChangeUri(change.file, false)
+    if (!target) {
+      this.beforeByKey.set(key, undefined)
+      return undefined
+    }
+    let current: string | undefined
+    try {
+      current = new TextDecoder().decode(await vscode.workspace.fs.readFile(target))
+    } catch {
+      current = undefined
+    }
+    const before = restoreBefore(change, current)
+    this.beforeByKey.set(key, before)
+    return before
+  }
+
+  /**
+   * Recalcula os "antes" de todas as alterações visíveis contra o disco,
+   * refresca os documentos virtuais abertos e republica a lista (com os
+   * "Desfazer" desactivados onde o patch já não bate). Para se a sessão
+   * activa mudar a meio: nada do que for da sessão antiga se publica.
+   */
+  private async refreshResolvedBefores(sessionID: string): Promise<void> {
+    for (const change of this.changes.visible()) {
+      if (this.sessionID !== sessionID) return
+      await this.resolveBefore(change)
+      this.fireBeforeChange(change.file)
+    }
+    if (this.sessionID !== sessionID) return
+    this.postFileChanges()
+  }
+
+  /**
+   * Resolve o caminho de uma alteração do servidor para um URI do workspace,
+   * com a mesma guarda do `openFile`: só dentro de uma pasta do workspace.
+   * O servidor pode devolver caminho absoluto ou relativo ao projecto (a
+   * primeira pasta, que é a directoria do servidor); qualquer outro caso
+   * fica de fora com um aviso no chat. Devolve `undefined` sem seguir.
+   */
+  /** Resolve o URI de uma alteração (guarda do workspace, runtime T42). */
+  resolveChangeUri(file: string, announce = true): vscode.Uri | undefined {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return undefined
+    const p = parseFileRef(file).path
+    if (p === "") return undefined
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+      realPathResolver,
+    )
+    if (!inside) {
+      // Em verificações em segundo plano (refresh da lista) não se publica o
+      // erro outra vez por cada ficheiro: quem pediu a acção anuncia-o.
+      if (announce) this.post({ type: "error", message: "Caminho fora do projeto." })
+      return undefined
+    }
+    return target
+  }
+
+  /**
+   * "Ver diff" (T20): `vscode.diff` entre o `before:` virtual (o antes
+   * reconstruído aplicando o patch ao contrário ao ficheiro actual) e o
+   * ficheiro. Se o patch já não bater — o ficheiro mudou depois do agente —
+   * não há antes fiável para pôr ao lado: mostra-se o patch cru num
+   * documento virtual só de leitura com linguagem `diff`, e o "Desfazer"
+   * desse ficheiro fica desactivado na lista.
+   */
+  /** Abre o diff de um ficheiro (runtime/editor T42 delegam aqui). */
+  async viewFileDiff(file: string): Promise<void> {
+    // T37: o caminho pode vir absoluto do metadata do diff inline (ou do
+    // working set da barra); `find` casa as duas formas. Sem entrada no
+    // working set (T38, revisão: workspace sem git), o patch do metadata
+    // serve — o "antes" reconstrói-se da mesma maneira (`resolveBefore`).
+    const change = this.editorChangeFor(file)
+    if (!change) {
+      this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
+      return
+    }
+    const target = this.resolveChangeUri(change.file)
+    if (!target) return
+    const before = await this.resolveBefore(change)
+    if (before === undefined) {
+      this.postFileChanges()
+      this.output.appendLine(
+        `[chat] ver diff ${change.file}: o ficheiro mudou depois do agente; a mostrar o patch cru`,
+      )
+      const doc = await vscode.workspace.openTextDocument(this.patchUriFor(change.file))
+      await vscode.languages.setTextDocumentLanguage(doc, "diff")
+      await vscode.window.showTextDocument(doc, { preview: true })
+      this.post({
+        type: "error",
+        message: "O ficheiro mudou depois do agente: a mostrar o patch em vez do diff e o Desfazer fica desactivado.",
+      })
+      return
+    }
+    this.fireBeforeChange(change.file)
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      // Apagado pela sessão: o lado direito do diff é o ficheiro que já não
+      // existe e o VS Code mostra-o vazio. Nos outros casos é mesmo um erro.
+      if (change.status !== "deleted") {
+        this.post({ type: "error", message: `Ficheiro não encontrado: ${change.file}` })
+        return
+      }
+    }
+    const label = `${path.basename(target.fsPath)} (antes)`
+    await vscode.commands.executeCommand("vscode.diff", this.beforeUriFor(change.file), target, label)
+  }
+
+  /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. O caminho pode vir absoluto do diff inline (T37): canoniza-se antes. Sem entrada no working set (T38, revisão), tira o ficheiro do metadata — as decorações/CodeLens do editor desaparecem da mesma maneira. */
+  /** "Manter" um ficheiro (runtime/editor T42 delegam aqui). */
+  keepFileChange(file: string): void {
+    file = this.changes.find(file)?.file ?? this.metadataChangeFor(file)?.file ?? file
+    this.changes.keep(file)
+    this.forgetMetadataFileChange(file)
+    // Republicar mesmo sem mudança (T37): é o sinal para o webview limpar
+    // a espera de um "Manter" do diff inline que não tirou nada da lista.
+    this.postFileChanges()
+  }
+
+  /** Há alterações não guardadas no editor para este ficheiro? (guarda partilhada do "Desfazer"/"Aplicar", T33). */
+  private hasDirtyTarget(target: vscode.Uri): boolean {
+    return hasDirtyDocument(vscode.workspace.textDocuments, target.fsPath, process.platform)
+  }
+
+  /**
+   * "Desfazer" (T20): repõe o conteúdo de antes só neste ficheiro — o antes
+   * reconstruído pelo `reverseApply` do patch do servidor contra o ficheiro
+   * actual (ou o `before` na forma legada) — com `vscode.workspace.fs` e
+   * confirmação modal, nunca `session.revert`, que repõe o projecto inteiro
+   * a partir de snapshots. Um ficheiro criado pela sessão é apagado em vez
+   * de ficar vazio (ver `undoActionFor`). Se o patch já não bater no
+   * ficheiro actual, não se escreve nada: o ficheiro mudou depois do agente
+   * e escrever o "antes" perderia essas mudanças. A verificação repete-se
+   * depois da confirmação, com o modal aberto entretanto. Um documento sujo
+   * (alterações não guardadas) do ficheiro alvo também trava a acção — antes
+   * do modal e outra vez depois dele, como no "Aplicar ao ficheiro" (T33):
+   * escrever no disco com o buffer por guardar faria um guardar posterior
+   * repor o conteúdo errado. Com o agente ocupado recusa à partida, pelas
+   * mesmas razões.
+   *
+   * O caminho pode vir absoluto do metadata do diff inline (T37):
+   * canoniza-se primeiro para a entrada do working set (`changes.find`),
+   * com casamento tolerante absoluto/relativo. A preparação e a escrita
+   * vivem em `prepareUndo`/`performUndo`, partilhadas com o "Desfazer
+   * tudo" da barra do working set (T37), que confirma uma vez e depois
+   * aplica as mesmas guardas ficheiro a ficheiro.
+   */
+  /** "Desfazer" um ficheiro (runtime/editor T42 delegam aqui). */
+  async undoFileChange(file: string): Promise<void> {
+    // T37: o caminho pode vir absoluto do metadata do diff inline;
+    // canoniza para a entrada do working set antes de qualquer guarda.
+    file = this.changes.find(file)?.file ?? file
+    const change = this.changes.get(file)
+    if (!change || !this.changes.isVisible(file)) {
+      // Sem entrada visível no working set (T38, revisão: workspace sem
+      // git), o "Desfazer" pode vir do patch do metadata — com as mesmas
+      // guardas. Um ficheiro mantido no working set não volta por esta via.
+      if (!this.changes.find(file) && !this.changes.get(file)) {
+        const metadataChange = this.metadataChangeFor(file)
+        if (metadataChange) {
+          await this.undoMetadataFileChange(metadataChange)
+          return
+        }
+      }
+      this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
+      return
+    }
+    if (this.busy) {
+      this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+      return
+    }
+    const prepared = await this.prepareUndo(change, true)
+    if (!("target" in prepared)) {
+      this.postFileChanges()
+      if (prepared.refused) this.post({ type: "error", message: prepared.refused })
+      return
+    }
+    const action = undoActionFor(change)
+    const sid = this.sessionID
+    const confirmed = await vscode.window.showWarningMessage(
+      action === "delete-file"
+        ? `Apagar o ficheiro "${change.file}" criado nesta sessão?`
+        : `Repor o conteúdo anterior de "${change.file}"? O conteúdo atual pode perder-se.`,
+      { modal: true },
+      action === "delete-file" ? "Apagar" : "Desfazer",
+    )
+    if (!confirmed) {
+      // Republicar (T37): limpa no webview a espera do botão do diff inline.
+      this.postFileChanges()
+      return
+    }
+    const done = await this.performUndo(change, prepared.target, sid)
+    if ("done" in done) {
+      this.postFileChanges()
+      return
+    }
+    this.postFileChanges()
+    if (done.refused) this.post({ type: "error", message: done.refused })
+  }
+
+  /**
+   * "Desfazer" do ficheiro inteiro quando ele só existe no metadata
+   * (T38, revisão — workspace sem git, sem entrada no working set): o
+   * "antes" reconstrói-se aplicando os patches do metadata ao contrário
+   * ao ficheiro actual (`resolveBefore`/`reverseApply`, que só devolve
+   * texto quando o patch bate exactamente), com as mesmas guardas do
+   * T20/T33/T37 — agente ocupado recusa, editor sujo recusa antes e
+   * depois do modal, escrita só com `workspace.fs`, nunca
+   * `session.revert`. Sem correspondência exacta, nada se escreve. Se a
+   * fotografia do `session.diff` chegar com o modal aberto, este caminho
+   * desiste sem escrever: a entrada passa a ser do working set e é por lá
+   * que o utilizador desfaz.
+   */
+  private async undoMetadataFileChange(initial: FileChange): Promise<void> {
+    const refuse = (message: string): void => {
+      this.post({ type: "error", message })
+      this.postFileChanges()
+    }
+    if (this.busy) {
+      refuse("O agente está ocupado. Espera que termine ou para-o primeiro.")
+      return
+    }
+    const target = this.resolveChangeUri(initial.file)
+    if (!target) return
+    if (this.hasDirtyTarget(target)) {
+      refuse(`Há alterações não guardadas em "${initial.file}": guarda o ficheiro primeiro.`)
+      return
+    }
+    if ((await this.resolveBefore(initial)) === undefined) {
+      refuse(`Não dá para desfazer "${initial.file}": o ficheiro mudou depois do agente.`)
+      return
+    }
+    const sid = this.sessionID
+    const action = undoActionFor(initial)
+    const confirmed = await vscode.window.showWarningMessage(
+      action === "delete-file"
+        ? `Apagar o ficheiro "${initial.file}" criado nesta sessão?`
+        : `Repor o conteúdo anterior de "${initial.file}"? O conteúdo atual pode perder-se.`,
+      { modal: true },
+      action === "delete-file" ? "Apagar" : "Desfazer",
+    )
+    if (!confirmed) {
+      this.postFileChanges()
+      return
+    }
+    if (this.sessionID !== sid) return
+    if (this.changes.find(initial.file) ?? this.changes.get(initial.file)) {
+      this.postFileChanges()
+      return
+    }
+    const fresh = this.metadataChangeFor(initial.file)
+    if (!fresh) return
+    if (this.hasDirtyTarget(target)) {
+      refuse(`Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.`)
+      return
+    }
+    const before = await this.resolveBefore(fresh)
+    if (before === undefined) {
+      refuse(`Não dá para desfazer "${fresh.file}": o ficheiro mudou depois do agente.`)
+      return
+    }
+    if (undoActionFor(fresh) === "delete-file") {
+      await vscode.workspace.fs.delete(target)
+    } else {
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(before))
+    }
+    this.beforeByKey.delete(fileChangeKey(fresh.file))
+    this.forgetMetadataFileChange(fresh.file)
+    this.fireBeforeChange(fresh.file)
+    this.output.appendLine(`[chat] alteração do metadata desfeita: ${fresh.file}`)
+    this.postFileChanges()
+  }
+
+  /**
+   * Primeira metade do "Desfazer" (T20/T37): resolve o alvo, recusa com o
+   * editor sujo (antes do modal, T33) e só devolve o alvo quando o
+   * conteúdo de antes se consegue reconstruir contra o disco. Com
+   * `announcePathError`, um caminho fora do projeto já vai anunciado ao
+   * chat (`resolveChangeUri`) e a recusa vem sem mensagem; sem ele, a
+   * recusa traz a frase para quem chama a juntar às outras (o "Desfazer
+   * tudo"resume tudo numa mensagem só).
+   */
+  private async prepareUndo(
+    change: FileChange,
+    announcePathError: boolean,
+  ): Promise<{ target: vscode.Uri } | { refused?: string; refreshList?: boolean }> {
+    const target = this.resolveChangeUri(change.file, announcePathError)
+    if (!target) {
+      return announcePathError
+        ? { refreshList: false }
+        : { refused: `Não dá para desfazer "${change.file}": caminho fora do projeto.` }
+    }
+    if (this.hasDirtyTarget(target)) {
+      return { refused: `Há alterações não guardadas em "${change.file}": guarda o ficheiro primeiro.` }
+    }
+    const before = await this.resolveBefore(change)
+    if (before === undefined) {
+      return {
+        refused: `Não dá para desfazer "${change.file}": o ficheiro mudou depois do agente.`,
+        refreshList: true,
+      }
+    }
+    return { target }
+  }
+
+  /**
+   * Segunda metade do "Desfazer" (T20/T37), depois da confirmação:
+   * repete as guardas todas (sessão, visibilidade, editor sujo outra vez,
+   * patch contra o disco outra vez) e só então escreve com
+   * `vscode.workspace.fs`. Não publica mensagens: devolve o desfecho para
+   * quem chama anunciar (o "Desfazer" de um ficheiro publica já; o
+   * "Desfazer tudo" junta as recusas). `listed` diz se a entrada saiu da
+   * lista visível (para o chamador republicar `fileChanges`).
+   */
+  private async performUndo(
+    change: FileChange,
+    target: vscode.Uri,
+    sid: string | undefined,
+  ): Promise<{ done: true; listed: boolean } | { refused?: string; refreshList?: boolean; aborted?: boolean }> {
+    // A sessão pode ter mudado (ou o ficheiro pode ter mudado) com o modal
+    // aberto: nesse caso nada se escreve.
+    if (this.sessionID !== sid || !this.changes.isVisible(change.file)) return { aborted: true }
+    const fresh = this.changes.get(change.file)
+    if (!fresh) return { aborted: true }
+    // Depois do modal (T33): o documento pode ter ficado sujo com a
+    // confirmação aberta — nesse caso também nada se escreve.
+    if (this.hasDirtyTarget(target)) {
+      return { refused: `Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.` }
+    }
+    const freshBefore = await this.resolveBefore(fresh)
+    if (freshBefore === undefined) {
+      return {
+        refused: `Não dá para desfazer "${fresh.file}": o ficheiro mudou depois do agente.`,
+        refreshList: true,
+      }
+    }
+    if (undoActionFor(fresh) === "delete-file") {
+      await vscode.workspace.fs.delete(target)
+    } else {
+      // Um ficheiro apagado pela sessão volta a existir: a pasta pode ter
+      // desaparecido entretanto, por isso cria-se o caminho antes de escrever.
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(freshBefore))
+    }
+    this.beforeByKey.delete(fileChangeKey(fresh.file))
+    const listed = this.changes.forget(fresh.file) !== undefined
+    // O mesmo ficheiro pode existir só no metadata (T38, revisão): desfeita
+    // a alteração, as decorações dele não voltam por essa via.
+    this.forgetMetadataFileChange(fresh.file)
+    this.fireBeforeChange(fresh.file)
+    this.output.appendLine(`[chat] alteração desfeita: ${fresh.file}`)
+    return { done: true, listed }
+  }
+
+  /**
+   * "Manter" de um bloco no editor (T38): resolve só esse bloco — as
+   * suas decorações e CodeLens desaparecem e os outros blocos do
+   * ficheiro ficam. Quando era o último bloco por resolver, o ficheiro
+   * inteiro sai da lista visível, como no "Manter" do T20. O bloco tem
+   * de existir na fotografia corrente do gestor (a mesma de onde saiu
+   * a CodeLens clicada); sem ela, nada muda.
+   */
+  /** "Manter" um bloco (runtime/editor T42 delegam aqui). */
+  keepEditorHunk(file: string, hunkId: string): boolean {
+    // Sem entrada no working set (T38, revisão), o bloco pode ser só do
+    // metadata; um ficheiro mantido no working set não volta por esta via.
+    const working = this.changes.find(file) ?? this.changes.get(file)
+    const change = working ?? this.metadataChangeFor(file)
+    if (!change || (working && !this.changes.isVisible(working.file))) return false
+    const hunks = this.editorChanges.hunksForFile(change.file)
+    if (!hunks.some((h) => h.id === hunkId)) return false
+    this.editorChanges.markResolved(change.file, hunkId)
+    if (hunks.length <= 1) {
+      this.keepFileChange(change.file)
+    } else {
+      this.postFileChanges()
+    }
+    return true
+  }
+
+  /**
+   * "Desfazer" de um bloco no editor (T38): repõe só esse hunk —
+   * `reverseApplyEditorHunk` (um patch de um hunk só) contra o texto
+   * actual do disco — com as mesmas guardas do "Desfazer" do ficheiro
+   * (T20/T37): agente ocupado recusa, editor sujo recusa antes e
+   * depois da confirmação modal, escrita só com `workspace.fs`, nunca
+   * `session.revert`. Se o hunk já não bater no ficheiro actual,
+   * recusa sem escrever nada. Depois da escrita a entrada (do working
+   * set, ou só do metadata na revisão) passa a só os blocos que restam
+   * (`fileChangeWithoutEditorHunk`): o "Desfazer" do ficheiro continua a
+   * funcionar sobre o resto. Um
+   * bloco de criação que esvazia um ficheiro criado pela sessão apaga
+   * o ficheiro, como no "Desfazer" do T20.
+   */
+  /** "Desfazer" um bloco (runtime/editor T42 delegam aqui). */
+  async undoEditorHunk(file: string, hunkId: string): Promise<boolean> {
+    const refuse = (message: string): false => {
+      this.post({ type: "error", message })
+      this.postFileChanges()
+      return false
+    }
+    // Sem entrada no working set (T38, revisão: workspace sem git), o
+    // hunk vem do patch do metadata e desfaz-se com as mesmas guardas.
+    // A fonte fica fixada já: os ids dos blocos são do patch dessa fonte.
+    const working = this.changes.find(file) ?? this.changes.get(file)
+    const change = working ?? this.metadataChangeFor(file)
+    if (!change || (working && !this.changes.isVisible(working.file))) {
+      return refuse("Alteração não encontrada nesta sessão.")
+    }
+    const fromWorkingSet = working !== undefined
+    if (this.busy) {
+      return refuse("O agente está ocupado. Espera que termine ou para-o primeiro.")
+    }
+    const target = this.resolveChangeUri(change.file)
+    if (!target) return false
+    if (this.hasDirtyTarget(target)) {
+      return refuse(`Há alterações não guardadas em "${change.file}": guarda o ficheiro primeiro.`)
+    }
+    const noLongerMatches = `Não dá para desfazer este bloco de "${change.file}": o bloco já não bate com o ficheiro atual.`
+    const snapshot = await this.fileSnapshot(target)
+    if (snapshot === undefined) {
+      return refuse(noLongerMatches)
+    }
+    if (!snapshot.exists) return refuse(noLongerMatches)
+    const present = editorHunksForChange(change, snapshot.text, {
+      excludeIds: this.editorChanges.resolvedIds(change.file),
+    })
+    if (!present.some((h) => h.id === hunkId)) return refuse(noLongerMatches)
+
+    const sid = this.sessionID
+    const confirmed = await vscode.window.showWarningMessage(
+      `Desfazer só este bloco de "${change.file}"? O resto das alterações fica como está.`,
+      { modal: true },
+      "Desfazer bloco",
+    )
+    if (!confirmed) return false
+
+    // A sessão, o ficheiro ou o buffer podem ter mudado com o modal
+    // aberto: repete-se tudo antes de escrever, como no T20/T33. A fonte
+    // é a mesma de antes do modal (os ids dos blocos são dela).
+    if (this.sessionID !== sid) return false
+    if (fromWorkingSet && !this.changes.isVisible(change.file)) return false
+    const fresh = fromWorkingSet
+      ? this.changes.get(change.file)
+      : this.metadataChangeFor(change.file)
+    if (!fresh) return false
+    if (this.hasDirtyTarget(target)) {
+      return refuse(`Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.`)
+    }
+    const freshSnapshot = await this.fileSnapshot(target)
+    if (!freshSnapshot?.exists) return refuse(noLongerMatches)
+    const reverted = reverseApplyEditorHunk(freshSnapshot.text, fresh, hunkId)
+    if (reverted === undefined) return refuse(noLongerMatches)
+
+    if (undoActionFor(fresh) === "delete-file" && reverted === "") {
+      await vscode.workspace.fs.delete(target)
+    } else {
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(reverted))
+    }
+    if (fromWorkingSet) {
+      this.changes.update(fresh.file, fileChangeWithoutEditorHunk(fresh, hunkId))
+    } else {
+      // Só do metadata (T38, revisão): a entrada do editor passa a só os
+      // blocos que restam (ou sai de vez, sem resto nenhum).
+      this.replaceMetadataFileChange(fresh.file, fileChangeWithoutEditorHunk(fresh, hunkId))
+    }
+    this.beforeByKey.delete(fileChangeKey(fresh.file))
+    this.fireBeforeChange(fresh.file)
+    this.output.appendLine(`[chat] bloco desfeito: ${fresh.file} ${hunkId}`)
+    this.postFileChanges()
+    return true
+  }
+
+  /** "Manter tudo" (T37): tira todos os ficheiros visíveis da lista, sem tocar no disco. */
+  private keepAllFileChanges(): void {
+    let changed = false
+    for (const change of this.changes.visible()) {
+      if (this.changes.keep(change.file)) changed = true
+    }
+    if (changed) this.postFileChanges()
+  }
+
+  /**
+   * "Desfazer tudo" (T37): uma só confirmação modal para todos os
+   * ficheiros visíveis do working set e, depois, as mesmas guardas do
+   * "Desfazer" de um ficheiro aplicadas um a um (`prepareUndo`/
+   * `performUndo`: editor sujo antes e depois, patch contra o disco,
+   * `workspace.fs`, nunca `session.revert`). Os que não derem ficam com
+   * a frase de recusa juntada numa mensagem só; a lista republica-se no
+   * fim se a sessão ainda for a mesma.
+   */
+  private async undoAllFileChanges(): Promise<void> {
+    const visible = this.changes.visible()
+    if (visible.length === 0) return
+    if (this.busy) {
+      this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+      return
+    }
+    const sid = this.sessionID
+    const confirmed = await vscode.window.showWarningMessage(
+      `Desfazer todas as ${visible.length} alterações? Os ficheiros voltam ao conteúdo anterior (os criados nesta sessão são apagados) e o conteúdo atual pode perder-se.`,
+      { modal: true },
+      "Desfazer tudo",
+    )
+    if (!confirmed) return
+    const refusals: string[] = []
+    let undone = 0
+    for (const entry of visible) {
+      if (this.sessionID !== sid) break
+      if (!this.changes.isVisible(entry.file)) continue
+      const current = this.changes.get(entry.file) ?? entry
+      const prepared = await this.prepareUndo(current, false)
+      if (!("target" in prepared)) {
+        if (prepared.refused) refusals.push(prepared.refused)
+        continue
+      }
+      const done = await this.performUndo(current, prepared.target, sid)
+      if ("done" in done) undone++
+      else if (done.refused) refusals.push(done.refused)
+      if ("aborted" in done && done.aborted) break
+    }
+    this.output.appendLine(`[chat] desfazer tudo: ${undone} de ${visible.length} alteração(ões) desfeita(s)`)
+    if (this.sessionID === sid) this.postFileChanges()
+    if (refusals.length > 0) {
+      this.post({
+        type: "error",
+        message: `Não deu para desfazer tudo (${undone} de ${visible.length}). ${refusals.join(" ")}`,
+      })
+    }
+  }
+
+  // ---------- Blocos de código (T24) ----------
+
+  /**
+   * Fotografia de um ficheiro para o "Aplicar": existe/não existe e o texto;
+   * `undefined` se existir mas não der para ler. Só um erro de não
+   * encontrado (`FileNotFound`, ver `isFileNotFoundError`) conta como
+   * inexistente: qualquer outro erro de `stat` (permissões, transitório
+   * sobre um ficheiro que existe) devolve `undefined` e quem chama aborta
+   * sem escrever, com a mensagem em português de Portugal "Não foi possível
+   * ler …" — tratar esse erro como criação mostraria um diff contra vazio
+   * e a escrita seguinte podia sobrescrever o conteúdo real (T33).
+   */
+  private async fileSnapshot(
+    target: vscode.Uri,
+  ): Promise<{ exists: boolean; text: string } | undefined> {
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch (err) {
+      if (isFileNotFoundError(err)) return { exists: false, text: "" }
+      this.output.appendLine(`[chat] stat de "${target.fsPath}" falhou: ${errorMessage(err)}`)
+      return undefined
+    }
+    try {
+      return { exists: true, text: new TextDecoder().decode(await vscode.workspace.fs.readFile(target)) }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * "Inserir no cursor" (T24): o código do bloco tal como está
+   * desenhado, a substituir a seleção (ou a entrar no cursor) do editor
+   * activo, com um único `edit` — um desfazer no editor tira-o todo.
+   * Sem editor activo, ou com o bloco vazio, avisa no chat e não toca
+   * em nada. Guarda de caminho (T32, a mesma do `openFile`): o editor
+   * tem de ser um documento `untitled` (sem título, ainda sem ficheiro)
+   * ou um ficheiro `file:` dentro do workspace pelo caminho real;
+   * qualquer outro esquema, ou um ficheiro de fora do projeto, é
+   * recusado com erro no chat.
+   */
+  private async insertCodeBlock(text: string): Promise<void> {
+    const code = usableCodeText(text)
+    if (!code) {
+      this.post({ type: "error", message: "O bloco de código está vazio." })
+      return
+    }
+    const editor = vscode.window.activeTextEditor
+    if (!editor) {
+      this.post({ type: "error", message: "Abre um ficheiro no editor para inserir o código." })
+      return
+    }
+    const uri = editor.document.uri
+    const folders = vscode.workspace.workspaceFolders
+    const allowed =
+      uri.scheme === "untitled" ||
+      (uri.scheme === "file" &&
+        !!folders &&
+        folders.length > 0 &&
+        isInsideFolders(
+          uri.fsPath,
+          folders.map((f) => f.uri.fsPath),
+          process.platform,
+          realPathResolver,
+        ))
+    if (!allowed) {
+      this.post({
+        type: "error",
+        message:
+          "Só dá para inserir código num ficheiro dentro do projeto ou num documento novo sem título.",
+      })
+      return
+    }
+    const inserted = await editor.edit((builder) => {
+      builder.replace(editor.selection, code)
+    })
+    if (!inserted) {
+      this.post({ type: "error", message: "Não foi possível inserir o código no editor." })
+    }
+  }
+
+  /**
+   * "Aplicar ao ficheiro" (T24): escreve o código do bloco num ficheiro
+   * do workspace — mas só depois de mostrar o diff e de o utilizador
+   * confirmar nele. O caminho candidato do webview (info string ou
+   * linha de cima) passa pela mesma guarda `isInsideFolders` do
+   * `openFile`/`resolveChangeUri`; o lado esquerdo do diff é o ficheiro
+   * actual e o direito o documento virtual `opencode-apply:` com o
+   * código proposto (o mesmo padrão do `opencode-before:` do T20), e a
+   * confirmação é modal, com o diff já aberto por baixo. Cancelar não
+   * escreve nada. Um documento com alterações por guardar do mesmo
+   * ficheiro trava a acção à partida e outra vez depois da confirmação
+   * (T33; o diff é contra o disco e a escrita perderia o que está no
+   * editor sem guardar), e se o
+   * ficheiro mudar entre o diff e a confirmação também não se escreve:
+   * o utilizador confirmou um diff que já não é o do ficheiro. Com
+   * tudo confirmado, a pasta do ficheiro é criada se faltar (um caminho
+   * novo) e o código é escrito tal como está no bloco.
+   */
+  private async applyCodeBlock(file: string, text: string): Promise<void> {
+    if (this.applyingCodeBlock) return
+    this.applyingCodeBlock = true
+    try {
+      const code = usableCodeText(text)
+      if (!code) {
+        this.post({ type: "error", message: "O bloco de código está vazio." })
+        return
+      }
+      const hint = typeof file === "string" ? file.trim() : ""
+      if (!hint) {
+        this.post({ type: "error", message: "Este bloco não tem um caminho de ficheiro." })
+        return
+      }
+      const target = this.resolveChangeUri(hint)
+      if (!target) return
+      if (this.hasDirtyTarget(target)) {
+        this.post({
+          type: "error",
+          message: `Há alterações não guardadas em "${hint}": guarda o ficheiro primeiro.`,
+        })
+        return
+      }
+      const snapshot = await this.fileSnapshot(target)
+      if (!snapshot) {
+        this.post({ type: "error", message: `Não foi possível ler "${hint}".` })
+        return
+      }
+      if (snapshot.exists && snapshot.text === code) {
+        this.post({ type: "error", message: "O ficheiro já tem este conteúdo." })
+        return
+      }
+      // O proposto entra no documento virtual ANTES de abrir o diff:
+      // é esse documento, servido pelo provider, o lado direito.
+      this.proposedByKey.set(fileChangeKey(target.fsPath), code)
+      this.beforeEmitter.fire(this.applyUriFor(target.fsPath))
+      const label = `${path.basename(target.fsPath)} (proposto)`
+      await vscode.commands.executeCommand("vscode.diff", target, this.applyUriFor(target.fsPath), label)
+      const confirmed = await vscode.window.showWarningMessage(
+        snapshot.exists
+          ? `Aplicar as alterações a "${hint}"? O conteúdo actual do ficheiro será substituído.`
+          : `Criar o ficheiro "${hint}" com este código?`,
+        { modal: true },
+        "Aplicar",
+      )
+      if (confirmed !== "Aplicar") {
+        this.output.appendLine(`[chat] aplicar ao ficheiro cancelado: ${hint} (nada foi escrito)`)
+        return
+      }
+      // Depois da confirmação volta a resolver o caminho (a guarda de
+      // workspace não envelhece) e a fotografar o ficheiro: se ele
+      // mudou desde o diff mostrado, nada se escreve.
+      const freshTarget = this.resolveChangeUri(hint)
+      if (!freshTarget || freshTarget.fsPath !== target.fsPath) return
+      // O documento pode ter ficado sujo com o diff/confirmação abertos:
+      // nesse caso também nada se escreve (a mesma guarda do "Desfazer", T33).
+      if (this.hasDirtyTarget(freshTarget)) {
+        this.post({
+          type: "error",
+          message: `Há alterações não guardadas em "${hint}": guarda o ficheiro primeiro.`,
+        })
+        return
+      }
+      const fresh = await this.fileSnapshot(freshTarget)
+      if (!fresh) {
+        this.post({ type: "error", message: `Não foi possível ler "${hint}".` })
+        return
+      }
+      if (fresh.exists !== snapshot.exists || fresh.text !== snapshot.text) {
+        this.post({
+          type: "error",
+          message: "O ficheiro mudou desde que o diff foi mostrado; nada foi aplicado.",
+        })
+        return
+      }
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(freshTarget.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(freshTarget, new TextEncoder().encode(code))
+      this.output.appendLine(`[chat] código aplicado a: ${freshTarget.fsPath}`)
+      void vscode.window.showInformationMessage(`Código aplicado a "${hint}".`)
+    } finally {
+      this.applyingCodeBlock = false
+    }
+  }
+
+  /**
+   * Terminal do "Correr no terminal" (T24/T32): a instância criada por
+   * esta extensão, reutilizada enquanto viver; um terminal novo (com o
+   * nome "OpenCode", na primeira pasta do workspace) só quando ainda
+   * não há nenhum guardado. Nunca um terminal com o mesmo nome criado
+   * pelo utilizador, para o comando não cair num sítio inesperado — a
+   * referência limpa-se no `onDidCloseTerminal` do construtor.
+   */
+  private openCodeTerminal(): vscode.Terminal {
+    if (this.runtime.codeTerminal) return this.runtime.codeTerminal
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    this.runtime.codeTerminal = folder
+      ? vscode.window.createTerminal({ name: TERMINAL_NAME, cwd: folder.uri })
+      : vscode.window.createTerminal({ name: TERMINAL_NAME })
+    return this.runtime.codeTerminal
+  }
+
+  /**
+   * "Correr no terminal" (T24): só blocos `bash`/`sh`/`powershell`/
+   * `ps1`/`cmd` (revalidado aqui pelo núcleo, o webview pode dizer o
+   * que quiser). O texto vai para o terminal "OpenCode" SEM executar
+   * (`sendText` com `addNewLine=false`) e só é executado — com a nova
+   * linha a seguir — depois de uma confirmação modal que mostra o
+   * comando. Numa linha só, o comando fica escrito no terminal à
+   * vista e cancelar deixa-o por executar, onde o utilizador pode
+   * apagá-lo ou corrê-lo à mão. Com várias linhas, a confirmação vem
+   * antes de qualquer envio: os newlines internos executariam as
+   * linhas do meio assim que o texto fosse enviado, e cancelar não
+   * envia nada. Nada disto corre automaticamente: sem clique e sem
+   * confirmação, não há execução nenhuma. Bloco acima do limite da
+   * prévia (T32): recusa-se à partida, antes de qualquer envio, com a
+   * indicação para o copiar à mão — a confirmação nunca mostra um
+   * comando truncado em silêncio.
+   */
+  private async runCodeBlock(language: string, text: string): Promise<void> {
+    if (this.confirmingTerminalRun) return
+    const code = usableCodeText(text)
+    if (!code) {
+      this.post({ type: "error", message: "O bloco de código está vazio." })
+      return
+    }
+    if (!isShellLanguage(language) || !prepareRunInTerminal(language, code)) {
+      this.post({
+        type: "error",
+        message: "Correr no terminal só está disponível para blocos bash, sh, powershell, ps1 e cmd.",
+      })
+      return
+    }
+    // Acima do limite da prévia não há confirmação possível (T32): a
+    // modal teria de truncar o comando em silêncio. Recusa-se antes de
+    // marcar a confirmação e antes de qualquer `sendText`, indicando
+    // onde ver o texto completo.
+    const preview = commandPreview(code)
+    if (preview === undefined) {
+      this.post({
+        type: "error",
+        message:
+          `Este comando é demasiado longo para a confirmação (mais de ${COMMAND_PREVIEW_MAX_LENGTH} caracteres). ` +
+          "Copia o bloco e cola-o no terminal manualmente.",
+      })
+      return
+    }
+    this.confirmingTerminalRun = true
+    try {
+      // Confirmação modal que mostra o comando: o único sítio onde a
+      // execução é autorizada. Nos dois caminhos abaixo, o `sendText`
+      // com nova linha (o que executa) só vem depois dela devolver
+      // "Correr". A prévia é a calculada acima, inteira.
+      const confirmRun = async (): Promise<boolean> =>
+        (await vscode.window.showWarningMessage(
+          `Correr este comando no terminal "${TERMINAL_NAME}"?`,
+          { modal: true, detail: preview },
+          "Correr",
+        )) === "Correr"
+      if (code.includes("\n")) {
+        // Várias linhas: os newlines internos executariam as linhas do
+        // meio assim que o texto fosse enviado — a confirmação vem
+        // antes de qualquer `sendText` e cancelar não envia nada.
+        if (!(await confirmRun())) {
+          this.output.appendLine("[chat] correr no terminal cancelado: nada foi enviado ao terminal")
+          return
+        }
+        const terminal = this.openCodeTerminal()
+        terminal.show()
+        terminal.sendText(code, false)
+        terminal.sendText("", true)
+      } else {
+        // Uma linha: o texto é enviado SEM executar e fica escrito no
+        // terminal à vista, enquanto a confirmação está aberta.
+        const terminal = this.openCodeTerminal()
+        terminal.show()
+        terminal.sendText(code, false)
+        if (!(await confirmRun())) {
+          this.output.appendLine(
+            "[chat] correr no terminal cancelado: o comando ficou por executar no terminal",
+          )
+          return
+        }
+        // Só aqui, depois da confirmação, o texto já escrito é executado.
+        terminal.sendText("", true)
+      }
+      this.output.appendLine("[chat] comando corrido no terminal após confirmação")
+    } finally {
+      this.confirmingTerminalRun = false
+    }
+  }
+
+  private async openFile(raw: string, startLine?: number, endLine?: number): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return
+    // Remove "@" inicial e os sufixos "#L.." / ":42"; as linhas explícitas
+    // da mensagem ganham às do sufixo quando presentes.
+    const ref = parseFileRef(raw)
+    const p = ref.path
+    if (p === "") return
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+      realPathResolver,
+    )
+    if (!inside) {
+      this.post({ type: "error", message: "Caminho fora do projeto." })
+      return
+    }
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      this.post({ type: "error", message: `Ficheiro não encontrado: ${p}` })
+      return
+    }
+    const doc = await vscode.workspace.openTextDocument(target)
+    const editor = await vscode.window.showTextDocument(doc)
+    const start = startLine ?? ref.startLine
+    if (start !== undefined && start >= 1 && doc.lineCount > 0) {
+      const last = doc.lineCount - 1
+      const firstLine = Math.min(start - 1, last)
+      const requestedEnd = endLine ?? ref.endLine
+      const endIdx =
+        requestedEnd !== undefined && requestedEnd >= start ? Math.min(requestedEnd - 1, last) : firstLine
+      const pos = new vscode.Position(firstLine, 0)
+      editor.selection = new vscode.Selection(pos, pos)
+      editor.revealRange(
+        new vscode.Range(pos, new vscode.Position(endIdx, 0)),
+        vscode.TextEditorRevealType.InCenterIfOutsideViewport,
+      )
+    }
+  }
+
+  private async openExternal(raw: string): Promise<void> {
+    const url = safeExternalUrl(raw)
+    if (url === undefined) {
+      this.post({ type: "error", message: "Ligação externa inválida (só http/https)." })
+      return
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(url))
+  }
+
+  // ---------- Eventos do servidor ----------
+
+  /** Evento da bridge encaminhado pela runtime só para esta conversa (T42). */
+  onEvent(ev: BridgeEvent): void {
+    if (ev.kind === "disconnected") {
+      // Um `message.updated` perdido na queda não volta pela reconexão: os
+      // provisórios pendentes já não podem ser associados com segurança
+      // (o id real seguinte seria de outra mensagem), por isso a fila cai.
+      this.pendingUserMessages.clear()
+      // As esperas do diff do inline (T22) não sobrevivem à queda: reabrir o
+      // diff por uma fotografia posterior seria fora do fim da volta.
+      this.inlineDiff.clear()
+      this.setServerActivity("reconnecting")
+      this.post({ type: "status", state: "error", message: "Ligação perdida, a reconectar…" })
+      return
+    }
+    if (ev.kind === "connected") {
+      // O resync acerta busy/ready pelo estado real da sessão; até lá, pronto.
+      this.setServerActivity(this.busy ? "busy" : "ready")
+      void this.resync()
+      return
+    }
+    const sid = ev.kind === "permission" ? ev.request.sessionID : ev.sessionID
+    // Eventos sem sessão só valem enquanto está ocupado.
+    if (sid === undefined ? !this.busy : sid !== this.sessionID) return
+    if (ev.kind === "status") {
+      this.busy = ev.state === "busy"
+      this.setServerActivity(ev.state === "busy" ? "busy" : "ready")
+    }
+    // Erro de quota ou `session.error` pausa a fila (revisão T18) ANTES de
+    // qualquer dreno: no caso da quota a bridge emite este erro e logo a
+    // seguir um `idle` a cancelar o pedido, e drenar nesse `idle` mandava a
+    // mensagem seguinte para o mesmo modelo esgotado. A decisão é pura
+    // (`shouldPauseQueueOnError`); aqui só se aplica. O webview fica a saber
+    // com o `queueChanged` que vem a seguir ao erro mostrado.
+    const pausesQueue =
+      ev.kind === "error" &&
+      shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError })
+    if (pausesQueue) {
+      this.messageQueue.pause()
+      // A volta que este erro cancelou não abre diff nenhum no fim (T22):
+      // a espera mais antiga desta sessão cai já, antes do `idle` a seguir.
+      if (ev.kind === "error" && ev.sessionID) this.inlineDiff.dropOldest(ev.sessionID)
+    }
+    this.forward(ev)
+    if (pausesQueue) this.postQueue()
+    // Ao passar a idle, a mensagem seguinte em fila é enviada (T18) — salvo
+    // fila pausada, que o `drainQueue` recusa drenar (revisão T18). O `idle`
+    // marca também o fim da volta inline mais antiga (T22), antes do dreno:
+    // a espera dela resolve-se na fotografia do diff que a bridge pede
+    // neste mesmo `idle`, mesmo que o dreno já tenha entregue outra.
+    if (ev.kind === "status" && ev.state === "idle") {
+      this.inlineDiff.onIdle(ev.sessionID)
+      // A volta acabou (T41): a variante ao vivo só vale até aqui.
+      this.liveTurnVariant = undefined
+      void this.drainQueue()
+    }
+  }
+
+  private forward(ev: Exclude<BridgeEvent, { kind: "disconnected" | "connected" }>): void {
+    switch (ev.kind) {
+      case "userMessage": {
+        // Primeira mensagem vinda do servidor (T35): o seu `time.created`
+        // pode ser o início da sessão quando nada foi enviado desta vista.
+        this.noteFirstUserMessage(ev.createdAt)
+        // `onEvent` já filtrou para a sessão activa; aqui associa-se o id
+        // real ao provisório mais antigo pendente e avisa-se o webview para
+        // trocar o id da bolha (T17). Sem pendente (slash/comando do
+        // projeto) a associação devolve undefined e nada se envia.
+        const association = this.pendingUserMessages.associate(ev.sessionID, ev.messageID)
+        if (!association) return
+        return this.post({ type: "userMessageID", tempID: association.tempID, messageID: association.messageID })
+      }
+      case "part": {
+        this.usage.addPart(ev.part)
+        // Diff inline (T37): completa o diff pela reserva do working set
+        // quando o metadata não o traz; sem reserva conhecida, a part
+        // fica à espera e é reenviada quando o `session.diff` chegar.
+        // Nos `step-finish`, carimba a variante da volta ao vivo (T41).
+        const enriched = this.enrichStepFinish(this.enrichToolPart(ev.part), this.liveTurnVariant)
+        this.rememberDiffBackfill(enriched)
+        // Editor sem git (T38, revisão): o diff do metadata guarda-se para
+        // as decorações mesmo sem entrada no working set.
+        this.rememberMetadataDiff(ev.part, enriched)
+        this.post({ type: "partUpdate", part: enriched })
+        // `step-finish` é o fim de uma resposta: actualiza tokens/custo (T15).
+        if (ev.part.type === "step-finish") this.postUsage()
+        return
+      }
+      case "delta":
+        return this.post({
+          type: "partDelta",
+          partID: ev.partID,
+          messageID: ev.messageID,
+          partType: ev.partType,
+          delta: ev.delta,
+        })
+      case "permission":
+        this.pending.add(ev.request)
+        return this.offerPermission(ev.request)
+      case "permissionResolved":
+        this.pending.resolve(ev.permissionID)
+        this.autoReplied.delete(ev.permissionID)
+        return this.post({ type: "permissionResolved", permissionID: ev.permissionID })
+      case "status":
+        return this.post({ type: "status", state: ev.state })
+      case "todos":
+        this.todos = ev.todos
+        return this.post({ type: "todos", todos: ev.todos })
+      case "diff": {
+        // `session.diff` (T20): fotografia nova das alterações da sessão;
+        // substitui a lista (sem ressuscitar as mantidas sem mudança),
+        // refresca os documentos virtuais abertos e recalcula os "antes"
+        // contra o disco (o refresh republica a lista com os conflitos).
+        this.changes.replace(ev.sessionID, ev.files)
+        this.postFileChanges()
+        // Diff inline (T37): as parts de edição já mostradas sem diff
+        // ganham-no agora da reserva do working set.
+        this.backfillPartDiffs()
+        for (const f of ev.files) this.fireBeforeChange(f.file)
+        void this.refreshResolvedBefores(ev.sessionID)
+        // Fim da volta inline (T22): esta fotografia pode ser a que faltava
+        // para abrir o diff do ficheiro, pelo `viewFileDiff` do T20.
+        this.resolveInlineDiff(ev.sessionID, ev.files)
+        return
+      }
+      case "error":
+        return this.post({ type: "error", message: ev.message })
+    }
+  }
+}
+
+/**
+ * Runtime partilhada (T42): uma ligação ao servidor para todas as
+ * conversas. Guarda o que é único — a bridge e a sua subscrição, o
+ * catálogo de modelos de cada ligação, o mapa de esforços guardados, o
+ * emissor dos documentos virtuais `opencode-before:`/`-patch:`/`-apply:`,
+ * o terminal do "Correr no terminal" e o gestor de decorações/CodeLens do
+ * editor (que regista comandos globais e por isso não se multiplica) — e
+ * encaminha cada evento da bridge só ao controlador dono da sessão
+ * (`routeEvent` em `core/conversations.ts`): um evento da sessão A nunca
+ * pinta no separador B. A sidebar é a conversa principal para a barra de
+ * estado; sem sidebar (arranque directo de um separador), vale a primeira.
+ */
+export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.Disposable {
+  /** Propriedade controlador ↔ sessão (lógica pura em `core/conversations.ts`). */
+  readonly registry = new ConversationRegistry()
+  private readonly controllers = new Map<string, ConversationController>()
+  /** A bridge da ligação actual; `undefined` entre ligações. */
+  bridge: IOpencodeBridge | undefined
+  /** Catálogo da ligação actual (`config.providers`), uma leitura por ligação. */
+  catalog: ProviderCatalog | undefined
+  catalogPromise: Promise<ProviderCatalog> | undefined
+  /** Esforço guardado por modelo (T41), persistido no `workspaceState`. */
+  effortByModel: Record<string, string>
+  /** Decorações/CodeLens do editor (T38): um só gestor para todas as conversas. */
+  readonly editorChanges: EditorChangesManager
+  /** Avisos de mudança dos documentos virtuais (T20/T24). */
+  readonly beforeEmitter = new vscode.EventEmitter<vscode.Uri>()
+  readonly onDidChange = this.beforeEmitter.event.bind(this.beforeEmitter)
+  /**
+   * O terminal criado por esta extensão para o "Correr no terminal" (T32):
+   * só esta instância é reutilizada — nunca um terminal com o mesmo nome
+   * criado pelo utilizador. Limpa no `onDidCloseTerminal` dessa instância.
+   */
+  codeTerminal: vscode.Terminal | undefined
+  /** Aviso de mudança de sessão de uma conversa (o anfitrião actualiza o título do separador). */
+  onSessionChanged: ((controller: ConversationController) => void) | undefined
+  private connectingBridge: Promise<void> | undefined
+  /** Incrementa a cada dispose/restart: um connect antigo não pode atribuir estado. */
+  private generation = 0
+  /** Cadeia que serializa a atribuição de sessões iniciais (uma de cada vez). */
+  private assignChain: Promise<void> = Promise.resolve()
+  private readonly exitSub: vscode.Disposable
+  private readonly terminalCloseSub: vscode.Disposable
+  private disposed = false
+
+  constructor(
+    readonly context: vscode.ExtensionContext,
+    readonly server: IOpencodeServer,
+    private readonly makeBridge: MakeBridge,
+    readonly output: vscode.OutputChannel,
+    /** Barra de estado (T26): recebe a fotografia do controlador principal. */
+    private readonly onStatusBar?: (snapshot: StatusBarSnapshot) => void,
+  ) {
+    this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
+    this.exitSub = server.onUnexpectedExit((detail) => {
+      this.output.appendLine(`[chat] servidor terminou: ${detail}`)
+      this.disposeBridge()
+      this.primaryController()?.setServerActivity("error")
+      for (const c of this.controllers.values()) {
+        c.sendToWebview({
+          type: "status",
+          state: "error",
+          message: "O servidor OpenCode terminou. Usa 'OpenCode: Reiniciar servidor'.",
+        })
+      }
+    })
+    this.terminalCloseSub = vscode.window.onDidCloseTerminal((terminal) => {
+      if (terminal === this.codeTerminal) this.codeTerminal = undefined
+    })
+    // Decorações/CodeLens (T38) agregadas: o gestor pinta a união das
+    // conversas e cada clique volta ao controlador dono do ficheiro.
+    this.editorChanges = new EditorChangesManager(
+      {
+        editorChanges: () => this.allEditorFileChanges(),
+        resolveUri: (file) => this.controllerForFile(file)?.resolveChangeUri(file, false),
+        keepFile: (file) => this.controllerForFile(file)?.keepFileChange(file),
+        keepHunk: (file, hunkId) =>
+          this.controllerForFile(file)?.keepEditorHunk(file, hunkId) ?? false,
+        undoFile: (file) => this.controllerForFile(file)?.undoFileChange(file) ?? Promise.resolve(),
+        undoHunk: (file, hunkId) =>
+          this.controllerForFile(file)?.undoEditorHunk(file, hunkId) ?? Promise.resolve(false),
+        viewDiff: (file) => this.controllerForFile(file)?.viewFileDiff(file) ?? Promise.resolve(),
+        log: (message) => this.output.appendLine(message),
+      },
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "removed.svg"),
+    )
+  }
+
+  /** Cria e regista um controlador (sidebar ou separador) nesta runtime. */
+  createController(id: string, options: ConversationOptions): ConversationController {
+    if (!this.registry.register(id)) throw new Error(`Conversa já registada: ${id}`)
+    const controller = new ConversationController(this, id, options)
+    this.controllers.set(id, controller)
+    this.refreshStatusBar()
+    return controller
+  }
+
+  /** A conversa principal: a sidebar se existir, senão a primeira registada. */
+  primaryController(): ConversationController | undefined {
+    return this.controllers.get("sidebar") ?? this.controllers.values().next().value
+  }
+
+  /** Controladores registados, por ordem de criação (a sidebar primeiro). */
+  allControllers(): ConversationController[] {
+    return [...this.controllers.values()]
+  }
+
+  /** Controlador dono de um ficheiro no editor (primeiro com alteração dele). */
+  controllerForFile(file: string): ConversationController | undefined {
+    for (const c of this.controllers.values()) {
+      if (c.documentChangeFor(file)) return c
+    }
+    return this.primaryController()
+  }
+
+  /** Alterações agregadas de todas as conversas para o gestor do editor. */
+  private allEditorFileChanges(): FileChange[] {
+    if (this.controllers.size === 0) return []
+    const all = [...this.controllers.values()].flatMap((c) => c.editorFileChanges())
+    return mergeFileChanges(all)
+  }
+
+  /** Repinta a barra de estado com a fotografia do controlador principal. */
+  refreshStatusBar(): void {
+    const primary = this.primaryController()
+    if (primary) this.onStatusBar?.(primary.statusSnapshot())
+  }
+
+  /** Uma conversa mudou actividade/modelo: só a principal pinta a barra. */
+  emitStatusBarFor(controller: ConversationController): void {
+    if (controller === this.primaryController()) this.refreshStatusBar()
+  }
+
+  /** Uma conversa trocou de sessão/título: avisa o anfitrião (título do painel). */
+  notifySessionChanged(controller: ConversationController): void {
+    this.onSessionChanged?.(controller)
+  }
+
+  /**
+   * Uma sessão foi apagada: se outro controlador era o dono, esse ganha
+   * uma sessão nova (sem ela ficar a apontar para um id apagado). Apagar a
+   * própria sessão é tratado pelo próprio `deleteSession`.
+   */
+  notifySessionDeleted(sessionID: string, except: ConversationController): void {
+    const ownerID = this.registry.ownerOf(sessionID)
+    if (!ownerID || ownerID === except.id) return
+    const owner = this.controllers.get(ownerID)
+    if (owner) void owner.replaceDeletedSession()
+  }
+
+  /** Guarda o mapa de esforços por modelo no `workspaceState` (T41). */
+  persistEffortMap(next: Record<string, string>): void {
+    this.effortByModel = next
+    void this.context.workspaceState.update(EFFORT_BY_MODEL_KEY, next)
+  }
+
+  /** Título de uma sessão no servidor, para os títulos dos separadores. */
+  async findSessionTitle(sessionID: string): Promise<string | undefined> {
+    const bridge = this.bridge
+    if (!bridge) return undefined
+    try {
+      const sessions = await bridge.listSessions()
+      if (this.bridge !== bridge) return undefined
+      return sessions.find((s) => s.id === sessionID)?.title
+    } catch (err) {
+      this.output.appendLine(`[chat] título da sessão falhou: ${errorMessage(err)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * Garante ligação e sessão para uma conversa: arranca a bridge partilhada
+   * se preciso (uma deduplicada para todas) e atribui a sessão inicial da
+   * conversa se ela ainda não tem nenhuma. Falhas de ligação são registadas
+   * e mostradas como antes (sem sessão, quem chama lança "Sem ligação…");
+   * sem pasta aberta, lança como o `connect` original.
+   */
+  async ensureConnected(controller: ConversationController): Promise<void> {
+    if (controller.isDisposed) return
+    if (this.bridge && this.server.running) {
+      if (controller.activeSessionID) {
+        // Ligação concorrente ainda a ler o catálogo: espera a mesma leitura.
+        if (this.catalogPromise) await this.catalogPromise.then(() => undefined, () => undefined)
+        return
+      }
+      await this.loadProviderCatalog()
+      await this.assignInitialSession(controller)
+      return
+    }
+    if (this.bridge && !this.server.running) this.disposeBridge()
+    await this.connectBridge(controller)
+  }
+
+  /** Espera uma ligação em curso, desliga tudo e religa pela conversa principal. */
+  async restart(): Promise<void> {
+    if (this.connectingBridge) {
+      try {
+        await this.connectingBridge
+      } catch {
+        /* ignorado */
+      }
+    }
+    this.disposeBridge()
+    await this.server.stop()
+    const primary = this.primaryController()
+    if (primary) await this.ensureConnected(primary)
+  }
+
+  /** Desliga um controlador da runtime (viewport fechada: estado próprio cai). */
+  unregister(controller: ConversationController): void {
+    this.controllers.delete(controller.id)
+    this.registry.unregister(controller.id)
+    this.refreshStatusBar()
+    void this.editorChanges.refreshAll()
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const c of [...this.controllers.values()]) c.dispose()
+    this.exitSub.dispose()
+    this.editorChanges.dispose()
+    this.terminalCloseSub.dispose()
+    this.beforeEmitter.dispose()
+    this.bridge?.dispose()
+    this.bridge = undefined
+  }
+
+  /** Uma ligação nova, deduplicada entre conversas concorrentes. */
+  private connectBridge(forController: ConversationController): Promise<void> {
+    const pending = this.connectingBridge
+    if (pending) {
+      return pending.then(async () => {
+        if (this.bridge && !forController.activeSessionID && !forController.isDisposed) {
+          await this.assignInitialSession(forController)
+        }
+      })
+    }
+    this.connectingBridge = this.doConnect(forController).finally(() => {
+      this.connectingBridge = undefined
+    })
+    return this.connectingBridge
+  }
+
+  private async doConnect(forController: ConversationController): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) throw new Error("Abre uma pasta primeiro.")
+    const gen = ++this.generation
+    let created: IOpencodeBridge | undefined
+    try {
+      for (const c of this.controllers.values()) {
+        c.sendToWebview({ type: "status", state: "starting" })
+      }
+      this.primaryController()?.setServerActivity("starting")
+      const { baseUrl, password } = await this.server.start(folder.uri.fsPath)
+      if (gen !== this.generation || this.disposed) return
+      created = this.makeBridge(baseUrl, password, folder.uri.fsPath)
+      created.subscribe((ev) => {
+        if (this.bridge === created) this.dispatchBridgeEvent(ev)
+      })
+      this.bridge = created
+      // Modelos dos providers + limites (T26/T15): uma leitura por ligação,
+      // já no arranque, para o primeiro `init` trazer a lista real.
+      await this.loadProviderCatalog()
+      if (gen !== this.generation || this.bridge !== created || this.disposed) return
+      for (const c of this.controllers.values()) void c.postSlashCommands()
+      await this.assignInitialSession(forController)
+    } catch (err) {
+      if (gen !== this.generation) {
+        created?.dispose()
+        return
+      }
+      created?.dispose()
+      this.disposeBridge()
+      this.primaryController()?.setServerActivity("error")
+      this.output.appendLine(`[chat] falha ao ligar: ${errorMessage(err)}`)
+      for (const c of this.controllers.values()) {
+        c.sendToWebview({ type: "status", state: "error", message: errorMessage(err) })
+      }
+    }
+  }
+
+  /**
+   * Atribui a sessão inicial de uma conversa, uma de cada vez (T42): a
+   * desejada (guardada da sidebar, ou a do separador restaurado/movido)
+   * validada no servidor com `switchSession`, senão uma nova. Se a desejada
+   * já for de outra conversa viva, esta ganha uma nova em vez de disputar.
+   */
+  private assignInitialSession(controller: ConversationController): Promise<void> {
+    const run = async (): Promise<void> => {
+      const bridge = this.bridge
+      if (!bridge || controller.isDisposed || controller.activeSessionID) return
+      const desired = controller.desiredInitialSession()
+      if (desired) {
+        const ownerID = this.registry.ownerOf(desired)
+        if (ownerID === undefined || ownerID === controller.id) {
+          try {
+            const summary = await bridge.switchSession(desired)
+            if (this.bridge !== bridge || controller.isDisposed) return
+            const adopted = await controller.adoptSession(bridge, desired, true, summary.title)
+            if (adopted) return
+            this.output.appendLine(
+              `[chat] sessão ${desired} já é de outra conversa; a criar uma nova para ${controller.id}`,
+            )
+          } catch (err) {
+            this.output.appendLine(
+              `[chat] sessão anterior indisponível (${errorMessage(err)}), a criar uma nova`,
+            )
+          }
+        } else {
+          this.output.appendLine(
+            `[chat] sessão ${desired} já aberta em ${ownerID}; a criar uma nova para ${controller.id}`,
+          )
+        }
+      }
+      if (this.bridge !== bridge || controller.isDisposed || controller.activeSessionID) return
+      const sid = await bridge.createSession()
+      if (this.bridge !== bridge || controller.isDisposed) return
+      await controller.adoptSession(bridge, sid, false)
+    }
+    const next = this.assignChain.then(run, run)
+    this.assignChain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  /**
+   * Lê (uma vez por ligação) o catálogo de `config.providers` para todas as
+   * conversas. Ao chegar: guarda-o e avisa cada controlador (modelos, falta
+   * de configurados, esforço do activo). Falha vale por catálogo vazio.
+   */
+  loadProviderCatalog(): Promise<ProviderCatalog> {
+    if (this.catalog) return Promise.resolve(this.catalog)
+    const bridge = this.bridge
+    if (!bridge) return Promise.resolve({ models: [], contextLimits: {} })
+    if (!this.catalogPromise) {
+      this.catalogPromise = bridge
+        .providerCatalog()
+        .then(
+          (catalog) => {
+            if (this.bridge === bridge) {
+              this.catalog = catalog
+              for (const c of this.controllers.values()) c.onCatalogLoaded()
+            }
+            return catalog
+          },
+          (err: unknown) => {
+            this.output.appendLine(`[chat] modelos/limites do servidor falharam: ${errorMessage(err)}`)
+            const empty: ProviderCatalog = { models: [], contextLimits: {} }
+            if (this.bridge === bridge) this.catalog = empty
+            return empty
+          },
+        )
+        .finally(() => {
+          this.catalogPromise = undefined
+        })
+    }
+    return this.catalogPromise
+  }
+
+  /**
+   * Derruba a ligação partilhada: a bridge cai, o catálogo cai com ela e
+   * cada conversa perde a sessão em memória (`onBridgeLost`). Não toca nas
+   * sessões do servidor nem nos separadores abertos.
+   */
+  disposeBridge(): void {
+    this.generation++
+    this.bridge?.dispose()
+    this.bridge = undefined
+    this.catalog = undefined
+    this.catalogPromise = undefined
+    for (const c of [...this.controllers.values()]) c.onBridgeLost()
+  }
+
+  /**
+   * Encaminha um evento da bridge (T42): `connected`/`disconnected` vão a
+   * todas (são da ligação, não de uma sessão); os outros só aos donos da
+   * sessão do evento, pela regra pura de `routeEvent`.
+   */
+  private dispatchBridgeEvent(ev: BridgeEvent): void {
+    if (ev.kind === "disconnected" || ev.kind === "connected") {
+      for (const c of this.controllers.values()) c.onEvent(ev)
+      return
+    }
+    const snapshots = [...this.controllers.values()].map((c) => ({
+      id: c.id,
+      sessionID: c.activeSessionID,
+      busy: c.isBusy,
+      pendingPermissionIDs: c.pendingPermissionIDs(),
+    }))
+    for (const id of routeEvent(ev, snapshots)) {
+      this.controllers.get(id)?.onEvent(ev)
+    }
+  }
+
+  /**
+   * Documentos virtuais (T20/T24) servidos por todas as conversas em
+   * conjunto: cada esquema procura primeiro o controlador dono do ficheiro
+   * (working set, metadata ou proposta do "Aplicar") e só então responde.
+   */
+  async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+    const file = new URLSearchParams(uri.query).get("file") ?? ""
+    if (uri.scheme === "opencode-apply") {
+      for (const c of this.controllers.values()) {
+        const proposed = c.proposedContentFor(file)
+        if (proposed !== undefined) return proposed
+      }
+      return ""
+    }
+    if (uri.scheme !== "opencode-before" && uri.scheme !== "opencode-patch") return ""
+    let owner: ConversationController | undefined
+    let change: FileChange | undefined
+    for (const c of this.controllers.values()) {
+      const found = c.documentChangeFor(file)
+      if (found) {
+        owner = c
+        change = found
+        break
+      }
+    }
+    if (!owner || !change) return ""
+    if (uri.scheme === "opencode-patch") return change.patches.join("\n")
+    const cached = owner.cachedBeforeFor(change)
+    if (cached.hit) return cached.before ?? change.patches.join("\n")
+    if (change.patches.length === 0) return change.before
+    const before = await owner.resolveBeforeFor(change)
+    return before ?? change.patches.join("\n")
+  }
+}

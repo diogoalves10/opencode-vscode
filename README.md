@@ -43,6 +43,12 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 - Os botões **Nova** e **Sessões** no cabeçalho, e os comandos `OpenCode: Nova sessão` e `OpenCode: Sessões`, criam uma sessão nova ou abrem a lista de sessões (título e data) num `QuickPick`; **Enter** retoma a sessão escolhida e o ícone de apagar de cada item apaga a sessão, com confirmação.
 - A sessão ativa é guardada e reposta ao reabrir o VS Code, com o respetivo histórico.
 
+### Chat num separador do editor
+
+- O botão no título do editor (e o comando `OpenCode: Abrir chat num separador`) abre a mesma conversa como **separador do editor**, ao lado do ficheiro activo. Cada separador é uma conversa independente, com a sua própria sessão, fila de mensagens, permissões e alterações; podes ter vários abertos ao mesmo tempo que a sidebar, cada um a pintar só a sua sessão.
+- O botão no título da sidebar **move a conversa atual para um separador**: o separador continua a mesma sessão e a sidebar começa uma sessão nova.
+- Os separadores sobrevivem a um reload da janela do VS Code: ao reabrir, cada um volta a ligar-se à sessão que tinha. Fechar um separador não apaga a sessão no servidor nem rejeita permissões pendentes — ficam por responder no servidor e voltam a aparecer se reabrires essa sessão (na lista de sessões, por exemplo).
+
 ### Comandos de barra (`/`)
 
 - Com `/` no início do input aparece um menu filtrável (setas, **Enter** ou **Tab** escolhem, **Esc** fecha); o botão `/` da barra do compositor abre o mesmo menu.
@@ -135,7 +141,8 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - Na lâmpada do editor (`Ctrl+.`): "Corrigir com OpenCode" sobre um diagnóstico envia a mensagem do erro, o ficheiro e as linhas ao agente `build` — e abre o diff do ficheiro no fim, como no inline; com texto selecionado, "Explicar com OpenCode" pergunta sobre a seleção ao agente `plan`. Só aparece em ficheiros do projeto.
 - No menu de contexto do editor: "Adicionar seleção", "Adicionar ficheiro" e "Chat inline".
 - `OpenCode: Alteração seguinte` (`opencodeChat.nextChange`) e `OpenCode: Alteração anterior` (`opencodeChat.previousChange`) saltam entre os blocos de alteração do agente no editor ativo (ver "Alterações no editor"). **Sem atalho de teclado por omissão**: atribui-lhes um nas Definições do teclado se quiseres.
-- `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor. **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
+- `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor.
+- `OpenCode: Abrir chat num separador` (`opencodeChat.openInEditor`) abre uma conversa nova num separador do editor; o mesmo botão está no título do editor. Na sidebar, o botão homónimo move a conversa atual para um separador (a sidebar começa uma sessão nova). **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
 - `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`.
 
 ## Definições

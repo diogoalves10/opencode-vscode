@@ -8,9 +8,13 @@
  */
 import * as vscode from "vscode"
 import type { ChatViewProvider } from "./chatView"
+import type { ChatPanelManager } from "./chatPanels"
+import type { ChatRuntime } from "./conversation"
 
 export function registerTestCommands(
   provider: ChatViewProvider,
+  runtime: ChatRuntime,
+  panels: ChatPanelManager,
   context: vscode.ExtensionContext,
 ): void {
   context.subscriptions.push(
@@ -33,6 +37,33 @@ export function registerTestCommands(
       const input = (args ?? {}) as { file?: unknown }
       const file = typeof input.file === "string" ? input.file : undefined
       return provider.testEditorChanges(file)
+    }),
+    // T42: separador novo pela mesma via do comando real, com a sessão já
+    // resolvida, para a suite poder comparar sidebar e separador.
+    vscode.commands.registerCommand("opencodeChat._test.openPanel", async () => {
+      const controller = await panels.openInEditor()
+      const ensured = await controller.testEnsureConnected()
+      return { id: controller.id, sessionID: ensured.sessionID, kind: controller.kind }
+    }),
+    // T42: prompt pela entrega do separador mais recente (a mesma do chat).
+    vscode.commands.registerCommand("opencodeChat._test.sendToPanel", (args?: unknown) => {
+      const input = (args ?? {}) as { text?: unknown; modelID?: unknown; agent?: unknown }
+      const text = typeof input.text === "string" ? input.text : ""
+      const modelID = typeof input.modelID === "string" ? input.modelID : ""
+      if (!text.trim() || !modelID.trim()) {
+        throw new Error(
+          'opencodeChat._test.sendToPanel quer {text, modelID} não vazios (ex.: {text: "Responde só: ok", modelID: "gateway/muse-ember"}).',
+        )
+      }
+      const agent = input.agent === "plan" ? "plan" : "build"
+      const controller = panels.latestPanelController()
+      if (!controller) throw new Error("Nenhum separador aberto para enviar o prompt.")
+      return controller.testSendPrompt(text, modelID, agent)
+    }),
+    // T42: fotografia por conversa (sessão e ids pintados) de todas as
+    // conversas registadas na runtime — sidebar incluída.
+    vscode.commands.registerCommand("opencodeChat._test.conversations", () => {
+      return panels.conversationsSnapshot()
     }),
   )
 }

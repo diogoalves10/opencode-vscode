@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process"
 import * as vscode from "vscode"
 import { ChatViewProvider } from "./chatView"
+import { ChatPanelManager } from "./chatPanels"
+import { ChatRuntime } from "./conversation"
 import { buildCommitPrompt, pickCommitDiff, selectGitRepositoryRoot } from "./core/commit"
 import { fileToPart, rangeToPart, relativePath, selectionToPart } from "./context"
 import {
@@ -42,7 +44,9 @@ export function activate(context: vscode.ExtensionContext): void {
   statusBar.text = statusBarText({ activity: "off" })
   statusBar.tooltip = statusBarTooltip({ activity: "off" })
   statusBar.show()
-  const provider = new ChatViewProvider(
+  // Runtime partilhada (T42): uma ligação/servidor para a sidebar e todos
+  // os separadores; cada anfitrião tem o seu controlador por conversa.
+  const runtime = new ChatRuntime(
     context,
     server,
     (baseUrl, password, directory) => new OpencodeBridge(baseUrl, password, directory, output),
@@ -53,15 +57,22 @@ export function activate(context: vscode.ExtensionContext): void {
       statusBar.show()
     },
   )
+  const provider = new ChatViewProvider(runtime, context)
+  const panels = new ChatPanelManager(runtime, context)
 
   context.subscriptions.push(
     output,
     server,
+    runtime,
     provider,
+    panels,
     statusBar,
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
+    // Separadores do editor (T42): o serializador repõe cada painel aberto
+    // depois de um reload da janela, religado à sessão que o webview guardou.
+    vscode.window.registerWebviewPanelSerializer(ChatPanelManager.viewType, panels),
     // Conteúdo de antes dos ficheiros alterados pela sessão (T20): o lado
     // esquerdo do "Ver diff" (`opencode-before:`) lê o antes reconstruído do
     // patch que o ChatViewProvider guarda no working set, e `opencode-patch:`
@@ -69,9 +80,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // `opencode-apply:` (T24) é o irmão destes para o "Aplicar ao ficheiro":
     // o mesmo provider serve o código proposto como lado direito do diff
     // que se mostra antes de gravar.
-    vscode.workspace.registerTextDocumentContentProvider("opencode-before", provider),
-    vscode.workspace.registerTextDocumentContentProvider("opencode-patch", provider),
-    vscode.workspace.registerTextDocumentContentProvider("opencode-apply", provider),
+    vscode.workspace.registerTextDocumentContentProvider("opencode-before", runtime),
+    vscode.workspace.registerTextDocumentContentProvider("opencode-patch", runtime),
+    vscode.workspace.registerTextDocumentContentProvider("opencode-apply", runtime),
     vscode.commands.registerCommand("opencodeChat.newSession", () => provider.newSession()),
     vscode.commands.registerCommand("opencodeChat.showSessions", () => provider.showSessions()),
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),
@@ -94,12 +105,16 @@ export function activate(context: vscode.ExtensionContext): void {
     // por ficheiro e por bloco, comandos `opencodeChat.editor*`
     // registados pelo gestor) e a navegação entre alterações, sem
     // atalho por omissão no manifesto.
-    vscode.languages.registerCodeLensProvider({ scheme: "file" }, provider.editorChanges),
+    vscode.languages.registerCodeLensProvider({ scheme: "file" }, runtime.editorChanges),
     vscode.commands.registerCommand("opencodeChat.nextChange", () => provider.nextEditorChange()),
     vscode.commands.registerCommand("opencodeChat.previousChange", () =>
       provider.previousEditorChange(),
     ),
     vscode.commands.registerCommand("opencodeChat.cycleEffort", () => provider.cycleEffort()),
+    vscode.commands.registerCommand("opencodeChat.openInEditor", () => panels.openInEditor()),
+    vscode.commands.registerCommand("opencodeChat.moveConversationToEditor", () =>
+      panels.moveSidebarConversationToEditor(),
+    ),
     vscode.commands.registerCommand("opencodeChat.generateCommitMessage", () =>
       generateCommitMessageCommand(provider),
     ),
@@ -123,7 +138,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // recebendo de volta a sessão e as parts do assistente.
   const testRegistrar = __OPENCODE_TEST__ ? registerTestCommands : undefined
   if (testRegistrar && process.env.OPENCODE_CHAT_TEST === "1") {
-    testRegistrar(provider, context)
+    testRegistrar(provider, runtime, panels, context)
   }
 }
 
