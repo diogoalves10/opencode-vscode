@@ -1,52 +1,54 @@
-# AGENTS.md: instruções para agentes que trabalham nesta extensão
+# AGENTS.md: instructions for agents working on this extension
 
-Lido pelo Claude Code (via `CLAUDE.md`) e pelo OpenCode. Vale para qualquer worker do harness.
+Read by Claude Code (via `CLAUDE.md`) and by OpenCode. Applies to every harness worker.
 
-## O que é
+## What this is
 
-Extensão VS Code privada, "OpenCode Chat". É um painel de chat na sidebar que controla o OpenCode CLI **1.19.6** (`opencode serve`) através do SDK `@opencode-ai/sdk@1.19.6` (API **v1**). O objetivo da v0.3 está em `docs/PLAN.md`: uma ferramenta próxima do Claude Code e do GitHub Copilot Chat.
+A private VS Code extension, "OpenCode Chat". It is a sidebar chat panel that drives the OpenCode CLI **1.19.6** (`opencode serve`) through the SDK `@opencode-ai/sdk@1.19.6` (API **v1**). The goals are in `docs/PLAN.md`: a tool close to Claude Code and GitHub Copilot Chat. The plan is written in Portuguese; the task IDs and acceptance criteria are what matter.
 
-## Comandos
+## Commands
 
 ```powershell
 npm run typecheck   # tsc --noEmit (strict)
 npm run build       # esbuild -> dist/extension.js
-npm test            # testes unitários (node:test), quando existirem
+npm test            # unit tests (node:test)
 npm run package     # vsix (typecheck + build + vsce)
 ```
 
-As gates do harness correm `typecheck`, `build` e `test`. Uma tarefa só está feita se as três passarem.
+The harness gates run `typecheck`, `build` and `test`. A task is done only when all three pass.
 
-## Arquitetura
+## Architecture
 
-| Ficheiro | Papel |
+| File | Role |
 |---|---|
-| `src/extension.ts` | ativação, registo de comandos |
-| `src/server.ts` | processo `opencode serve` (porta 4096, basic auth com senha aleatória) |
-| `src/opencodeClient.ts` | `OpencodeBridge`: SDK v1, SSE com reconexão, conversão de eventos para a UI |
-| `src/chatView.ts` | `ChatViewProvider`: webview, estado da sessão, ações |
-| `src/context.ts` | seleção e ficheiro do editor como chips |
-| `src/protocol.ts` | **contrato webview <-> extensão** (fonte única de verdade) |
-| `src/bridgeTypes.ts` | **contrato bridge <-> view** |
-| `media/chat.js`, `media/chat.css` | UI do webview, JS puro sem dependências |
+| `src/extension.ts` | activation, command registration |
+| `src/server.ts` | `opencode serve` process (port 4096, basic auth with a random password) |
+| `src/opencodeClient.ts` | `OpencodeBridge`: SDK v1, SSE with reconnect, event conversion for the UI |
+| `src/chatView.ts` | `ChatViewProvider`: webview, session state, actions |
+| `src/context.ts` | editor selection and file as chips |
+| `src/protocol.ts` | **webview <-> extension contract** (single source of truth) |
+| `src/bridgeTypes.ts` | **bridge <-> view contract** |
+| `src/core/` | pure logic, no `vscode` import, unit-tested |
+| `media/chat.js`, `media/chat.css` | webview UI, plain JS, no dependencies |
 
-## Regras
+## Rules
 
-1. **Contratos primeiro.** Uma mensagem nova entre webview e extensão é acrescentada a `src/protocol.ts` e tratada dos dois lados na mesma tarefa. O `media/chat.js` não tem tipos: os nomes dos campos têm de bater exatamente.
-2. **SDK v1 apenas.** Importa de `@opencode-ai/sdk`, nunca de `@opencode-ai/sdk/v2`. Antes de usar um endpoint, confirma-o em `node_modules/@opencode-ai/sdk/dist/gen/sdk.gen.d.ts`. Não inventes campos: lê `types.gen.d.ts`.
-3. **Lógica pura fora do `vscode`.** O código testável vive em `src/core/` e não importa `vscode`. Os testes ficam em `test/unit/*.test.ts` e correm com `node --test` (Node 24, TypeScript sem compilação).
-4. **Webview seguro.** A CSP é `script-src 'nonce-…'`: nada de `innerHTML` com texto não escapado, nada de scripts inline, nada de recursos remotos. Links externos abrem-se pela extensão (`vscode.env.openExternal`), e só `http`/`https`.
-5. **Caminhos.** Um ficheiro só abre ou é editado se estiver dentro de uma pasta do workspace (ver `openFile` em `chatView.ts`).
-6. **Texto da UI em português de Portugal.** Os ficheiros são UTF-8 sem BOM. Não uses PowerShell `ConvertTo-Json`/`Set-Content` para editar JSON: estraga os acentos.
-7. **Dependências.** Não acrescentes dependências de runtime. As de desenvolvimento só com a tarefa a pedi-las.
-8. **Âmbito.** Faz só a tarefa pedida. Se encontrares outro bug, regista-o no relatório e não o corrijas.
-9. **Git.** Não faças commit, push, nem `git checkout`/`reset`. O orquestrador trata disso.
-10. **Segredos.** Não leias nem copies `.env`, `.gateway-key` ou `~/.claude/settings.json`.
+1. **Contracts first.** A new message between webview and extension is added to `src/protocol.ts` and handled on both sides in the same task. `media/chat.js` has no types: field names must match exactly.
+2. **SDK v1 only.** Import from `@opencode-ai/sdk`, never `@opencode-ai/sdk/v2`. Before using an endpoint, confirm it in `node_modules/@opencode-ai/sdk/dist/gen/sdk.gen.d.ts`. Do not invent fields: read `types.gen.d.ts`.
+3. **Pure logic outside `vscode`.** Testable code lives in `src/core/` and does not import `vscode`. Tests live in `test/unit/*.test.ts` and run with `node --test` (Node 24, TypeScript without compilation).
+4. **Safe webview.** The CSP is `script-src 'nonce-…'`: no `innerHTML` with unescaped text, no inline scripts, no remote resources. External links are opened by the extension (`vscode.env.openExternal`), and only `http`/`https`.
+5. **Paths.** A file is opened or edited only if it is inside a workspace folder (`isInsideFolders` with the real-path resolver).
+6. **UI text in European Portuguese (pt-PT).** All user-visible strings stay in pt-PT. Code comments may be in Portuguese or English; match the surrounding file. Files are UTF-8 without BOM. Do not use PowerShell `ConvertTo-Json`/`Set-Content` to edit JSON: it breaks accented characters.
+7. **Dependencies.** Do not add runtime dependencies. Dev dependencies only when the task asks for them.
+8. **Scope.** Do only the requested task. If you find another bug, record it in the report and do not fix it.
+9. **Git.** No commit, push, `git checkout` or `git reset`. The orchestrator handles git.
+10. **Secrets.** Do not read or copy `.env`, `.gateway-key` or `~/.claude/settings.json`.
+11. **Real-server scripts** (`test/e2e/`) run in a temporary folder outside any git repo (`os.tmpdir()`), guarded by `git rev-parse`. Never run them inside this repo: `session.revert`/`unrevert` restore whole-project snapshots.
 
-## Relatório no fim de cada tarefa
+## Report at the end of every task
 
-Escreve `harness/runs/<ID>.md` com:
-- o que mudou (ficheiros e porquê, numa linha cada);
-- o resultado de `npm run typecheck`, `npm run build` e `npm test`;
-- o que ficou por fazer ou não verificado;
-- bugs encontrados fora do âmbito.
+Write `harness/runs/<ID>.md` (in English) with:
+- what changed (one line per file, and why);
+- the result of `npm run typecheck`, `npm run build` and `npm test`;
+- what is left undone or unverified;
+- bugs found outside the scope.
