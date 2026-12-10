@@ -309,6 +309,15 @@ Do:
 - Errors in pt-PT: graphify not found (show the expected path), extraction failed (exit code + last stderr line). No new runtime dependencies. Never send code to an LLM: code-only mode always.
 - Acceptance: gates; orchestrator builds a graph for `agent-traces` through the command and checks the chat agent can call `graphify_query_graph`.
 
+### P02 Prepare the public version (privacy audit + fixes + rewrite map)
+This repo will be published on GitHub under MIT.
+- **Audit** every tracked file (`git ls-files`) and **every commit** (`git log -p --all`) for personal or machine-specific data: user names, e-mails, absolute paths (`C:\Users\...`), session/message/part/call ids taken from real runs, real prompts or outputs in tests and fixtures, private repo names (`model-proxy`, `llm-gateway`), proxy alias names, key-like strings (report the location only, never print a value).
+- **Fix the working tree:** replace real ids 1:1 with fake ids of the same shape, consistently in fixtures and every test that uses them; user paths become `C:\work\demo` / `C:\Users\example\...`; private setup in README/docs becomes generic ("a local OpenAI-compatible proxy"); e2e and integration tests read provider/model from env vars with a clear pt-PT error when missing. `harness/` stays as is (it will be dropped from history). Tests keep the same assertions.
+- **CHANGELOG.md**: keep the existing file; make sure the top entry has no personal data.
+- **Rewrite map:** write `harness/runs/P02-replace.txt` in `git filter-repo --replace-text` format (`literal:OLD==>NEW`, `regex:...==>...`) covering every personal string in **any** commit, with the same fake values used in the tree. List in the report any other path that must be dropped from history besides `harness/`.
+- Do not commit. Report in `harness/runs/P02.md` grouped: fixed / must still be done by the history rewrite / fine.
+- **Accepted when:** gates pass; `git grep -n -i "<user>"` over tracked files outside `harness/` returns nothing.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45)`
