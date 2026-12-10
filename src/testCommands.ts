@@ -29,6 +29,11 @@ export function registerTestCommands(
       const agent = input.agent === "plan" ? "plan" : "build"
       return provider.testSendPrompt(text, modelID, agent)
     }),
+    vscode.commands.registerCommand("opencodeChat._test.editorChanges", (args?: unknown) => {
+      const input = (args ?? {}) as { file?: unknown }
+      const file = typeof input.file === "string" ? input.file : undefined
+      return provider.testEditorChanges(file)
+    }),
   )
 }
 

@@ -4,6 +4,7 @@ import { parseUnifiedPatch, reverseApply, type FileChange } from "../../src/core
 import {
   countPatchLines,
   diffDisplayRows,
+  fileChangeFromUiFileDiff,
   fileDiffFromFileChange,
   INLINE_DIFF_PATCH_MAX,
   isEditTool,
@@ -307,6 +308,56 @@ test("fileDiffFromFileChange: forma legada before/after sintetiza; vazia devolve
   assert.ok(parseUnifiedPatch(legacy.patch))
   assert.equal(fileDiffFromFileChange(change({ patches: [], before: "", after: "", status: undefined })), undefined)
 })
+
+// ---------- FileChange do metadata (T38, revisão: sem session.diff) ----------
+
+test("fileChangeFromUiFileDiff: o UiFileDiff do metadata do edit vira FileChange de patch", () => {
+  const diff = toolFileDiff("edit", EDIT_METADATA, EDIT_INPUT)
+  assert.ok(diff)
+  const change = fileChangeFromUiFileDiff(diff)
+  assert.ok(change)
+  assert.equal(change.file, ABS)
+  assert.deepEqual(change.patches, [EDIT_PATCH])
+  assert.equal(change.before, "")
+  assert.equal(change.after, "")
+  assert.equal(change.status, undefined)
+  assert.deepEqual([change.additions, change.deletions], [1, 1])
+  // E desfaz exactamente: o antes reconstruído do patch do metadata.
+  assert.equal(
+    reverseApply(
+      "linha-um\nlinha-dois\nlinha-TRES-editada\nlinha-quatro\nlinha-cinco\nlinha-seis\nlinha-sete\n",
+      change.patches[0],
+    ),
+    "linha-um\nlinha-dois\nlinha-tres\nlinha-quatro\nlinha-cinco\nlinha-seis\nlinha-sete\n",
+  )
+});
+
+test("fileChangeFromUiFileDiff: ficheiro novo fica com status added; lixo devolve undefined", () => {
+  const novo = fileChangeFromUiFileDiff({
+    file: "novo.txt",
+    patch: "--- /dev/null\n+++ novo.txt\n@@ -0,0 +1,1 @@\n+ola\n",
+    additions: 1,
+    deletions: 0,
+    isNew: true,
+  })
+  assert.ok(novo)
+  assert.equal(novo.status, "added")
+  // Contagens ausentes contam-se do patch.
+  const semContas = fileChangeFromUiFileDiff({
+    file: "a.txt",
+    patch: "--- a.txt\n+++ a.txt\n@@ -1,1 +1,2 @@\n x\n+y\n",
+    additions: Number.NaN,
+    deletions: -1,
+    isNew: false,
+  })
+  assert.ok(semContas)
+  assert.deepEqual([semContas.additions, semContas.deletions], [1, 0])
+  assert.equal(fileChangeFromUiFileDiff(undefined), undefined)
+  assert.equal(fileChangeFromUiFileDiff(null), undefined)
+  assert.equal(fileChangeFromUiFileDiff({ file: "", patch: EDIT_PATCH, additions: 1, deletions: 1, isNew: false }), undefined)
+  assert.equal(fileChangeFromUiFileDiff({ file: "a.txt", patch: "", additions: 0, deletions: 0, isNew: false }), undefined)
+  assert.equal(fileChangeFromUiFileDiff({ file: "a.txt", patch: "isto não é um patch", additions: 0, deletions: 0, isNew: false }), undefined)
+});
 
 // ---------- caminho de apresentação ----------
 

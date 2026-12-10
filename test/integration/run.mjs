@@ -4,10 +4,16 @@
  * `@vscode/test-electron`, já no `.gitignore` — e abre-o isolado:
  *
  * - a fixture é uma cópia de `test/e2e/fixture/` numa pasta temporária
- *   FORA do git, `<os.tmpdir()>/opencode-vscode-int/<timestamp>/workspace`,
+ *   FORA do repositório, `<os.tmpdir()>/opencode-vscode-int/<timestamp>/workspace`,
  *   com a mesma guarda do e2e (T06c): se `git rev-parse --show-toplevel`
  *   tiver sucesso nessa pasta, aborta antes de abrir o VS Code — dentro
- *   de um repositório o OpenCode usaria a raiz do git como projeto;
+ *   de um repositório o OpenCode usaria a raiz do git como projeto. Só
+ *   depois dessa guarda a cópia é inicializada como repositório git
+ *   próprio (`git init` + um commit inicial, T38 revisão): sem git o
+ *   OpenCode não guarda snapshots e o `session.diff` vem vazio, por isso
+ *   o caminho realista (workspace com git, como o do utilizador) nunca
+ *   era exercitado — a extensão também pinta do metadata das tools
+ *   quando não há working set, mas isso cobre-se nos testes unitários;
  * - `--user-data-dir` e `--extensions-dir` temporários na mesma raiz
  *   `<timestamp>` (nada da instalação do utilizador vaza para o teste) e
  *   `--disable-extensions`, para nenhuma extensão instalada — o Copilot
@@ -30,10 +36,12 @@
  * A suite (`suite.js`) activa a extensão, confirma os comandos do
  * `package.json` (incluindo o de commit e o inline chat), que o
  * `opencodeChat.codeAction` do T23 está registado mas fora da paleta
- * (`menus.commandPalette` com `when: "false"`), que o servidor arranca e
+ * (`menus.commandPalette` com `when: "false"`), que o servidor arranca,
  * que "Responde só: ok" com `gateway/muse-ember` devolve texto do
- * assistente. Por isso precisa do proxy `llm-gateway` a correr e do
- * `opencode` no PATH, como o e2e.
+ * assistente e que um edit real do Ember ao README.md da fixture
+ * produz decorações e CodeLens no editor, lidas pelo comando interno
+ * `opencodeChat._test.editorChanges` (T38). Por isso precisa do proxy
+ * `llm-gateway` a correr e do `opencode` no PATH, como o e2e.
  *
  * Não faz parte de `npm test` (descarrega um VS Code e gasta pedidos):
  * corre com `npm run test:integration`. Sai com 0 se passar e 1 se
@@ -124,7 +132,27 @@ async function prepareFixture() {
   )
   fs.mkdirSync(userDataDir, { recursive: true })
   fs.mkdirSync(extensionsDir, { recursive: true })
-  log(`fixture em ${workspaceDir} (opencodeChat.port=${port})`)
+  // T38 (revisão): repositório git próprio na cópia, já fora de qualquer
+  // repositório (guarda T06c acima) e já com as definições da fixture
+  // escritas — um commit inicial para o workspace começar limpo, como o
+  // cenário `--diff` do e2e. Sem isto o OpenCode não tem snapshots, o
+  // `session.diff` vem vazio e as decorações só podiam vir do metadata.
+  const git = (args) =>
+    execFileSync("git", args, { cwd: workspaceDir, windowsHide: true, stdio: "ignore" })
+  git(["init"])
+  git(["add", "-A"])
+  git([
+    "-c",
+    "user.name=test",
+    "-c",
+    "user.email=test@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-m",
+    "fixture",
+  ])
+  log(`fixture em ${workspaceDir} (opencodeChat.port=${port}, git inicializado)`)
   return port
 }
 

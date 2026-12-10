@@ -76,6 +76,16 @@
       {
         "command": "opencodeChat.codeAction",
         "title": "OpenCode: Corrigir/Explicar com OpenCode"
+      },
+      {
+        "command": "opencodeChat.nextChange",
+        "title": "OpenCode: Alteração seguinte",
+        "icon": "$(chevron-down)"
+      },
+      {
+        "command": "opencodeChat.previousChange",
+        "title": "OpenCode: Alteração anterior",
+        "icon": "$(chevron-up)"
       }
     ],
     "menus": {

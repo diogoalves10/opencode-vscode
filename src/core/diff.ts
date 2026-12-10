@@ -645,6 +645,29 @@ export class WorkingSet {
   }
 
   /**
+   * Substitui a alteração guardada de um ficheiro (T38: depois de um
+   * "Desfazer" por bloco no editor, a entrada passa a só os blocos que
+   * restam), ou a remove quando `next` é `undefined` (não restou bloco
+   * nenhum). Devolve se o ficheiro estava na lista. Um ficheiro mantido
+   * continua mantido com a impressão digital nova: foi isso que o
+   * utilizador aceitou ao desfazer só um bloco.
+   */
+  update(file: string, next: FileChange | undefined): boolean {
+    const change = this.get(file)
+    if (!change) return false
+    const key = fileChangeKey(change.file)
+    if (next === undefined) {
+      this.byKey.delete(key)
+      this.kept.delete(key)
+      return true
+    }
+    const wasKept = this.kept.has(key)
+    this.byKey.set(key, next)
+    if (wasKept) this.kept.set(key, fingerprint(next))
+    return true
+  }
+
+  /**
    * Esquece um ficheiro depois de "Desfazer" (o conteúdo de antes já foi
    * reposto no disco pela extensão). Devolve a nova lista visível, ou
    * `undefined` se o ficheiro não estava na lista.

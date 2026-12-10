@@ -24,8 +24,29 @@ import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
 import { ImplicitContextTracker } from "./core/implicitContext"
 import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
-import { fileDiffFromFileChange, isEditTool, relativeDisplayPath } from "./core/inlineDiff"
-import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
+import {
+  fileChangeFromUiFileDiff,
+  fileDiffFromFileChange,
+  isEditTool,
+  relativeDisplayPath,
+} from "./core/inlineDiff"
+import {
+  fileChangeKey,
+  findFileChange,
+  mergeFileChanges,
+  restoreBefore,
+  toUiFileChange,
+  undoActionFor,
+  WorkingSet,
+  type FileChange,
+} from "./core/diff"
+import {
+  editorHunksForChange,
+  fileChangeWithoutEditorHunk,
+  mergeEditorFileChanges,
+  reverseApplyEditorHunk,
+} from "./core/editorChanges"
+import { EditorChangesManager, type EditorChangeSnapshot } from "./editorDecorations"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID, resolveModelOptions } from "./core/model"
 import type { ServerActivity, StatusBarSnapshot } from "./core/statusBar"
@@ -205,12 +226,33 @@ export class ChatViewProvider
    */
   private readonly changes = new WorkingSet()
   /**
+   * Decorações/CodeLens das alterações no editor (T38): pinta os blocos
+   * do working set nos ficheiros abertos e oferece Manter/Desfazer/Ver
+   * diff por ficheiro e por bloco, chamando de volta as acções de
+   * `keepFileChange`/`undoFileChange`/`viewFileDiff` e as de bloco
+   * abaixo. Cai com a sessão (`setSessionID` chama `clearAll`).
+   */
+  readonly editorChanges: EditorChangesManager
+  /**
    * Parts de tools de edição mostradas sem diff (T37): ficam aqui até uma
    * fotografia do `session.diff` trazer o ficheiro, altura em que voltam a
    * ser enviadas já com o `UiFileDiff` da reserva. Por id de part, só as
    * que ainda não têm diff; cai com a sessão (`setSessionID`).
    */
   private readonly diffBackfill = new Map<string, UiPart>()
+  /**
+   * Alterações que só existem no metadata das tools de edição (T38,
+   * revisão): por id de part, o `FileChange` sintetizado do `UiFileDiff`
+   * do metadata (`state.metadata.filediff`/`diff`, T37). Servem as
+   * decorações/CodeLens do editor onde o working set não tem entrada —
+   * em workspaces sem git o OpenCode não guarda snapshots e o
+   * `session.diff` vem vazio, por isso sem isto o editor nunca pintava.
+   * Não entram na lista do webview (`fileChanges`): só mandam no editor,
+   * e o working set ganha sempre que conhece o ficheiro (ver
+   * `editorFileChanges`). Caem com a sessão (`setSessionID`), ao Manter
+   * e ao Desfazer bem-sucedidos.
+   */
+  private readonly metadataDiffs = new Map<string, FileChange>()
   /**
    * Conteúdo de antes já reconstruído por ficheiro (chave de `fileChangeKey`):
    * o texto quando o patch bate no ficheiro actual, `undefined` quando já
@@ -307,6 +349,22 @@ export class ChatViewProvider
     this.terminalCloseSub = vscode.window.onDidCloseTerminal((terminal) => {
       if (terminal === this.codeTerminal) this.codeTerminal = undefined
     })
+    // Alterações no editor (T38): o gestor só chama o anfitrião por
+    // callbacks, nos cliques das CodeLens — nada disto corre no
+    // construtor dele além de registar comandos/eventos.
+    this.editorChanges = new EditorChangesManager(
+      {
+        editorChanges: () => this.editorFileChanges(),
+        resolveUri: (file) => this.resolveChangeUri(file, false),
+        keepFile: (file) => this.keepFileChange(file),
+        keepHunk: (file, hunkId) => this.keepEditorHunk(file, hunkId),
+        undoFile: (file) => this.undoFileChange(file),
+        undoHunk: (file, hunkId) => this.undoEditorHunk(file, hunkId),
+        viewDiff: (file) => this.viewFileDiff(file),
+        log: (message) => this.output.appendLine(message),
+      },
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "removed.svg"),
+    )
     // Contexto implícito (T21): trocar de editor ou de selecção recalcula a
     // sugestão (a selecção substitui o ficheiro) e mudar a definição
     // `opencodeChat.implicitContext` liga/desliga-a já, sem reabrir a vista.
@@ -582,6 +640,57 @@ export class ChatViewProvider
   }
 
   /**
+   * Só para os testes de integração (T38): devolve a fotografia actual
+   * das decorações e das CodeLens de um ficheiro (caminho absoluto ou
+   * relativo à primeira pasta do workspace; sem caminho, o ficheiro do
+   * editor activo), recalculada no texto do momento — é o que permite à
+   * suite confirmar, depois de um edit real do Ember, que as faixas e
+   * as CodeLens apareceram sem depender de eventos assíncronos. Só é
+   * chamado pelo comando interno de teste, que só existe no bundle de
+   * integração (`__OPENCODE_TEST__` + `OPENCODE_CHAT_TEST=1`).
+   */
+  async testEditorChanges(file?: string): Promise<EditorChangeSnapshot> {
+    let uri: vscode.Uri | undefined
+    if (file && file.trim() !== "") {
+      const folders = vscode.workspace.workspaceFolders
+      const folder = folders?.[0]
+      uri = path.isAbsolute(file)
+        ? vscode.Uri.file(file)
+        : folder
+          ? vscode.Uri.joinPath(folder.uri, file)
+          : undefined
+      if (!uri) throw new Error("Abre uma pasta primeiro.")
+      const inside =
+        !!folders &&
+        folders.length > 0 &&
+        isInsideFolders(
+          uri.fsPath,
+          folders.map((f) => f.uri.fsPath),
+          process.platform,
+          realPathResolver,
+        )
+      if (!inside) throw new Error("Caminho fora do projeto.")
+    } else {
+      const editor = vscode.window.activeTextEditor
+      if (!editor || editor.document.uri.scheme !== "file") {
+        throw new Error("Abre um ficheiro no editor primeiro.")
+      }
+      uri = editor.document.uri
+    }
+    return this.editorChanges.snapshotForUri(uri)
+  }
+
+  /** `opencodeChat.nextChange` (T38): salta para a próxima alteração do editor activo. */
+  async nextEditorChange(): Promise<void> {
+    await this.editorChanges.moveToChange(1)
+  }
+
+  /** `opencodeChat.previousChange` (T38): salta para a alteração anterior do editor activo. */
+  async previousEditorChange(): Promise<void> {
+    await this.editorChanges.moveToChange(-1)
+  }
+
+  /**
    * Envio partilhado do inline (T22) e das acções de código (T23): texto
    * e agente já preparados por quem chama, contexto `item` já
    * fotografado. Com candidatos de caminho a entrega regista a espera
@@ -804,6 +913,7 @@ export class ChatViewProvider
   dispose(): void {
     this.messageSub?.dispose()
     this.exitSub?.dispose()
+    this.editorChanges.dispose()
     this.terminalCloseSub.dispose()
     for (const sub of this.implicitSubs) sub.dispose()
     this.beforeEmitter.dispose()
@@ -1351,6 +1461,9 @@ export class ChatViewProvider
             // set quando o metadata não o traz.
             const enriched = this.enrichToolPart(part)
             this.rememberDiffBackfill(enriched)
+            // Histórico reposto (T38, revisão): idem ao vivo — o metadata
+            // volta a alimentar as decorações do editor sem working set.
+            this.rememberMetadataDiff(part, enriched)
             this.post({ type: "partUpdate", part: enriched })
           }
         }
@@ -1478,6 +1591,9 @@ export class ChatViewProvider
   /** Volta a enviar ao webview a lista visível de alterações da sessão activa (T20). */
   private postFileChanges(): void {
     this.post({ type: "fileChanges", files: this.uiChanges() })
+    // Alterações no editor (T38): a lista visível manda nas decorações —
+    // ficheiro mantido/desfeito sai do editor, ficheiro novo entra.
+    void this.editorChanges.refreshAll()
   }
 
   /**
@@ -1526,6 +1642,90 @@ export class ChatViewProvider
         this.post({ type: "partUpdate", part: enriched })
       }
     }
+  }
+
+  /**
+   * Guarda o diff do metadata desta part para o editor (T38, revisão):
+   * só quando a part ORIGINAL já trazia `diff` do metadata — um diff
+   * acabado de completar pela reserva do working set não entra, para um
+   * "Desfazer" do working set não ressuscitar decorações por esta via. O
+   * ficheiro guardado é o já canonizado pelo `enrichToolPart` (relativo
+   * quando casa com o workspace). Repintar o editor aqui é o que faz as
+   * faixas aparecerem logo sem esperar pelo `session.diff` (que, sem
+   * git, nunca chega).
+   */
+  private rememberMetadataDiff(source: UiPart, enriched: UiPart): void {
+    if (source.type !== "tool" || !source.diff) return
+    if (enriched.type !== "tool" || !enriched.diff) return
+    const change = fileChangeFromUiFileDiff(enriched.diff)
+    if (!change) return
+    const prev = this.metadataDiffs.get(source.id)
+    if (
+      prev &&
+      prev.file === change.file &&
+      prev.patches.join("\n") === change.patches.join("\n") &&
+      prev.additions === change.additions &&
+      prev.deletions === change.deletions
+    ) {
+      return
+    }
+    this.metadataDiffs.set(source.id, change)
+    void this.editorChanges.refreshAll()
+  }
+
+  /** Alterações só do metadata, já juntas por ficheiro (patches pela ordem das parts). */
+  private metadataFileChanges(): FileChange[] {
+    if (this.metadataDiffs.size === 0) return []
+    return mergeFileChanges([...this.metadataDiffs.values()])
+  }
+
+  /**
+   * Alterações que mandam no editor (T38, revisão): as visíveis do working
+   * set mais as só do metadata onde este não tem entrada. Um ficheiro
+   * mantido no working set continua fora também pela via do metadata:
+   * `changes.find` procura em todas as entradas (incluindo as mantidas),
+   * por isso o filtro aqui é contra essa lista toda, não só a visível.
+   */
+  private editorFileChanges(): FileChange[] {
+    const visible = this.changes.visible()
+    if (this.metadataDiffs.size === 0) return visible
+    const metadataOnly = this.metadataFileChanges().filter((c) => !this.changes.find(c.file))
+    return mergeEditorFileChanges(visible, metadataOnly)
+  }
+
+  /** Alteração só do metadata de um ficheiro (caminho em qualquer das formas conhecidas). */
+  private metadataChangeFor(file: string): FileChange | undefined {
+    if (!file || this.metadataDiffs.size === 0) return undefined
+    return findFileChange(this.metadataFileChanges(), file)
+  }
+
+  /** Alteração de um ficheiro para o editor/`Ver diff`: working set primeiro, metadata depois. */
+  private editorChangeFor(file: string): FileChange | undefined {
+    return this.changes.find(file) ?? this.changes.get(file) ?? this.metadataChangeFor(file)
+  }
+
+  /** Esquece as entradas do metadata de um ficheiro (Manter/Desfazer dele). */
+  private forgetMetadataFileChange(file: string): boolean {
+    const target = this.metadataChangeFor(file)
+    if (!target) return false
+    const key = fileChangeKey(target.file)
+    const lower = key.toLowerCase()
+    let removed = false
+    for (const [partId, change] of [...this.metadataDiffs]) {
+      const k = fileChangeKey(change.file)
+      if (k === key || k.toLowerCase() === lower) {
+        this.metadataDiffs.delete(partId)
+        removed = true
+      }
+    }
+    return removed
+  }
+
+  /** Substitui as entradas do metadata de um ficheiro por `next` (ou as apaga, se `undefined`). */
+  private replaceMetadataFileChange(file: string, next: FileChange | undefined): boolean {
+    const removed = this.forgetMetadataFileChange(file)
+    if (next) this.metadataDiffs.set(`metadata:${fileChangeKey(next.file)}`, next)
+    return removed || next !== undefined
   }
 
   /**
@@ -1747,7 +1947,11 @@ export class ChatViewProvider
       // As alterações eram da sessão anterior (T20): caem com ela; a nova
       // lista chega pelo evento `session.diff` ou pelo resync (`resyncChanges`).
       this.changes.setSession(sid)
+      // As decorações/CodeLens eram das alterações da sessão anterior (T38).
+      this.editorChanges.clearAll()
       this.diffBackfill.clear()
+      // As alterações só do metadata eram também da sessão anterior (T38, revisão).
+      this.metadataDiffs.clear()
       this.beforeByKey.clear()
       this.postFileChanges()
       this.autoReplied.clear()
@@ -2331,7 +2535,9 @@ export class ChatViewProvider
     const file = new URLSearchParams(uri.query).get("file") ?? ""
     if (uri.scheme === "opencode-before") {
       const key = fileChangeKey(file)
-      const change = this.changes.get(file)
+      // Sem entrada no working set (T38, revisão): o "antes" pode vir do
+      // patch do metadata — é o mesmo `resolveBefore` contra o disco.
+      const change = this.changes.get(file) ?? this.metadataChangeFor(file)
       if (!change) return ""
       if (this.beforeByKey.has(key)) {
         // Em conflito não há antes fiável: um documento já aberto passa a
@@ -2349,7 +2555,7 @@ export class ChatViewProvider
       return this.proposedByKey.get(fileChangeKey(file)) ?? ""
     }
     if (uri.scheme === "opencode-patch") {
-      return this.changes.get(file)?.patches.join("\n") ?? ""
+      return this.changes.get(file)?.patches.join("\n") ?? this.metadataChangeFor(file)?.patches.join("\n") ?? ""
     }
     return ""
   }
@@ -2445,8 +2651,10 @@ export class ChatViewProvider
    */
   private async viewFileDiff(file: string): Promise<void> {
     // T37: o caminho pode vir absoluto do metadata do diff inline (ou do
-    // working set da barra); `find` casa as duas formas.
-    const change = this.changes.find(file) ?? this.changes.get(file)
+    // working set da barra); `find` casa as duas formas. Sem entrada no
+    // working set (T38, revisão: workspace sem git), o patch do metadata
+    // serve — o "antes" reconstrói-se da mesma maneira (`resolveBefore`).
+    const change = this.editorChangeFor(file)
     if (!change) {
       this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
       return
@@ -2483,10 +2691,11 @@ export class ChatViewProvider
     await vscode.commands.executeCommand("vscode.diff", this.beforeUriFor(change.file), target, label)
   }
 
-  /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. O caminho pode vir absoluto do diff inline (T37): canoniza-se antes. */
+  /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. O caminho pode vir absoluto do diff inline (T37): canoniza-se antes. Sem entrada no working set (T38, revisão), tira o ficheiro do metadata — as decorações/CodeLens do editor desaparecem da mesma maneira. */
   private keepFileChange(file: string): void {
-    file = this.changes.find(file)?.file ?? file
+    file = this.changes.find(file)?.file ?? this.metadataChangeFor(file)?.file ?? file
     this.changes.keep(file)
+    this.forgetMetadataFileChange(file)
     // Republicar mesmo sem mudança (T37): é o sinal para o webview limpar
     // a espera de um "Manter" do diff inline que não tirou nada da lista.
     this.postFileChanges()
@@ -2526,6 +2735,16 @@ export class ChatViewProvider
     file = this.changes.find(file)?.file ?? file
     const change = this.changes.get(file)
     if (!change || !this.changes.isVisible(file)) {
+      // Sem entrada visível no working set (T38, revisão: workspace sem
+      // git), o "Desfazer" pode vir do patch do metadata — com as mesmas
+      // guardas. Um ficheiro mantido no working set não volta por esta via.
+      if (!this.changes.find(file) && !this.changes.get(file)) {
+        const metadataChange = this.metadataChangeFor(file)
+        if (metadataChange) {
+          await this.undoMetadataFileChange(metadataChange)
+          return
+        }
+      }
       this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
       return
     }
@@ -2560,6 +2779,84 @@ export class ChatViewProvider
     }
     this.postFileChanges()
     if (done.refused) this.post({ type: "error", message: done.refused })
+  }
+
+  /**
+   * "Desfazer" do ficheiro inteiro quando ele só existe no metadata
+   * (T38, revisão — workspace sem git, sem entrada no working set): o
+   * "antes" reconstrói-se aplicando os patches do metadata ao contrário
+   * ao ficheiro actual (`resolveBefore`/`reverseApply`, que só devolve
+   * texto quando o patch bate exactamente), com as mesmas guardas do
+   * T20/T33/T37 — agente ocupado recusa, editor sujo recusa antes e
+   * depois do modal, escrita só com `workspace.fs`, nunca
+   * `session.revert`. Sem correspondência exacta, nada se escreve. Se a
+   * fotografia do `session.diff` chegar com o modal aberto, este caminho
+   * desiste sem escrever: a entrada passa a ser do working set e é por lá
+   * que o utilizador desfaz.
+   */
+  private async undoMetadataFileChange(initial: FileChange): Promise<void> {
+    const refuse = (message: string): void => {
+      this.post({ type: "error", message })
+      this.postFileChanges()
+    }
+    if (this.busy) {
+      refuse("O agente está ocupado. Espera que termine ou para-o primeiro.")
+      return
+    }
+    const target = this.resolveChangeUri(initial.file)
+    if (!target) return
+    if (this.hasDirtyTarget(target)) {
+      refuse(`Há alterações não guardadas em "${initial.file}": guarda o ficheiro primeiro.`)
+      return
+    }
+    if ((await this.resolveBefore(initial)) === undefined) {
+      refuse(`Não dá para desfazer "${initial.file}": o ficheiro mudou depois do agente.`)
+      return
+    }
+    const sid = this.sessionID
+    const action = undoActionFor(initial)
+    const confirmed = await vscode.window.showWarningMessage(
+      action === "delete-file"
+        ? `Apagar o ficheiro "${initial.file}" criado nesta sessão?`
+        : `Repor o conteúdo anterior de "${initial.file}"? O conteúdo atual pode perder-se.`,
+      { modal: true },
+      action === "delete-file" ? "Apagar" : "Desfazer",
+    )
+    if (!confirmed) {
+      this.postFileChanges()
+      return
+    }
+    if (this.sessionID !== sid) return
+    if (this.changes.find(initial.file) ?? this.changes.get(initial.file)) {
+      this.postFileChanges()
+      return
+    }
+    const fresh = this.metadataChangeFor(initial.file)
+    if (!fresh) return
+    if (this.hasDirtyTarget(target)) {
+      refuse(`Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.`)
+      return
+    }
+    const before = await this.resolveBefore(fresh)
+    if (before === undefined) {
+      refuse(`Não dá para desfazer "${fresh.file}": o ficheiro mudou depois do agente.`)
+      return
+    }
+    if (undoActionFor(fresh) === "delete-file") {
+      await vscode.workspace.fs.delete(target)
+    } else {
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(before))
+    }
+    this.beforeByKey.delete(fileChangeKey(fresh.file))
+    this.forgetMetadataFileChange(fresh.file)
+    this.fireBeforeChange(fresh.file)
+    this.output.appendLine(`[chat] alteração do metadata desfeita: ${fresh.file}`)
+    this.postFileChanges()
   }
 
   /**
@@ -2639,9 +2936,134 @@ export class ChatViewProvider
     }
     this.beforeByKey.delete(fileChangeKey(fresh.file))
     const listed = this.changes.forget(fresh.file) !== undefined
+    // O mesmo ficheiro pode existir só no metadata (T38, revisão): desfeita
+    // a alteração, as decorações dele não voltam por essa via.
+    this.forgetMetadataFileChange(fresh.file)
     this.fireBeforeChange(fresh.file)
     this.output.appendLine(`[chat] alteração desfeita: ${fresh.file}`)
     return { done: true, listed }
+  }
+
+  /**
+   * "Manter" de um bloco no editor (T38): resolve só esse bloco — as
+   * suas decorações e CodeLens desaparecem e os outros blocos do
+   * ficheiro ficam. Quando era o último bloco por resolver, o ficheiro
+   * inteiro sai da lista visível, como no "Manter" do T20. O bloco tem
+   * de existir na fotografia corrente do gestor (a mesma de onde saiu
+   * a CodeLens clicada); sem ela, nada muda.
+   */
+  private keepEditorHunk(file: string, hunkId: string): boolean {
+    // Sem entrada no working set (T38, revisão), o bloco pode ser só do
+    // metadata; um ficheiro mantido no working set não volta por esta via.
+    const working = this.changes.find(file) ?? this.changes.get(file)
+    const change = working ?? this.metadataChangeFor(file)
+    if (!change || (working && !this.changes.isVisible(working.file))) return false
+    const hunks = this.editorChanges.hunksForFile(change.file)
+    if (!hunks.some((h) => h.id === hunkId)) return false
+    this.editorChanges.markResolved(change.file, hunkId)
+    if (hunks.length <= 1) {
+      this.keepFileChange(change.file)
+    } else {
+      this.postFileChanges()
+    }
+    return true
+  }
+
+  /**
+   * "Desfazer" de um bloco no editor (T38): repõe só esse hunk —
+   * `reverseApplyEditorHunk` (um patch de um hunk só) contra o texto
+   * actual do disco — com as mesmas guardas do "Desfazer" do ficheiro
+   * (T20/T37): agente ocupado recusa, editor sujo recusa antes e
+   * depois da confirmação modal, escrita só com `workspace.fs`, nunca
+   * `session.revert`. Se o hunk já não bater no ficheiro actual,
+   * recusa sem escrever nada. Depois da escrita a entrada (do working
+   * set, ou só do metadata na revisão) passa a só os blocos que restam
+   * (`fileChangeWithoutEditorHunk`): o "Desfazer" do ficheiro continua a
+   * funcionar sobre o resto. Um
+   * bloco de criação que esvazia um ficheiro criado pela sessão apaga
+   * o ficheiro, como no "Desfazer" do T20.
+   */
+  private async undoEditorHunk(file: string, hunkId: string): Promise<boolean> {
+    const refuse = (message: string): false => {
+      this.post({ type: "error", message })
+      this.postFileChanges()
+      return false
+    }
+    // Sem entrada no working set (T38, revisão: workspace sem git), o
+    // hunk vem do patch do metadata e desfaz-se com as mesmas guardas.
+    // A fonte fica fixada já: os ids dos blocos são do patch dessa fonte.
+    const working = this.changes.find(file) ?? this.changes.get(file)
+    const change = working ?? this.metadataChangeFor(file)
+    if (!change || (working && !this.changes.isVisible(working.file))) {
+      return refuse("Alteração não encontrada nesta sessão.")
+    }
+    const fromWorkingSet = working !== undefined
+    if (this.busy) {
+      return refuse("O agente está ocupado. Espera que termine ou para-o primeiro.")
+    }
+    const target = this.resolveChangeUri(change.file)
+    if (!target) return false
+    if (this.hasDirtyTarget(target)) {
+      return refuse(`Há alterações não guardadas em "${change.file}": guarda o ficheiro primeiro.`)
+    }
+    const noLongerMatches = `Não dá para desfazer este bloco de "${change.file}": o bloco já não bate com o ficheiro atual.`
+    const snapshot = await this.fileSnapshot(target)
+    if (snapshot === undefined) {
+      return refuse(noLongerMatches)
+    }
+    if (!snapshot.exists) return refuse(noLongerMatches)
+    const present = editorHunksForChange(change, snapshot.text, {
+      excludeIds: this.editorChanges.resolvedIds(change.file),
+    })
+    if (!present.some((h) => h.id === hunkId)) return refuse(noLongerMatches)
+
+    const sid = this.sessionID
+    const confirmed = await vscode.window.showWarningMessage(
+      `Desfazer só este bloco de "${change.file}"? O resto das alterações fica como está.`,
+      { modal: true },
+      "Desfazer bloco",
+    )
+    if (!confirmed) return false
+
+    // A sessão, o ficheiro ou o buffer podem ter mudado com o modal
+    // aberto: repete-se tudo antes de escrever, como no T20/T33. A fonte
+    // é a mesma de antes do modal (os ids dos blocos são dela).
+    if (this.sessionID !== sid) return false
+    if (fromWorkingSet && !this.changes.isVisible(change.file)) return false
+    const fresh = fromWorkingSet
+      ? this.changes.get(change.file)
+      : this.metadataChangeFor(change.file)
+    if (!fresh) return false
+    if (this.hasDirtyTarget(target)) {
+      return refuse(`Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.`)
+    }
+    const freshSnapshot = await this.fileSnapshot(target)
+    if (!freshSnapshot?.exists) return refuse(noLongerMatches)
+    const reverted = reverseApplyEditorHunk(freshSnapshot.text, fresh, hunkId)
+    if (reverted === undefined) return refuse(noLongerMatches)
+
+    if (undoActionFor(fresh) === "delete-file" && reverted === "") {
+      await vscode.workspace.fs.delete(target)
+    } else {
+      try {
+        await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(target.fsPath)))
+      } catch {
+        // A pasta já existe (erro comum): a escrita a seguir é quem decide.
+      }
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(reverted))
+    }
+    if (fromWorkingSet) {
+      this.changes.update(fresh.file, fileChangeWithoutEditorHunk(fresh, hunkId))
+    } else {
+      // Só do metadata (T38, revisão): a entrada do editor passa a só os
+      // blocos que restam (ou sai de vez, sem resto nenhum).
+      this.replaceMetadataFileChange(fresh.file, fileChangeWithoutEditorHunk(fresh, hunkId))
+    }
+    this.beforeByKey.delete(fileChangeKey(fresh.file))
+    this.fireBeforeChange(fresh.file)
+    this.output.appendLine(`[chat] bloco desfeito: ${fresh.file} ${hunkId}`)
+    this.postFileChanges()
+    return true
   }
 
   /** "Manter tudo" (T37): tira todos os ficheiros visíveis da lista, sem tocar no disco. */
@@ -3125,6 +3547,9 @@ export class ChatViewProvider
         // fica à espera e é reenviada quando o `session.diff` chegar.
         const enriched = this.enrichToolPart(ev.part)
         this.rememberDiffBackfill(enriched)
+        // Editor sem git (T38, revisão): o diff do metadata guarda-se para
+        // as decorações mesmo sem entrada no working set.
+        this.rememberMetadataDiff(ev.part, enriched)
         this.post({ type: "partUpdate", part: enriched })
         // `step-finish` é o fim de uma resposta: actualiza tokens/custo (T15).
         if (ev.part.type === "step-finish") this.postUsage()

@@ -16,7 +16,7 @@
  * anteriores; as constantes de apresentação são as mesmas nos dois lados.
  */
 import type { UiFileDiff } from "../protocol"
-import { isCreatedFileChange, type FileChange } from "./diff.ts"
+import { isCreatedFileChange, parseUnifiedPatch, type FileChange } from "./diff.ts"
 
 /** Comprimento máximo do patch que atravessa para o webview (~20k chars). */
 export const INLINE_DIFF_PATCH_MAX = 20000
@@ -381,6 +381,43 @@ export function fileDiffFromFileChange(change: FileChange): UiFileDiff | undefin
       ? Math.floor(change.deletions)
       : countPatchLines(patch).deletions
   return { file: change.file, patch: truncatePatch(patch), additions, deletions, isNew: isCreatedFileChange(change) }
+}
+
+/**
+ * Inverso de `fileDiffFromFileChange` (T38, revisão): um `UiFileDiff` do
+ * metadata da tool (`state.metadata.filediff`/`diff`, já convertido pela
+ * bridge) como `FileChange` de forma patch — para as decorações/CodeLens
+ * do editor funcionarem também quando o working set não tem entrada do
+ * ficheiro (workspace sem git, onde o OpenCode não guarda snapshots e o
+ * `session.diff` vem vazio). O patch vai tal qual (já truncado pela
+ * bridge): se não for analisável ou já não bater no ficheiro actual, os
+ * hunks simplesmente não aparecem e o "Desfazer" recusa sem escrever —
+ * as mesmas guardas do T20. Sem caminho ou sem patch devolve `undefined`.
+ */
+export function fileChangeFromUiFileDiff(diff: UiFileDiff | undefined | null): FileChange | undefined {
+  if (!diff || typeof diff !== "object") return undefined
+  const file = typeof diff.file === "string" ? diff.file.trim() : ""
+  const patch = typeof diff.patch === "string" && diff.patch.trim() !== "" ? diff.patch : ""
+  if (!file || !patch || !parseUnifiedPatch(patch)) return undefined
+  const counted = countPatchLines(patch)
+  const additions =
+    typeof diff.additions === "number" && Number.isFinite(diff.additions) && diff.additions >= 0
+      ? Math.floor(diff.additions)
+      : counted.additions
+  const deletions =
+    typeof diff.deletions === "number" && Number.isFinite(diff.deletions) && diff.deletions >= 0
+      ? Math.floor(diff.deletions)
+      : counted.deletions
+  const isNew = diff.isNew === true || patchOldIsDevNull(patch)
+  return {
+    file,
+    before: "",
+    after: "",
+    patches: [patch],
+    ...(isNew ? { status: "added" } : {}),
+    additions,
+    deletions,
+  }
 }
 
 // ---------- apresentação: linhas do diff com contexto recolhido ----------

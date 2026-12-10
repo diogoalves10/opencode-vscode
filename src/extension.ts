@@ -90,6 +90,15 @@ export function activate(context: vscode.ExtensionContext): void {
         providedCodeActionKinds: [vscode.CodeActionKind.QuickFix, vscode.CodeActionKind.Refactor],
       },
     ),
+    // Alterações no editor (T38): as CodeLens (Manter/Desfazer/Ver diff
+    // por ficheiro e por bloco, comandos `opencodeChat.editor*`
+    // registados pelo gestor) e a navegação entre alterações, sem
+    // atalho por omissão no manifesto.
+    vscode.languages.registerCodeLensProvider({ scheme: "file" }, provider.editorChanges),
+    vscode.commands.registerCommand("opencodeChat.nextChange", () => provider.nextEditorChange()),
+    vscode.commands.registerCommand("opencodeChat.previousChange", () =>
+      provider.previousEditorChange(),
+    ),
     vscode.commands.registerCommand("opencodeChat.generateCommitMessage", () =>
       generateCommitMessageCommand(provider),
     ),

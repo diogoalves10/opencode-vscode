@@ -216,6 +216,119 @@ async function run() {
     );
   });
 
+  // 7) Alterações no editor (T38): um edit REAL do Ember ao README.md da
+  //    fixture tem de produzir decorações e CodeLens. A suite abre o
+  //    ficheiro, pede o edit pela mesma sessão, e depois pergunta ao
+  //    comando interno de teste (só no bundle de integração) pelas
+  //    faixas e CodeLens correntes, sondando até elas aparecerem (a
+  //    fotografia do session.diff pode chegar depois do texto). No fim
+  //    exercita a navegação (nextChange) e o "Manter" do topo, que tem
+  //    de fazer as decorações desaparecer.
+  await step("edit real do Ember produz decorações e CodeLens no editor (T38)", async () => {
+    if (!serverStarted) {
+      throw new Error("saltado: o passo do servidor falhou (sem servidor não há prompt)");
+    }
+    commands = await vscode.commands.getCommands();
+    for (const id of [
+      "opencodeChat._test.editorChanges",
+      "opencodeChat.nextChange",
+      "opencodeChat.previousChange",
+      "opencodeChat.editorKeepFile",
+    ]) {
+      assert.ok(commands.includes(id), `${id} não está registado`);
+    }
+    const folder = vscode.workspace.workspaceFolders[0];
+    const readme = vscode.Uri.joinPath(folder.uri, "README.md");
+    const doc = await vscode.workspace.openTextDocument(readme);
+    await vscode.window.showTextDocument(doc);
+    const snapshot = () =>
+      vscode.commands.executeCommand("opencodeChat._test.editorChanges", {
+        file: readme.fsPath,
+      });
+    const beforeEdit = await snapshot();
+    assert.ok(
+      Array.isArray(beforeEdit.hunks) && beforeEdit.hunks.length === 0,
+      `antes do edit já havia blocos: ${truncate(JSON.stringify(beforeEdit), 300)}`,
+    );
+    await vscode.commands.executeCommand("opencodeChat._test.sendPrompt", {
+      text:
+        'Usa a ferramenta edit para substituir exatamente o texto ' +
+        '"Fixture do teste e2e (T06)" por "Fixture do teste e2e (T38)" ' +
+        "no ficheiro README.md. Não respondas com explicação.",
+      modelID: PROMPT_MODEL,
+      agent: "build",
+    });
+    let snap = await snapshot();
+    const deadline = Date.now() + 90_000;
+    while (
+      Date.now() < deadline &&
+      !(
+        doc.getText().includes("Fixture do teste e2e (T38)") &&
+        snap.decorations?.added?.length > 0 &&
+        snap.codeLenses?.length >= 3
+      )
+    ) {
+      await sleep(2000);
+      snap = await snapshot();
+    }
+    assert.ok(
+      doc.getText().includes("Fixture do teste e2e (T38)"),
+      `o edit do Ember não chegou ao README.md: ${truncate(JSON.stringify(doc.getText()), 200)}`,
+    );
+    assert.ok(
+      Array.isArray(snap.hunks) && snap.hunks.length >= 1,
+      `sem blocos no editor depois do edit: ${truncate(JSON.stringify(snap), 500)}`,
+    );
+    assert.ok(
+      snap.decorations.added.length >= 1 &&
+        snap.decorations.added.every((r) => r.endLine > r.startLine && r.startLine >= 0),
+      `faixas adicionadas inválidas: ${truncate(JSON.stringify(snap.decorations), 300)}`,
+    );
+    const titles = snap.codeLenses.map((l) => l.title);
+    for (const title of ["Manter", "Desfazer", "Ver diff"]) {
+      assert.ok(titles.includes(title), `CodeLens "${title}" em falta: ${titles.join(", ")}`);
+    }
+    assert.ok(
+      snap.codeLenses.some((l) => l.line === 0 && !l.hunkId),
+      `sem CodeLens no topo do ficheiro: ${truncate(JSON.stringify(snap.codeLenses), 300)}`,
+    );
+    assert.ok(
+      snap.codeLenses.some((l) => typeof l.hunkId === "string" && l.hunkId !== ""),
+      `sem CodeLens por bloco: ${truncate(JSON.stringify(snap.codeLenses), 300)}`,
+    );
+    const blocksSeen = snap.hunks.length;
+    const addedSeen = snap.decorations.added.length;
+    // Navegação: nextChange pões o cursor na primeira linha do bloco.
+    const editorNow = await vscode.window.showTextDocument(doc);
+    editorNow.selection = new vscode.Selection(
+      new vscode.Position(0, 0),
+      new vscode.Position(0, 0),
+    );
+    await vscode.commands.executeCommand("opencodeChat.nextChange");
+    const firstLine = Math.min(
+      ...snap.hunks.map((h) => h.firstLine),
+    );
+    assert.equal(
+      vscode.window.activeTextEditor?.selection.active.line,
+      firstLine,
+      "nextChange não levou o cursor à alteração",
+    );
+    // Manter pelo topo: as decorações desaparecem.
+    await vscode.commands.executeCommand("opencodeChat.editorKeepFile", readme.toString());
+    snap = await snapshot();
+    const keepDeadline = Date.now() + 30_000;
+    while (Date.now() < keepDeadline && snap.hunks.length > 0) {
+      await sleep(1000);
+      snap = await snapshot();
+    }
+    assert.deepEqual(
+      snap.hunks,
+      [],
+      `decorações não desapareceram ao Manter: ${truncate(JSON.stringify(snap), 300)}`,
+    );
+    return `blocos=${blocksSeen}, faixas adicionadas=${addedSeen}, Manter limpa as decorações`;
+  });
+
   if (failures.length > 0) {
     throw new Error(
       `[integration] ${failures.length} passo(s) falharam:\n  - ${failures.join("\n  - ")}`,
