@@ -212,8 +212,36 @@ Itens de `harness/runs/T31.md` aceites pelo orquestrador. Rejeitado: 9 (Ctrl+I j
 - Versão `0.3.0`, README com secções de utilização (sessões, `/`, `@`, todos, modos de permissão com aviso da auto-aprovação em acceptEdits, checkpoints, fila, diffs, blocos de código, commit no SCM), definições e limitação de root único; CHANGELOG se existir.
 - `npm run package`; colar `npx vsce ls` no relatório (só `dist/`, `media/`, `package.json`, `README.md`, licença e afins).
 
+## Fase 5: Chat compacto e diffs ao estilo Copilot (pedido do utilizador, 2026-12-10)
+
+O objetivo é um chat informativo mas compacto, como o do Claude Code, e as alterações de ficheiros visíveis como no GitHub Copilot. Os workers são os do Ember e o orquestrador revê cada tarefa com render do webview (mock em Edge headless a 280/420/520 px) e o e2e real.
+
+### T36 Tools compactas ao estilo Claude Code
+- Cada tool passa a ser **uma linha** sem cartão: ponto de estado (cinzento pendente, acento a pulsar a correr, verde concluído, vermelho erro, só variáveis de tema) + verbo + argumento curto. Exemplos: `● Read README.md`, `● Bash New-Item -ItemType Directory …` (primeira linha do comando, mono, com ellipsis), `● Edit src/x.ts +3 −1`, `● Skill deep-research`, `● Grep "padrão" em src/`. Sem o badge de texto "concluído".
+- Abaixo da linha, só quando há resultado útil, um resumo recolhido de uma linha ao estilo `⎿ 12 linhas` / `⎿ erro: <primeira linha>`. Clique na linha (ou Enter) expande o input e o output completos; recolhido por omissão; acessível por teclado (`aria-expanded`).
+- Tools de leitura seguidas (`read`, `glob`, `grep`, `list`) agrupam-se numa linha: `● Leu 3 ficheiros, pesquisou 2 padrões`, expansível para as linhas individuais.
+- Tool `task`: uma linha `● Task <título> · <agente> · N tools · 12s` com spinner enquanto corre; expandida mostra as tools da filha como linhas indentadas `⎿`. O bloco "Subagente…/Estado/Tools usadas/ses_…" grande sai; o id da sessão fica só no `title` (tooltip).
+- Custo: deixa de haver linha `custo $0.0000 · in … · out … · cache …` por passo. Fica **uma** linha discreta no fim de cada turno do assistente com o total do turno (`in 28,6k · out 167 · $0,00`), e o detalhe por passo no `title`.
+- Lógica pura em `src/core/toolSummary.ts` (verbo e argumento curto por tool, agrupamento de leituras, formatação de tokens e duração) com testes; texto só por `textContent`.
+- **Aceite quando:** gates; testes novos; render do orquestrador com o mesmo cenário do print do utilizador (skill, bash, 3 tasks a correr) a ocupar menos de metade da altura atual; e2e base e `--subagents` passam.
+
+### T37 Diffs inline no chat ao estilo Copilot
+- **Primeiro, sonda o servidor real** (script em `test/e2e/`, pasta temporária fora do git, guarda T06c): que campos trazem as parts das tools `edit`, `write`, `patch`/`apply_patch` e `multiedit` em `state.metadata` (ex.: `diff`, `filediff {file, before, after, additions, deletions}`)? Regista no relatório o formato real antes de escrever código.
+- A bridge acrescenta à `UiPart` de tool um `diff?: UiFileDiff` (`file`, `patch` unificado truncado a ~20k chars, `additions`, `deletions`, `isNew`), vindo do metadata; sem metadata, cai para o `session.diff` do ficheiro (T20). Contrato em `src/bridgeTypes.ts`/`src/protocol.ts` primeiro.
+- No chat, a tool de edição mostra um **bloco de diff** compacto: cabeçalho com nome do ficheiro (link), `+N −M` e botões **Ver diff** (`vscode.diff`), **Manter** e **Desfazer** (a lógica do T20: `reverseApply`, `workspace.fs`, recusa com editor sujo, nunca `session.revert`); corpo com linhas `+`/`−` coloridas pelas variáveis `--vscode-diffEditor-insertedTextBackground`/`removedTextBackground`, números de linha, contexto longo recolhido (`… 14 linhas …`) e no máximo ~30 linhas visíveis com "Mostrar tudo". Recolhido para uma linha quando o utilizador já carregou em Manter ou Desfazer.
+- Por cima do compositor, uma barra recolhível ao estilo do "working set" do Copilot: `N ficheiros alterados +A −D` com **Manter tudo** / **Desfazer tudo** e a lista por ficheiro ao expandir; substitui o painel de alterações do T20 (sem duplicar).
+- Parsing e layout do diff (hunks, números de linha, recolha de contexto, truncagem) em `src/core/diff.ts`/`src/core/inlineDiff.ts` com testes.
+- **Aceite quando:** gates; testes novos; e2e `--diff` com o metadata real; render do orquestrador de um edit e de um ficheiro novo; git status igual depois do e2e.
+
+### T38 Alterações no editor ao estilo Copilot
+- Quando o agente altera um ficheiro aberto (ou que o utilizador abre depois), o editor mostra as linhas adicionadas/alteradas com fundo e marca na régua (`overviewRuler`), e as linhas removidas como marca na margem com o texto antigo no hover.
+- CodeLens no topo do ficheiro e por bloco alterado: **Manter** | **Desfazer** | **Ver diff**, com a mesma lógica do T37 (por bloco: `reverseApply` só desse hunk). Navegar entre alterações com `Alt+F5`/`Shift+Alt+F5` não; usa comandos próprios `opencodeChat.nextChange`/`previousChange` sem atalho por omissão.
+- As decorações desaparecem ao Manter/Desfazer, ao trocar de sessão ou quando o ficheiro é editado de forma a que o hunk já não bate certo.
+- Cálculo das faixas de linhas por hunk em `src/core/` com testes; a parte `vscode` fica fina.
+- **Aceite quando:** gates; testes novos; integração passa; o orquestrador confirma num VS Code de teste (via comando `_test` só no build de integração) que as decorações e as CodeLens aparecem depois de um edit real do Ember.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T37 → T38`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
