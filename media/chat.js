@@ -65,9 +65,17 @@
     queuePaused: false,
     // Ficheiros alterados pela sessão (T20): a lista vem da extensão
     // (`fileChanges`, do `session.diff`) e substitui a anterior; só caminho
-    // e contagens chegam aqui — os conteúdos ficam na extensão.
+    // e contagens chegam aqui — os conteúdos ficam na extensão. Barra do
+    // working set (T37): recolhida por omissão, expande para a lista.
     changes: [],
-    changesOpen: true,
+    changesOpen: false,
+    // Diff inline (T37): blocos já mantidos/desfeitos (recolhidos a uma
+    // linha, por id de part), cliques Manter/Desfazer à espera da
+    // confirmação da extensão (`fileChanges` sem o ficheiro) e blocos com
+    // todas as linhas mostradas.
+    diffResolved: new Map(),
+    diffPending: new Map(),
+    diffShowAll: new Set(),
     // Contexto implícito (T21): a sugestão do editor activo (ficheiro ou
     // selecção) vem da extensão (`implicitContext`, substitui a anterior,
     // `null` esconde); aqui só se pinta o chip esbatido e o clique pede a
@@ -445,8 +453,17 @@
     }
     let extra
     if (!isTask && EDIT_TOOL_NAMES.has(toolKeyOf(part.tool))) {
-      const counts = diffCountsFromOutputJs(part.output)
-      if (counts) extra = "+" + counts.additions + " −" + counts.deletions
+      // T37: as contagens do `diff` da part ganham às do output (que já
+      // não traz o patch); sem diff estruturado vale o output como antes.
+      const d = part.diff
+      const fromDiff =
+        d && typeof d.additions === "number" && typeof d.deletions === "number"
+          ? { additions: d.additions, deletions: d.deletions }
+          : undefined
+      const counts = fromDiff || diffCountsFromOutputJs(part.output)
+      if (counts && (counts.additions > 0 || counts.deletions > 0)) {
+        extra = "+" + counts.additions + " −" + counts.deletions
+      }
     }
     const label = [verb, argument, extra].filter((piece) => piece && piece !== "").join(" ")
     return { verb, argument, extra, label, mono: toolKeyOf(part.tool) === "bash", isTask, taskPieces }
@@ -1785,46 +1802,84 @@
       return
     }
     changesWrap.textContent = ""
-    const details = h("details", "changes-details")
-    details.open = S.changesOpen
-    details.addEventListener("toggle", () => {
-      S.changesOpen = details.open
-    })
-    details.append(
-      h("summary", "changes-head", "Alterações · " + items.length + (items.length === 1 ? " ficheiro" : " ficheiros")),
-    )
-    const ul = h("ul", "change-list")
+    let totalAdd = 0
+    let totalDel = 0
     for (const it of items) {
-      const add = typeof it.additions === "number" && it.additions > 0 ? Math.floor(it.additions) : 0
-      const del = typeof it.deletions === "number" && it.deletions > 0 ? Math.floor(it.deletions) : 0
-      const li = h("li", "change-item")
-      const stats = h("span", "change-stats")
-      stats.append(h("span", "change-add", "+" + add), h("span", "change-del", "-" + del))
-      const actions = h("span", "change-actions")
-      const viewBtn = h("button", "btn secondary change-action", "Ver diff")
-      viewBtn.type = "button"
-      viewBtn.title = "Ver o antes e o depois deste ficheiro"
-      viewBtn.addEventListener("click", () => post({ type: "viewFileDiff", file: it.file }))
-      const keepBtn = h("button", "btn secondary change-action", "Manter")
-      keepBtn.type = "button"
-      keepBtn.title = "Tirar da lista, sem desfazer a alteração"
-      keepBtn.addEventListener("click", () => post({ type: "keepFileChange", file: it.file }))
-      const undoBtn = h("button", "btn danger change-action", "Desfazer")
-      undoBtn.type = "button"
-      // Undo desactivado quando o patch já não bate no ficheiro actual (a
-      // extensão marca-o com `undoDisabled`): o título traz a explicação.
-      const undoConflicts = it.undoDisabled === true
-      undoBtn.title = undoConflicts
-        ? "o ficheiro mudou depois do agente"
-        : "Repor o conteúdo anterior deste ficheiro (pede confirmação)"
-      undoBtn.disabled = S.busy || undoConflicts
-      undoBtn.addEventListener("click", () => post({ type: "undoFileChange", file: it.file }))
-      actions.append(viewBtn, keepBtn, undoBtn)
-      li.append(stats, h("span", "change-file", it.file), actions)
-      ul.append(li)
+      totalAdd += typeof it.additions === "number" && it.additions > 0 ? Math.floor(it.additions) : 0
+      totalDel += typeof it.deletions === "number" && it.deletions > 0 ? Math.floor(it.deletions) : 0
     }
-    details.append(ul)
-    changesWrap.append(details)
+    // Barra do working set (T37, substitui o painel "Alterações" do T20):
+    // uma linha recolhível por cima do compositor com os totais e as
+    // acções sobre tudo; a lista por ficheiro só aparece ao expandir.
+    const bar = h("div", "working-set-bar")
+    const headRow = h("div", "working-set-head")
+    const toggle = h("button", "working-set-title")
+    toggle.type = "button"
+    toggle.setAttribute("aria-expanded", String(S.changesOpen))
+    toggle.title = S.changesOpen ? "Recolher a lista de alterações" : "Expandir a lista de alterações"
+    toggle.append(
+      h(
+        "span",
+        "working-set-label",
+        items.length + (items.length === 1 ? " ficheiro alterado" : " ficheiros alterados"),
+      ),
+    )
+    const totals = h("span", "change-stats working-set-totals")
+    totals.append(h("span", "change-add", "+" + totalAdd), h("span", "change-del", "−" + totalDel))
+    toggle.append(totals)
+    toggle.addEventListener("click", () => {
+      S.changesOpen = !S.changesOpen
+      renderChanges()
+    })
+    const keepAllBtn = h("button", "btn secondary working-set-action", "Manter tudo")
+    keepAllBtn.type = "button"
+    keepAllBtn.title = "Tirar todos os ficheiros da lista, sem desfazer nada"
+    keepAllBtn.addEventListener("click", () => post({ type: "keepAllFileChanges" }))
+    const undoAllBtn = h("button", "btn danger working-set-action", "Desfazer tudo")
+    undoAllBtn.type = "button"
+    undoAllBtn.title = "Repor o conteúdo anterior de todos os ficheiros (pede confirmação)"
+    undoAllBtn.disabled = S.busy
+    undoAllBtn.addEventListener("click", () => post({ type: "undoAllFileChanges" }))
+    const headActions = h("span", "working-set-actions")
+    headActions.append(keepAllBtn, undoAllBtn)
+    headRow.append(toggle, headActions)
+    bar.append(headRow)
+    if (S.changesOpen) {
+      const ul = h("ul", "change-list")
+      for (const it of items) {
+        const add = typeof it.additions === "number" && it.additions > 0 ? Math.floor(it.additions) : 0
+        const del = typeof it.deletions === "number" && it.deletions > 0 ? Math.floor(it.deletions) : 0
+        const li = h("li", "change-item")
+        const stats = h("span", "change-stats")
+        stats.append(h("span", "change-add", "+" + add), h("span", "change-del", "-" + del))
+        const actions = h("span", "change-actions")
+        const viewBtn = h("button", "btn secondary change-action", "Ver diff")
+        viewBtn.type = "button"
+        viewBtn.title = "Ver o antes e o depois deste ficheiro"
+        viewBtn.addEventListener("click", () => post({ type: "viewFileDiff", file: it.file }))
+        const keepBtn = h("button", "btn secondary change-action", "Manter")
+        keepBtn.type = "button"
+        keepBtn.title = "Tirar da lista, sem desfazer a alteração"
+        keepBtn.addEventListener("click", () => post({ type: "keepFileChange", file: it.file }))
+        const undoBtn = h("button", "btn danger change-action", "Desfazer")
+        undoBtn.type = "button"
+        // Undo desactivado quando o patch já não bate no ficheiro actual (a
+        // extensão marca-o com `undoDisabled`): o título traz a explicação.
+        const undoConflicts = it.undoDisabled === true
+        undoBtn.title = undoConflicts
+          ? "o ficheiro mudou depois do agente"
+          : "Repor o conteúdo anterior deste ficheiro (pede confirmação)"
+        undoBtn.disabled = S.busy || undoConflicts
+        undoBtn.addEventListener("click", () => post({ type: "undoFileChange", file: it.file }))
+        actions.append(viewBtn, keepBtn, undoBtn)
+        li.append(stats)
+        if (it.isNew === true) li.append(h("span", "inline-diff-new", "novo"))
+        li.append(h("span", "change-file", it.file), actions)
+        ul.append(li)
+      }
+      bar.append(ul)
+    }
+    changesWrap.append(bar)
     changesWrap.classList.remove("hidden")
   }
 
@@ -1958,6 +2013,233 @@
     return a
   }
 
+  // ---------- diff inline no chat (T37) ----------
+  // Cópia JS de `diffDisplayRows` em src/core/inlineDiff.ts (o webview é JS
+  // puro): preâmbulo `Index:`/`===` ignorado, hunks com números de linha
+  // antigo/novo e contexto longo recolhido em linhas `… N linhas …`.
+  const INLINE_DIFF_MAX_VISIBLE_ROWS = 30
+  const INLINE_DIFF_CONTEXT_KEEP = 3
+  function diffDisplayRowsJs(patch) {
+    if (typeof patch !== "string" || patch.trim() === "") return []
+    const raw = []
+    let hunk = -1
+    let inHunk = false
+    let oldNo = 0
+    let newNo = 0
+    let oldRemain = 0
+    let newRemain = 0
+    for (const line of patch.replace(/\r\n/g, "\n").split("\n")) {
+      const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)
+      if (m) {
+        hunk++
+        inHunk = true
+        oldNo = Number(m[1])
+        newNo = Number(m[3])
+        oldRemain = m[2] === undefined ? 1 : Number(m[2])
+        newRemain = m[4] === undefined ? 1 : Number(m[4])
+        continue
+      }
+      if (inHunk && oldRemain <= 0 && newRemain <= 0) inHunk = false
+      if (!inHunk || line.startsWith("\\")) continue
+      if (line.startsWith(" ")) {
+        raw.push({ kind: "context", text: line.slice(1), oldNo, newNo, hunk })
+        oldNo++
+        newNo++
+        oldRemain--
+        newRemain--
+      } else if (line.startsWith("+")) {
+        raw.push({ kind: "add", text: line.slice(1), newNo, hunk })
+        newNo++
+        newRemain--
+      } else if (line.startsWith("-")) {
+        raw.push({ kind: "delete", text: line.slice(1), oldNo, hunk })
+        oldNo++
+        oldRemain--
+      } else if (line === "") {
+        raw.push({ kind: "context", text: "", oldNo, newNo, hunk })
+        oldNo++
+        newNo++
+        oldRemain--
+        newRemain--
+      }
+    }
+    const out = []
+    const pushGap = (n) => out.push({ kind: "gap", text: "", gapCount: n })
+    const pushRow = (r) => {
+      const row = { kind: r.kind, text: r.text }
+      if (r.oldNo !== undefined) row.oldNo = r.oldNo
+      if (r.newNo !== undefined) row.newNo = r.newNo
+      out.push(row)
+    }
+    let i = 0
+    while (i < raw.length) {
+      let j = i
+      while (j < raw.length && raw[j].hunk === raw[i].hunk) j++
+      const rows = raw.slice(i, j)
+      i = j
+      const firstChange = rows.findIndex((r) => r.kind !== "context")
+      if (firstChange < 0) {
+        for (const r of rows.slice(0, INLINE_DIFF_CONTEXT_KEEP)) pushRow(r)
+        if (rows.length > INLINE_DIFF_CONTEXT_KEEP) pushGap(rows.length - INLINE_DIFF_CONTEXT_KEEP)
+        continue
+      }
+      let lastChange = rows.length - 1
+      while (rows[lastChange].kind === "context") lastChange--
+      const head = rows.slice(0, firstChange)
+      if (head.length > INLINE_DIFF_CONTEXT_KEEP) {
+        pushGap(head.length - INLINE_DIFF_CONTEXT_KEEP)
+        for (const r of head.slice(-INLINE_DIFF_CONTEXT_KEEP)) pushRow(r)
+      } else {
+        for (const r of head) pushRow(r)
+      }
+      let k = firstChange
+      while (k <= lastChange) {
+        if (rows[k].kind !== "context") {
+          pushRow(rows[k])
+          k++
+          continue
+        }
+        let t = k
+        while (t <= lastChange && rows[t].kind === "context") t++
+        const run = rows.slice(k, t)
+        const keep = INLINE_DIFF_CONTEXT_KEEP * 2
+        if (run.length > keep) {
+          for (const r of run.slice(0, INLINE_DIFF_CONTEXT_KEEP)) pushRow(r)
+          pushGap(run.length - keep)
+          for (const r of run.slice(-INLINE_DIFF_CONTEXT_KEEP)) pushRow(r)
+        } else {
+          for (const r of run) pushRow(r)
+        }
+        k = t
+      }
+      const tail = rows.slice(lastChange + 1)
+      if (tail.length > INLINE_DIFF_CONTEXT_KEEP) {
+        for (const r of tail.slice(0, INLINE_DIFF_CONTEXT_KEEP)) pushRow(r)
+        pushGap(tail.length - INLINE_DIFF_CONTEXT_KEEP)
+      } else {
+        for (const r of tail) pushRow(r)
+      }
+    }
+    return out
+  }
+  function normDiffPath(p) {
+    let s = typeof p === "string" ? p.trim().replace(/\\/g, "/") : ""
+    while (s.startsWith("./")) s = s.slice(2)
+    return s.toLowerCase()
+  }
+  function sameDiffFileJs(a, b) {
+    const x = normDiffPath(a)
+    const y = normDiffPath(b)
+    if (!x || !y) return false
+    return x === y || x.endsWith("/" + y) || y.endsWith("/" + x)
+  }
+  function changeForDiffFile(file) {
+    const items = Array.isArray(S.changes) ? S.changes : []
+    for (const it of items) {
+      if (it && typeof it.file === "string" && sameDiffFileJs(it.file, file)) return it
+    }
+    return undefined
+  }
+  function diffRowEl(row) {
+    if (row.kind === "gap") {
+      return h("div", "inline-diff-row gap", "… " + row.gapCount + (row.gapCount === 1 ? " linha" : " linhas") + " …")
+    }
+    const el = h("div", "inline-diff-row " + row.kind)
+    el.append(h("span", "inline-diff-no", row.oldNo !== undefined ? String(row.oldNo) : ""))
+    el.append(h("span", "inline-diff-no", row.newNo !== undefined ? String(row.newNo) : ""))
+    el.append(h("span", "inline-diff-sign", row.kind === "add" ? "+" : row.kind === "delete" ? "−" : ""))
+    el.append(h("span", "inline-diff-text", row.text))
+    return el
+  }
+  // O diff de uma part (T37), ou `undefined` quando não há patch para
+  // mostrar (sem `diff`, patch vazio ou tool em erro).
+  function diffOfPart(p) {
+    if (!p || p.status === "error") return undefined
+    const d = p.diff
+    return d && typeof d.patch === "string" && d.patch && typeof d.file === "string" && d.file ? d : undefined
+  }
+  // Ver diff/Manter/Desfazer do working set (a extensão decide tudo — ver
+  // `viewFileDiff`/`keepFileChange`/`undoFileChange`), para a própria
+  // linha da tool: o caminho clicável, as contagens e o `novo` já lá
+  // estão, por isso o bloco por baixo não repete cabeçalho nenhum.
+  // Depois de Manter/Desfazer bem-sucedidos fica só o rótulo
+  // `mantido`/`desfeito` neste sítio.
+  function buildDiffActions(entry, d) {
+    const p = entry.part
+    const actions = h("span", "inline-diff-actions")
+    const resolved = S.diffResolved.get(p.id)
+    if (resolved) {
+      actions.append(h("span", "inline-diff-resolved-label", resolved === "undone" ? "desfeito" : "mantido"))
+      return actions
+    }
+    const pending = S.diffPending.has(p.id)
+    const change = changeForDiffFile(d.file)
+    const known = !!change
+    const undoConflicts = !!change && change.undoDisabled === true
+    const notKnownTitle = "A alteração ainda não entrou na lista do working set"
+    const viewBtn = h("button", "btn secondary inline-diff-action", "Ver diff")
+    viewBtn.type = "button"
+    viewBtn.title = known ? "Ver o antes e o depois deste ficheiro" : notKnownTitle
+    viewBtn.disabled = pending || !known
+    viewBtn.addEventListener("click", () => post({ type: "viewFileDiff", file: d.file }))
+    const keepBtn = h("button", "btn secondary inline-diff-action", "Manter")
+    keepBtn.type = "button"
+    keepBtn.title = known ? "Tirar da lista, sem desfazer a alteração" : notKnownTitle
+    keepBtn.disabled = pending || !known
+    keepBtn.addEventListener("click", () => {
+      S.diffPending.set(p.id, "kept")
+      post({ type: "keepFileChange", file: d.file })
+      renderPart(entry)
+    })
+    const undoBtn = h("button", "btn danger inline-diff-action", "Desfazer")
+    undoBtn.type = "button"
+    undoBtn.title = !known
+      ? notKnownTitle
+      : undoConflicts
+        ? "o ficheiro mudou depois do agente"
+        : "Repor o conteúdo anterior deste ficheiro (pede confirmação)"
+    undoBtn.disabled = pending || !known || S.busy || undoConflicts
+    undoBtn.addEventListener("click", () => {
+      S.diffPending.set(p.id, "undone")
+      post({ type: "undoFileChange", file: d.file })
+      renderPart(entry)
+    })
+    actions.append(viewBtn, keepBtn, undoBtn)
+    return actions
+  }
+  // Corpo do diff por baixo da linha da tool (T37), sem cabeçalho: as
+  // linhas do patch, contexto longo recolhido e no máximo ~30 linhas
+  // visíveis. Depois de Manter/Desfazer bem-sucedidos não há corpo —
+  // fica só a linha da tool, com o rótulo `mantido`/`desfeito`.
+  function buildDiffBlock(entry) {
+    const p = entry.part
+    const d = diffOfPart(p)
+    if (!d || S.diffResolved.has(p.id)) return null
+    const box = h("div", "inline-diff")
+    const rows = diffDisplayRowsJs(d.patch)
+    const showAll = S.diffShowAll.has(p.id)
+    const visible = showAll ? rows : rows.slice(0, INLINE_DIFF_MAX_VISIBLE_ROWS)
+    const body = h("div", "inline-diff-body")
+    for (const row of visible) body.append(diffRowEl(row))
+    box.append(body)
+    if (rows.length > INLINE_DIFF_MAX_VISIBLE_ROWS) {
+      const hidden = rows.length - INLINE_DIFF_MAX_VISIBLE_ROWS
+      const more = h(
+        "button",
+        "btn secondary inline-diff-more",
+        showAll ? "Mostrar menos" : "Mostrar tudo (" + hidden + (hidden === 1 ? " linha)" : " linhas)"),
+      )
+      more.type = "button"
+      more.addEventListener("click", () => {
+        if (S.diffShowAll.has(p.id)) S.diffShowAll.delete(p.id)
+        else S.diffShowAll.add(p.id)
+        renderPart(entry)
+      })
+      box.append(more)
+    }
+    return box
+  }
+
   // ---------- tools compactas: linhas únicas (T36) ----------
   function toolDot(status) {
     const d = h("span", "tool-dot " + validToolStatus(status))
@@ -2008,6 +2290,31 @@
     btn.addEventListener("click", () => toggleToolExpanded(entry))
     return btn
   }
+  // Linha da tool com diff (T37), sem cabeçalho duplicado no bloco por
+  // baixo: o ponto e o verbo ficam no botão que expande/recolhe (o
+  // caminho é um botão à parte — abrir, não expandir), seguidos do
+  // caminho clicável, das contagens `+N −M` da linha compacta, do
+  // `novo` e dos botões do working set à direita; sem espaço, os
+  // botões passam para a linha de baixo desta mesma linha da tool.
+  function buildToolLineRow(entry, line, status, titleText, d) {
+    const expanded = S.toolExpanded.has(entry.part.id)
+    const toggle = h("button", "tool-line tool-line-toggle")
+    toggle.type = "button"
+    toggle.setAttribute("aria-expanded", String(expanded))
+    toggle.setAttribute(
+      "aria-label",
+      line.label + ". " + statusPt(status) + ". " + (expanded ? "Esconder detalhes" : "Mostrar detalhes"),
+    )
+    if (titleText) toggle.title = titleText
+    toggle.append(toolDot(status), h("span", "tool-verb", line.verb))
+    toggle.addEventListener("click", () => toggleToolExpanded(entry))
+    const row = h("div", "tool-line-row")
+    row.append(toggle, fileLink(d.file))
+    if (line.extra) row.append(h("span", "tool-extra", line.extra))
+    if (d.isNew === true) row.append(h("span", "inline-diff-new", "novo"))
+    row.append(buildDiffActions(entry, d))
+    return row
+  }
   function toolExpandedContent(entry, line) {
     const p = entry.part
     const box = h("div", "tool-expanded")
@@ -2055,7 +2362,16 @@
     el.textContent = ""
     const status = isTaskToolName(p.tool) ? composerTaskStatus(p) : validToolStatus(p.status)
     const line = toolLineData(p, toolDurationMs(p.id))
-    el.append(buildToolLineButton(entry, line, status, toolLineTitleText(p, line)))
+    const titleText = toolLineTitleText(p, line)
+    // Diff inline (T37): caminho, contagens, `novo` e botões vivem na
+    // própria linha da tool; o bloco logo por baixo é só o corpo.
+    const d = diffOfPart(p)
+    if (d) el.append(buildToolLineRow(entry, line, status, titleText, d))
+    else el.append(buildToolLineButton(entry, line, status, titleText))
+    if (d) {
+      const diffBlock = buildDiffBlock(entry)
+      if (diffBlock) el.append(diffBlock)
+    }
     const summary = toolResultSummary(p)
     if (summary) el.append(h("div", "tool-summary", summary))
     if (S.toolExpanded.has(p.id)) el.append(toolExpandedContent(entry, line))
@@ -2562,10 +2878,40 @@
         S.todos = Array.isArray(m.todos) ? m.todos : []
         renderTodos()
         break
-      case "fileChanges":
-        S.changes = Array.isArray(m.files) ? m.files : []
+      case "fileChanges": {
+        const prevChanges = Array.isArray(S.changes) ? S.changes : []
+        const nextChanges = Array.isArray(m.files) ? m.files : []
+        S.changes = nextChanges
+        // Diff inline (T37): um bloco cujo ficheiro saiu da lista (Manter/
+        // Desfazer, do bloco ou da barra) recolhe-se a uma linha; um
+        // clique pendente cujo ficheiro continua na lista foi recusado
+        // pela extensão — limpa a espera e repõe os botões. Um bloco
+        // recém-chegado à lista re-renderiza para activar os botões.
+        const inList = (list, file) =>
+          list.some((it) => it && typeof it.file === "string" && sameDiffFileJs(it.file, file))
+        const staleEntries = []
+        for (const entry of S.parts.values()) {
+          const part = entry && entry.part
+          if (!part || part.type !== "tool" || !part.diff || typeof part.diff.file !== "string") continue
+          if (S.diffResolved.has(part.id)) continue
+          const pendingKind = S.diffPending.get(part.id)
+          const still = inList(nextChanges, part.diff.file)
+          const was = inList(prevChanges, part.diff.file)
+          if (!still && was) {
+            S.diffResolved.set(part.id, pendingKind === "undone" ? "undone" : "kept")
+            S.diffPending.delete(part.id)
+            staleEntries.push(entry)
+          } else if (pendingKind && still) {
+            S.diffPending.delete(part.id)
+            staleEntries.push(entry)
+          } else if (!pendingKind && !was && still) {
+            staleEntries.push(entry)
+          }
+        }
         renderChanges()
+        for (const entry of staleEntries) renderPart(entry)
         break
+      }
       case "toolsList":
         renderToolsList(m.list)
         break

@@ -29,6 +29,8 @@ export interface ToolLikePart {
     agent?: unknown
     tools?: readonly ToolLikePart[]
   } | null
+  /** Diff inline estruturado (T37), quando a bridge o traz. */
+  diff?: { additions?: unknown; deletions?: unknown } | null
 }
 
 /** Linha completa de uma tool, já desenhada em verbo/argumento/extra. */
@@ -351,8 +353,17 @@ export function toolLine(part: ToolLikePart, options: ToolLineOptions = {}): Too
   const argument = isTask ? taskArgument(part, parseToolInput(part.input), options.durationMs) : toolArgument(part)
   let extra: string | undefined
   if (!isTask && EDIT_TOOLS.has(normalizedToolKey(part.tool))) {
-    const counts = diffCountsFromOutput(part.output)
-    if (counts) extra = "+" + counts.additions + " −" + counts.deletions
+    // T37: as contagens do `diff` estruturado ganham às do output; sem
+    // diff, vale o output como antes. Sem alterações não há extra.
+    const d = part.diff
+    const fromDiff =
+      d && typeof d.additions === "number" && typeof d.deletions === "number"
+        ? { additions: d.additions, deletions: d.deletions }
+        : undefined
+    const counts = fromDiff ?? diffCountsFromOutput(part.output)
+    if (counts && (counts.additions > 0 || counts.deletions > 0)) {
+      extra = "+" + counts.additions + " −" + counts.deletions
+    }
   }
   const label = [verb, argument, extra].filter((piece) => piece && piece !== "").join(" ")
   const line: ToolLine = { verb, argument, label, mono: normalizedToolKey(part.tool) === "bash", isTask }

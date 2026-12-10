@@ -7,6 +7,7 @@
  */
 import type { Part, Permission } from "@opencode-ai/sdk"
 import type { PermissionRequest, UiPart } from "../protocol"
+import { toolFileDiff } from "./inlineDiff.ts"
 
 const INPUT_MAX = 2000
 const OUTPUT_MAX = 4000
@@ -25,6 +26,11 @@ export function toUiPart(part: Part, delta?: string): UiPart | "delta" | undefin
       const st = part.state
       const output = st.status === "completed" ? st.output : st.status === "error" ? st.error : undefined
       const title = st.status === "completed" || st.status === "running" ? st.title : undefined
+      // Diff inline (T37): o `state.metadata` das tools de edição traz o
+      // `filediff`/`diff` real do servidor 1.19.6 (confirmado pela sonda
+      // em `test/e2e/inline-diff-probe.mjs`); sem metadata útil fica de
+      // fora e o controlador cai para o `session.diff` do ficheiro (T20).
+      const diff = toolFileDiff(part.tool, (st as { metadata?: unknown }).metadata, st.input)
       return {
         ...base,
         type: "tool",
@@ -33,6 +39,7 @@ export function toUiPart(part: Part, delta?: string): UiPart | "delta" | undefin
         title,
         input: truncate(safeJson(st.input), INPUT_MAX),
         output: output === undefined ? undefined : truncate(output, OUTPUT_MAX),
+        ...(diff ? { diff } : {}),
       }
     }
     case "patch":

@@ -468,11 +468,38 @@ export function toFileChanges(raw: unknown): FileChange[] {
  * Versão para o webview: caminho e contagens, sem conteúdos nem patches.
  * `undoDisabled` só aparece quando é `true` — a extensão marca-o quando o
  * patch já não bate no ficheiro actual ("o ficheiro mudou depois do agente").
+ * `isNew` (T37) só aparece quando a sessão criou o ficheiro.
  */
 export function toUiFileChange(change: FileChange, undoDisabled = false): UiFileChange {
   const ui: UiFileChange = { file: change.file, additions: change.additions, deletions: change.deletions }
   if (undoDisabled) ui.undoDisabled = true
+  if (isCreatedFileChange(change)) ui.isNew = true
   return ui
+}
+
+/**
+ * Procura uma alteração pelo caminho que outra fonte conhece (T37: o
+ * `file` absoluto do metadata de uma tool, ou um caminho relativizado na
+ * vista): exacta pela chave normalizada, depois sem distinguir caixa e,
+ * por fim, sufixo único com fronteira de `/` nos dois sentidos (absoluto
+ * contra relativo e vice-versa). Ambíguo ou sem correspondência devolve
+ * `undefined` — nunca escolhe um ficheiro à sorte para Manter/Desfazer.
+ */
+export function findFileChange(changes: readonly FileChange[], file: string): FileChange | undefined {
+  const target = fileChangeKey(typeof file === "string" ? file : "")
+  if (!target) return undefined
+  for (const change of changes) {
+    if (fileChangeKey(change.file) === target) return change
+  }
+  const lower = target.toLowerCase()
+  const byLower = changes.filter((c) => fileChangeKey(c.file).toLowerCase() === lower)
+  if (byLower.length === 1) return byLower[0]
+  if (byLower.length > 1) return undefined
+  const suffix = changes.filter((c) => {
+    const key = fileChangeKey(c.file).toLowerCase()
+    return lower.endsWith("/" + key) || key.endsWith("/" + lower)
+  })
+  return suffix.length === 1 ? suffix[0] : undefined
 }
 
 /** Lista para o webview, pela ordem do servidor. */
@@ -586,6 +613,16 @@ export class WorkingSet {
       if (k.toLowerCase() === lower) return change
     }
     return undefined
+  }
+
+  /**
+   * Como `get`, mas tolerante a absoluto/relativo e a sufixo único
+   * (`findFileChange`): é a procura dos botões do diff inline (T37), cujo
+   * `file` pode vir absoluto do metadata da tool enquanto a lista traz o
+   * caminho relativo do `session.diff` (ou ao contrário).
+   */
+  find(file: string): FileChange | undefined {
+    return findFileChange([...this.byKey.values()], file)
   }
 
   /** A alteração está visível na lista (não foi mantida nem desfeita)? */

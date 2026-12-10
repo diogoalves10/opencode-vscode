@@ -76,7 +76,9 @@ export type BridgeEvent =
    * Fotografia completa dos ficheiros alterados pela sessão (T20), já
    * convertida — com `before`/`after` ou com os patches do servidor, ver
    * `getDiff`. Substitui a anterior no working set; o webview só recebe
-   * caminho e contagens.
+   * caminho e contagens (a barra do T37). É também a reserva do diff
+   * inline (T37): as parts de edição sem diff no metadata são completadas
+   * a partir desta lista pelo controlador da vista.
    */
   | { kind: "diff"; sessionID: string; files: FileChange[] }
   /**

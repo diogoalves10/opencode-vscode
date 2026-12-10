@@ -60,7 +60,13 @@
  *      da fixture para o README editado e `""` para o criado, a conversão e
  *      o `WorkingSet` de `src/core/diff.ts`, e simula o "Desfazer" da
  *      extensão (repor o antes reconstruído / apagar o criado) — nunca
- *      `session.revert`;
+ *      `session.revert`. Desde a T37 valida ainda os diffs inline por
+ *      tool: as parts `edit`/`write` concluídas do histórico, convertidas
+ *      com o `toUiPart` da extensão, têm de trazer `UiFileDiff` do
+ *      `state.metadata` real (edit: `filediff`/`diff`; write de ficheiro
+ *      novo: síntese do núcleo), com patch unificado analisável e
+ *      contagens a bater com as linhas do patch (basta ≥1 part dessas;
+ *      o prompt nomeia as ferramentas para o modelo as usar);
  *   7. commit (T25) — gera a mensagem de commit a partir de um diff pequeno
  *      em stage (uma linha acrescentada ao `README.md`, `git add`), como a
  *      extensão: `pickCommitDiff` + `buildCommitPrompt` de
@@ -150,6 +156,7 @@ import {
   undoActionFor,
   WorkingSet,
 } from "../../src/core/diff.ts"
+import { countPatchLines, isEditTool } from "../../src/core/inlineDiff.ts"
 import {
   assistantTextFromHistory,
   buildCommitPrompt,
@@ -187,7 +194,7 @@ const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
 const ACCEPT_EDITS_PROMPT = "Cria o ficheiro a.txt com o texto x e depois corre o comando: echo ok"
 const DIFF_PROMPT =
-  "Cria o ficheiro diff-novo.txt com o texto linha-nova e acrescenta a linha linha-editada ao fim do ficheiro README.md. Não alteres mais nada."
+  "Usa a ferramenta write para criar o ficheiro diff-novo.txt com o texto linha-nova e a ferramenta edit para acrescentar a linha linha-editada ao fim do ficheiro README.md. Não uses bash nem outras ferramentas para estas alterações. Não alteres mais nada."
 const SUBAGENTS_PROMPT =
   "Usa obrigatoriamente a ferramenta task para delegar num subagente (subagent_type general) a tarefa de ler o ficheiro README.md da pasta atual com a ferramenta read e dizer o título que lá está escrito. Não cries nenhum ficheiro."
 const BINARY = process.env.OPENCODE_BIN || "opencode"
@@ -1424,6 +1431,42 @@ async function runScenario(scenario) {
           }
         }
         log(`diff: summary.diffs do histórico com ${rawSummaries.length} entrada(s)`)
+        // T37: diffs inline por tool — as parts edit/write concluídas do
+        // histórico, convertidas com o `toUiPart` da extensão, têm de
+        // trazer `UiFileDiff` do `state.metadata` real (edit: `filediff`/
+        // `diff`; write de ficheiro novo: síntese do núcleo) com patch
+        // analisável e contagens a bater com as linhas do patch.
+        const inlineDiffs = []
+        if (!msgsRes.error && msgsRes.data) {
+          for (const m of msgsRes.data) {
+            if (m.info?.role !== "assistant") continue
+            for (const p of m.parts ?? []) {
+              if (p.type !== "tool" || p.state?.status !== "completed" || !isEditTool(p.tool)) continue
+              const ui = toUiPart(p)
+              const d = ui && typeof ui === "object" && ui.type === "tool" ? ui.diff : undefined
+              const counted = d ? countPatchLines(d.patch) : undefined
+              inlineDiffs.push({
+                tool: p.tool,
+                partId: p.id,
+                file: d?.file ?? null,
+                additions: d?.additions ?? null,
+                deletions: d?.deletions ?? null,
+                isNew: d?.isNew ?? null,
+                hasDiff: !!d,
+                patchParses: d ? parseUnifiedPatch(d.patch) !== undefined : false,
+                countsMatch:
+                  d && counted ? counted.additions === d.additions && counted.deletions === d.deletions : false,
+              })
+            }
+          }
+        }
+        const inlineDesc =
+          inlineDiffs
+            .map((x) => `${x.tool} ${x.file ?? "?"} +${x.additions}/-${x.deletions} parses=${x.patchParses} counts=${x.countsMatch} isNew=${x.isNew}`)
+            .join("; ") || "(nenhuma)"
+        log(
+          `diff-inline (T37): ${inlineDiffs.length} part(s) edit/write concluída(s); com UiFileDiff do metadata: ${inlineDiffs.filter((x) => x.hasDiff).length}; ${inlineDesc}`,
+        )
         let files = toFileChanges(rawEndpoint)
         let diffSource = "endpoint session.diff sem messageID"
         if (files.length === 0) {
@@ -1493,6 +1536,7 @@ async function runScenario(scenario) {
             endpointComMsg: rawWithMsg.length,
             summaries: rawSummaries.length,
           },
+          inlineDiffs,
           ui,
           files: files.map((f) => ({
             file: f.file,
@@ -1723,6 +1767,27 @@ async function runScenario(scenario) {
       if (!diffResults.undoDeletedNovo) {
         problems.push("diff: apagar o diff-novo.txt criado (Desfazer simulado) não o removeu do disco")
       }
+      // T37: pelo menos uma part edit/write concluída com UiFileDiff do
+      // metadata real; todos os diffs trazidos têm de analisar e bater
+      // nas contagens do patch.
+      const inline = diffResults.inlineDiffs ?? []
+      if (inline.length === 0) {
+        problems.push("diff-inline (T37): nenhuma part edit/write concluída no histórico da sessão")
+      } else if (!inline.some((x) => x.hasDiff)) {
+        problems.push("diff-inline (T37): nenhuma part edit/write concluída traz UiFileDiff do state.metadata")
+      }
+      for (const x of inline) {
+        if (x.hasDiff && !x.patchParses) {
+          problems.push(
+            `diff-inline (T37): o patch da part ${x.tool} ${x.file} não é um patch unificado analisável`,
+          )
+        }
+        if (x.hasDiff && !x.countsMatch) {
+          problems.push(
+            `diff-inline (T37): as contagens da part ${x.tool} ${x.file} (+${x.additions}/-${x.deletions}) não batem com as linhas do patch`,
+          )
+        }
+      }
     }
   }
   if (scenario.commit) {
@@ -1826,6 +1891,9 @@ async function runScenario(scenario) {
     )
     log(
       `diff: WorkingSet lista ${r.ui?.length} ficheiro(s) (${(r.ui ?? []).map((f) => `${f.file} +${f.additions}/-${f.deletions}`).join(", ")}); "Desfazer" simulado repôs o README da fixture: ${r.undoRestoredReadme}, apagou o criado: ${r.undoDeletedNovo}`,
+    )
+    log(
+      `diff-inline (T37): ${(r.inlineDiffs ?? []).filter((x) => x.hasDiff).length} de ${(r.inlineDiffs ?? []).length} part(s) edit/write com UiFileDiff do metadata; patch analisável e contagens certas em todas as que o trazem: ${(r.inlineDiffs ?? []).every((x) => !x.hasDiff || (x.patchParses && x.countsMatch))}`,
     )
   } else if (scenario.commit) {
     const r = commitResults ?? {}

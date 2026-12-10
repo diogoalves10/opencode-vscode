@@ -112,6 +112,90 @@ test("toUiPart: tool pendente/correr sem output; correr mantém o título", () =
   assert.deepEqual([r.output, r.title], [undefined, "A ler…"])
 })
 
+test("toUiPart (T37): edit concluída traz UiFileDiff do state.metadata real", () => {
+  const abs = "C:\\proj\\existente.txt"
+  const patch = [
+    `Index: ${abs}`,
+    "===================================================================",
+    `--- ${abs}`,
+    `+++ ${abs}`,
+    "@@ -1,3 +1,3 @@",
+    " um",
+    "-dois",
+    "+DOIS",
+    " tres",
+    "",
+  ].join("\n")
+  const part: Part = {
+    ...base,
+    type: "tool",
+    callID: "c1",
+    tool: "edit",
+    state: {
+      status: "completed",
+      input: { filePath: abs, oldString: "dois", newString: "DOIS" },
+      output: "Edit applied successfully.",
+      title: "existente.txt",
+      metadata: {
+        diagnostics: {},
+        diff: patch,
+        filediff: { file: abs, patch, additions: 1, deletions: 1 },
+        truncated: false,
+      },
+      time: { start: 0, end: 1 },
+    },
+  }
+  const ui = toolUi(toUiPart(part))
+  assert.deepEqual(ui.diff, { file: abs, patch, additions: 1, deletions: 1, isNew: false })
+})
+
+test("toUiPart (T37): write de ficheiro novo sintetiza diff isNew a partir do input", () => {
+  const part: Part = {
+    ...base,
+    type: "tool",
+    callID: "c1",
+    tool: "write",
+    state: {
+      status: "completed",
+      input: { filePath: "novo.txt", content: "ola\n" },
+      output: "Wrote file successfully.",
+      title: "novo.txt",
+      metadata: { diagnostics: {}, filepath: "novo.txt", exists: false, truncated: false },
+      time: { start: 0, end: 1 },
+    },
+  }
+  const ui = toolUi(toUiPart(part))
+  assert.equal(ui.diff?.isNew, true)
+  assert.deepEqual([ui.diff?.additions, ui.diff?.deletions], [1, 0])
+  assert.ok(ui.diff?.patch.startsWith("--- /dev/null\n"))
+})
+
+test("toUiPart (T37): tools sem edição e estados sem metadata não ganham diff", () => {
+  const read: Part = {
+    ...base,
+    type: "tool",
+    callID: "c1",
+    tool: "read",
+    state: {
+      status: "completed",
+      input: { filePath: "a.txt" },
+      output: "x",
+      title: "a.txt",
+      metadata: { filediff: { file: "a.txt", patch: "--- a\n+++ a\n@@ -1,1 +1,1 @@\n-x\n+y\n" } },
+      time: { start: 0, end: 1 },
+    },
+  }
+  assert.equal("diff" in toolUi(toUiPart(read)), false)
+  const pending: Part = {
+    ...base,
+    type: "tool",
+    callID: "c1",
+    tool: "edit",
+    state: { status: "pending", input: { filePath: "a.txt" }, raw: "" },
+  }
+  assert.equal("diff" in toolUi(toUiPart(pending)), false)
+})
+
 test("toUiPart: trunca input (2000) e output (4000) com reticências", () => {
   const part: Part = {
     ...base,

@@ -169,6 +169,38 @@ pre.err { color: var(--vscode-errorForeground); }
   color: var(--vscode-descriptionForeground); font-size: 0.85em;
 }
 .tool-child-empty { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 2px; }
+/* diff inline (T37): caminho/contagens/botões na linha da tool (sem cabeçalho
+   duplicado); bloco por baixo só com o corpo, linhas +/- com os fundos do diffEditor */
+.tool-line-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.tool-line-row .tool-line { width: auto; flex: none; padding: 1px 0; }
+.tool-line-row .file-link {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tool-line-row .inline-diff-action { padding: 1px 8px; }
+.inline-diff { margin: 2px 0 4px 16px; border-left: 2px solid var(--vscode-panel-border); padding-left: 8px; }
+.inline-diff-new { color: var(--vscode-textLink-foreground, var(--vscode-focusBorder)); font-size: 0.85em; }
+.inline-diff-resolved-label { color: var(--vscode-descriptionForeground); font-size: 0.85em; font-style: italic; }
+.inline-diff-actions { margin-left: auto; display: flex; gap: 4px; flex: none; }
+.inline-diff-action { font-size: 0.9em; padding: 1px 8px; }
+.inline-diff-body {
+  margin-top: 2px; font-family: var(--vscode-editor-font-family, monospace); font-size: 0.85em;
+  overflow-x: auto;
+}
+.inline-diff-row { display: flex; white-space: pre; line-height: 1.35; }
+.inline-diff-row.add {
+  background: var(--vscode-diffEditor-insertedLineBackground, var(--vscode-diffEditor-insertedTextBackground, rgba(155, 185, 85, 0.2)));
+}
+.inline-diff-row.delete {
+  background: var(--vscode-diffEditor-removedLineBackground, var(--vscode-diffEditor-removedTextBackground, rgba(255, 0, 0, 0.2)));
+}
+.inline-diff-no {
+  flex: none; width: 3.2em; text-align: right; padding-right: 0.8em;
+  color: var(--vscode-descriptionForeground); user-select: none;
+}
+.inline-diff-sign { flex: none; width: 1em; user-select: none; }
+.inline-diff-row.gap { color: var(--vscode-descriptionForeground); font-style: italic; padding-left: 6.8em; }
+.inline-diff-more { margin-top: 2px; font-size: 0.9em; padding: 1px 8px; }
 /* ferramentas do /tools (T39): bloco colapsável, linhas como as tools de T36 */
 .tools-list-block { display: flex; flex-direction: column; gap: 2px; font-size: 0.93em; }
 .tools-head { font-weight: 600; }
@@ -341,14 +373,22 @@ pre.err { color: var(--vscode-errorForeground); }
 }
 .queue-remove:hover { color: var(--vscode-foreground); }
 
-/* alterações da sessão (T20, acima do input) */
+/* barra do working set (T37, substitui o painel "Alterações" do T20; acima do input) */
 .changes {
   flex: none; max-height: 200px; overflow-y: auto;
   border-top: 1px solid var(--vscode-panel-border);
   padding: 4px 8px 6px; background: var(--vscode-editor-background);
   font-size: 0.93em;
 }
-.changes-head { cursor: pointer; color: var(--vscode-descriptionForeground); padding: 2px 0; }
+.working-set-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.working-set-title {
+  display: flex; align-items: baseline; gap: 8px; min-width: 0;
+  background: none; border: 0; padding: 2px 0; cursor: pointer;
+  text-align: left; color: inherit; font: inherit;
+}
+.working-set-title:hover { background: var(--vscode-list-hoverBackground, transparent); }
+.working-set-actions { margin-left: auto; display: flex; gap: 4px; flex: none; }
+.working-set-action { font-size: 0.9em; padding: 1px 8px; }
 .change-list { margin: 2px 0 0; padding-left: 0; list-style: none; }
 .change-item { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; }
 .change-stats { flex: none; font-family: var(--vscode-editor-font-family, monospace); font-size: 0.85em; }

@@ -72,6 +72,26 @@ export interface UiSubagent {
   tools: UiToolSummary[]
 }
 
+/**
+ * Diff de um ficheiro alterado por uma tool de edição (T37), pronto a
+ * desenhar inline no chat: o patch unificado truncado a ~20k chars (o
+ * parsing/apresentação em hunks é de `src/core/inlineDiff.ts`), as
+ * contagens `+`/`-` e se o ficheiro nasceu nesta sessão/turno. Vem do
+ * `state.metadata` da tool (`filediff`/`diff`, forma confirmada no servidor
+ * real 1.19.6 — ver `harness/runs/T37.md`); sem metadata, a extensão cai
+ * para o `session.diff` do ficheiro (T20). `file` é relativizado pela
+ * extensão contra o working set/workspace antes de chegar ao webview.
+ */
+export interface UiFileDiff {
+  file: string
+  /** Patch unificado truncado a ~20k chars. */
+  patch: string
+  additions: number
+  deletions: number
+  /** `true` quando o ficheiro foi criado pela alteração (`--- /dev/null`). */
+  isNew: boolean
+}
+
 /** Vista simplificada de uma part do OpenCode, pronta a desenhar. */
 export type UiPart =
   | { id: string; messageID: string; type: "text"; text: string }
@@ -93,6 +113,14 @@ export type UiPart =
        * como um `partUpdate` novo da mesma part.
        */
       subagent?: UiSubagent
+      /**
+       * Diff inline da alteração quando a tool edita ficheiros
+       * (`edit`/`write`/`patch`/`apply_patch`/`multiedit`, T37): a extensão
+       * tira-o do `state.metadata` da tool e, sem metadata, do
+       * `session.diff` do ficheiro. Omitido nas restantes tools e enquanto
+       * a alteração não é conhecida.
+       */
+      diff?: UiFileDiff
     }
   | { id: string; messageID: string; type: "patch"; files: string[] }
   | {
@@ -248,6 +276,11 @@ export interface UiFileChange {
    * com essa explicação. Omitido nos restantes casos.
    */
   undoDisabled?: boolean
+  /**
+   * `true` quando a sessão criou o ficheiro (T37): a barra do working set
+   * marca-o como novo. Omitido nos restantes casos.
+   */
+  isNew?: boolean
 }
 
 export interface PermissionRequest {
@@ -338,6 +371,20 @@ export type FromWebview =
    * no ficheiro, a extensão não escreve nada. Confirma com `fileChanges`.
    */
   | { type: "undoFileChange"; file: string }
+  /**
+   * Botão "Manter tudo" da barra do working set (T37): tira todos os
+   * ficheiros visíveis da lista sem tocar no disco; a extensão confirma
+   * com `fileChanges`.
+   */
+  | { type: "keepAllFileChanges" }
+  /**
+   * Botão "Desfazer tudo" da barra do working set (T37): repõe o conteúdo
+   * de antes de todos os ficheiros visíveis, com uma só confirmação modal
+   * e as mesmas guardas do `undoFileChange` ficheiro a ficheiro
+   * (`reverseApply`, `workspace.fs`, recusa com editor sujo, nunca
+   * `session.revert`); os que falharem ficam listados na mensagem de erro.
+   */
+  | { type: "undoAllFileChanges" }
   /** `path` pode trazer `@`, `#L10-20` ou `:42`; `startLine`/`endLine` (1-based) são a forma explícita dessas linhas. */
   | { type: "openFile"; path: string; startLine?: number; endLine?: number }
   /**
@@ -448,9 +495,10 @@ export type ToWebview =
   | { type: "todos"; todos: UiTodo[] }
   /**
    * Lista completa de ficheiros alterados pela sessão activa (T20, secção
-   * "Alterações"); substitui a anterior, vazia esconde a secção. Vem do
-   * evento `session.diff`, do endpoint `session.diff` ao ressincronizar, e
-   * das acções "Manter"/"Desfazer" já aplicadas pela extensão.
+   * "Alterações"; T37: barra do working set por cima do compositor);
+   * substitui a anterior, vazia esconde a barra. Vem do evento
+   * `session.diff`, do endpoint `session.diff` ao ressincronizar, e das
+   * acções "Manter"/"Desfazer" (uma a uma ou todas) já aplicadas.
    */
   | { type: "fileChanges"; files: UiFileChange[] }
   /**

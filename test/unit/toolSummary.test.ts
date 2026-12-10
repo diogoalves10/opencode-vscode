@@ -106,6 +106,33 @@ test("toolLineLabel edit: ficheiro com +N −M só quando o output traz um diff"
   )
 })
 
+test("toolLineLabel edit (T37): as contagens estruturadas do diff ganham ao output", () => {
+  const outputComDiff = [
+    "--- a/src/x.ts",
+    "+++ b/src/x.ts",
+    "@@ -1,5 +1,5 @@",
+    "+a",
+    "+b",
+    "+c",
+    "+d",
+    "+e",
+    "-w",
+    "-x",
+    "-y",
+    "-z",
+    "-v",
+  ].join("\n")
+  const line = toolLine(
+    tool({
+      tool: "edit",
+      input: JSON.stringify({ filePath: "src/x.ts" }),
+      output: outputComDiff,
+      diff: { additions: 1, deletions: 3 },
+    }),
+  )
+  assert.equal(line.label, "Edit src/x.ts +1 −3")
+})
+
 test("toolLineLabel skill/grep/glob/list: argumento de cada uma", () => {
   assert.equal(toolLineLabel(tool({ tool: "skill", input: JSON.stringify({ name: "deep-research" }) })), "Skill deep-research")
   assert.equal(

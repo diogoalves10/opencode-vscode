@@ -24,6 +24,7 @@ import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
 import { ImplicitContextTracker } from "./core/implicitContext"
 import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
+import { fileDiffFromFileChange, isEditTool, relativeDisplayPath } from "./core/inlineDiff"
 import { fileChangeKey, restoreBefore, toUiFileChange, undoActionFor, WorkingSet, type FileChange } from "./core/diff"
 import { safeExternalUrl } from "./core/links"
 import { parseModelID, resolveModelOptions } from "./core/model"
@@ -77,6 +78,28 @@ const ACTIVE_SESSION_KEY = "opencodeChat.activeSessionID"
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+/**
+ * Caminho candidato de uma tool de edição (T37), para casar a part com a
+ * alteração do working set quando ela não traz diff: o `filePath` do
+ * input (JSON truncado pela bridge, mas o caminho vem no início) ou, na
+ * falta dele, o título da tool (o basename que o servidor põe, ex.:
+ * `"existente.txt"` — o `find` do working set só casa sufixo único).
+ */
+function toolFileHint(part: Extract<UiPart, { type: "tool" }>): string | undefined {
+  if (typeof part.input === "string" && part.input.trim() !== "") {
+    try {
+      const rec = JSON.parse(part.input) as Record<string, unknown>
+      for (const key of ["filePath", "filepath", "path", "file", "filename"]) {
+        const v = rec[key]
+        if (typeof v === "string" && v.trim() !== "") return v.trim()
+      }
+    } catch {
+      // Input truncado/ilegível: cai para o título.
+    }
+  }
+  return typeof part.title === "string" && part.title.trim() !== "" ? part.title.trim() : undefined
 }
 
 function sleep(ms: number): Promise<void> {
@@ -181,6 +204,13 @@ export class ChatViewProvider
    * mudar de sessão (`setSessionID`).
    */
   private readonly changes = new WorkingSet()
+  /**
+   * Parts de tools de edição mostradas sem diff (T37): ficam aqui até uma
+   * fotografia do `session.diff` trazer o ficheiro, altura em que voltam a
+   * ser enviadas já com o `UiFileDiff` da reserva. Por id de part, só as
+   * que ainda não têm diff; cai com a sessão (`setSessionID`).
+   */
+  private readonly diffBackfill = new Map<string, UiPart>()
   /**
    * Conteúdo de antes já reconstruído por ficheiro (chave de `fileChangeKey`):
    * o texto quando o patch bate no ficheiro actual, `undefined` quando já
@@ -974,6 +1004,10 @@ export class ChatViewProvider
         return this.keepFileChange(msg.file)
       case "undoFileChange":
         return this.undoFileChange(msg.file)
+      case "keepAllFileChanges":
+        return this.keepAllFileChanges()
+      case "undoAllFileChanges":
+        return this.undoAllFileChanges()
       case "openFile":
         return this.openFile(msg.path, msg.startLine, msg.endLine)
       case "openExternal":
@@ -1313,7 +1347,11 @@ export class ChatViewProvider
           if (h.modelID) this.usageModelID = h.modelID
           for (const part of h.parts) {
             this.usage.addPart(part)
-            this.post({ type: "partUpdate", part })
+            // Diff inline (T37): completa o diff pela reserva do working
+            // set quando o metadata não o traz.
+            const enriched = this.enrichToolPart(part)
+            this.rememberDiffBackfill(enriched)
+            this.post({ type: "partUpdate", part: enriched })
           }
         }
       }
@@ -1423,6 +1461,7 @@ export class ChatViewProvider
       const files = await bridge.getDiff(sid)
       if (this.bridge !== bridge || this.sessionID !== sid) return
       this.changes.replace(sid, files)
+      this.backfillPartDiffs()
       for (const f of files) this.fireBeforeChange(f.file)
       // Reconstrói os "antes" contra o disco e publica a lista já com os
       // "Desfazer" desactivados onde o patch já não bate (T20).
@@ -1439,6 +1478,54 @@ export class ChatViewProvider
   /** Volta a enviar ao webview a lista visível de alterações da sessão activa (T20). */
   private postFileChanges(): void {
     this.post({ type: "fileChanges", files: this.uiChanges() })
+  }
+
+  /**
+   * Diff inline de uma part de tool de edição (T37), pronto para o webview:
+   * com diff do metadata, o `file` é canonizado para a entrada do working
+   * set quando ela casa (absoluto do servidor → relativo do `session.diff`)
+   * ou relativizado contra as pastas do workspace; sem diff, cai para a
+   * alteração do working set desse ficheiro (`fileDiffFromFileChange`),
+   * quando ela já é conhecida.
+   */
+  private enrichToolPart(part: UiPart): UiPart {
+    if (part.type !== "tool") return part
+    if (part.diff) {
+      const matched = this.changes.find(part.diff.file)
+      const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)
+      const file = matched
+        ? matched.file
+        : relativeDisplayPath(part.diff.file, folders, process.platform === "win32")
+      return file === part.diff.file ? part : { ...part, diff: { ...part.diff, file } }
+    }
+    if (!isEditTool(part.tool)) return part
+    const hint = toolFileHint(part)
+    const change = hint ? this.changes.find(hint) : undefined
+    if (!change) return part
+    const diff = fileDiffFromFileChange(change)
+    return diff ? { ...part, diff } : part
+  }
+
+  /** Guarda (ou limpa) a espera de reserva do diff inline desta part (T37). */
+  private rememberDiffBackfill(part: UiPart): void {
+    if (part.type !== "tool") return
+    if (!part.diff && isEditTool(part.tool)) this.diffBackfill.set(part.id, part)
+    else if (part.diff) this.diffBackfill.delete(part.id)
+  }
+
+  /**
+   * Reenvia, já com diff, as parts de edição que foram mostradas sem ele
+   * e cujo ficheiro entrou no working set entretanto (T37): corre depois
+   * de cada fotografia nova do `session.diff`.
+   */
+  private backfillPartDiffs(): void {
+    for (const [id, part] of [...this.diffBackfill]) {
+      const enriched = this.enrichToolPart(part)
+      if (enriched.type === "tool" && enriched.diff) {
+        this.diffBackfill.delete(id)
+        this.post({ type: "partUpdate", part: enriched })
+      }
+    }
   }
 
   /**
@@ -1660,6 +1747,7 @@ export class ChatViewProvider
       // As alterações eram da sessão anterior (T20): caem com ela; a nova
       // lista chega pelo evento `session.diff` ou pelo resync (`resyncChanges`).
       this.changes.setSession(sid)
+      this.diffBackfill.clear()
       this.beforeByKey.clear()
       this.postFileChanges()
       this.autoReplied.clear()
@@ -2356,7 +2444,9 @@ export class ChatViewProvider
    * desse ficheiro fica desactivado na lista.
    */
   private async viewFileDiff(file: string): Promise<void> {
-    const change = this.changes.get(file)
+    // T37: o caminho pode vir absoluto do metadata do diff inline (ou do
+    // working set da barra); `find` casa as duas formas.
+    const change = this.changes.find(file) ?? this.changes.get(file)
     if (!change) {
       this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
       return
@@ -2393,9 +2483,13 @@ export class ChatViewProvider
     await vscode.commands.executeCommand("vscode.diff", this.beforeUriFor(change.file), target, label)
   }
 
-  /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. */
+  /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. O caminho pode vir absoluto do diff inline (T37): canoniza-se antes. */
   private keepFileChange(file: string): void {
-    if (this.changes.keep(file)) this.postFileChanges()
+    file = this.changes.find(file)?.file ?? file
+    this.changes.keep(file)
+    // Republicar mesmo sem mudança (T37): é o sinal para o webview limpar
+    // a espera de um "Manter" do diff inline que não tirou nada da lista.
+    this.postFileChanges()
   }
 
   /** Há alterações não guardadas no editor para este ficheiro? (guarda partilhada do "Desfazer"/"Aplicar", T33). */
@@ -2418,8 +2512,18 @@ export class ChatViewProvider
    * escrever no disco com o buffer por guardar faria um guardar posterior
    * repor o conteúdo errado. Com o agente ocupado recusa à partida, pelas
    * mesmas razões.
+   *
+   * O caminho pode vir absoluto do metadata do diff inline (T37):
+   * canoniza-se primeiro para a entrada do working set (`changes.find`),
+   * com casamento tolerante absoluto/relativo. A preparação e a escrita
+   * vivem em `prepareUndo`/`performUndo`, partilhadas com o "Desfazer
+   * tudo" da barra do working set (T37), que confirma uma vez e depois
+   * aplica as mesmas guardas ficheiro a ficheiro.
    */
   private async undoFileChange(file: string): Promise<void> {
+    // T37: o caminho pode vir absoluto do metadata do diff inline;
+    // canoniza para a entrada do working set antes de qualquer guarda.
+    file = this.changes.find(file)?.file ?? file
     const change = this.changes.get(file)
     if (!change || !this.changes.isVisible(file)) {
       this.post({ type: "error", message: "Alteração não encontrada nesta sessão." })
@@ -2429,24 +2533,10 @@ export class ChatViewProvider
       this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
       return
     }
-    const target = this.resolveChangeUri(change.file)
-    if (!target) return
-    // Antes do modal (T33): com o buffer sujo, repor no disco faria um
-    // guardar posterior escrever por cima com o conteúdo do editor.
-    if (this.hasDirtyTarget(target)) {
-      this.post({
-        type: "error",
-        message: `Há alterações não guardadas em "${change.file}": guarda o ficheiro primeiro.`,
-      })
-      return
-    }
-    const before = await this.resolveBefore(change)
-    if (before === undefined) {
+    const prepared = await this.prepareUndo(change, true)
+    if (!("target" in prepared)) {
       this.postFileChanges()
-      this.post({
-        type: "error",
-        message: `Não dá para desfazer "${change.file}": o ficheiro mudou depois do agente.`,
-      })
+      if (prepared.refused) this.post({ type: "error", message: prepared.refused })
       return
     }
     const action = undoActionFor(change)
@@ -2458,29 +2548,82 @@ export class ChatViewProvider
       { modal: true },
       action === "delete-file" ? "Apagar" : "Desfazer",
     )
-    if (!confirmed) return
+    if (!confirmed) {
+      // Republicar (T37): limpa no webview a espera do botão do diff inline.
+      this.postFileChanges()
+      return
+    }
+    const done = await this.performUndo(change, prepared.target, sid)
+    if ("done" in done) {
+      this.postFileChanges()
+      return
+    }
+    this.postFileChanges()
+    if (done.refused) this.post({ type: "error", message: done.refused })
+  }
+
+  /**
+   * Primeira metade do "Desfazer" (T20/T37): resolve o alvo, recusa com o
+   * editor sujo (antes do modal, T33) e só devolve o alvo quando o
+   * conteúdo de antes se consegue reconstruir contra o disco. Com
+   * `announcePathError`, um caminho fora do projeto já vai anunciado ao
+   * chat (`resolveChangeUri`) e a recusa vem sem mensagem; sem ele, a
+   * recusa traz a frase para quem chama a juntar às outras (o "Desfazer
+   * tudo"resume tudo numa mensagem só).
+   */
+  private async prepareUndo(
+    change: FileChange,
+    announcePathError: boolean,
+  ): Promise<{ target: vscode.Uri } | { refused?: string; refreshList?: boolean }> {
+    const target = this.resolveChangeUri(change.file, announcePathError)
+    if (!target) {
+      return announcePathError
+        ? { refreshList: false }
+        : { refused: `Não dá para desfazer "${change.file}": caminho fora do projeto.` }
+    }
+    if (this.hasDirtyTarget(target)) {
+      return { refused: `Há alterações não guardadas em "${change.file}": guarda o ficheiro primeiro.` }
+    }
+    const before = await this.resolveBefore(change)
+    if (before === undefined) {
+      return {
+        refused: `Não dá para desfazer "${change.file}": o ficheiro mudou depois do agente.`,
+        refreshList: true,
+      }
+    }
+    return { target }
+  }
+
+  /**
+   * Segunda metade do "Desfazer" (T20/T37), depois da confirmação:
+   * repete as guardas todas (sessão, visibilidade, editor sujo outra vez,
+   * patch contra o disco outra vez) e só então escreve com
+   * `vscode.workspace.fs`. Não publica mensagens: devolve o desfecho para
+   * quem chama anunciar (o "Desfazer" de um ficheiro publica já; o
+   * "Desfazer tudo" junta as recusas). `listed` diz se a entrada saiu da
+   * lista visível (para o chamador republicar `fileChanges`).
+   */
+  private async performUndo(
+    change: FileChange,
+    target: vscode.Uri,
+    sid: string | undefined,
+  ): Promise<{ done: true; listed: boolean } | { refused?: string; refreshList?: boolean; aborted?: boolean }> {
     // A sessão pode ter mudado (ou o ficheiro pode ter mudado) com o modal
     // aberto: nesse caso nada se escreve.
-    if (this.sessionID !== sid || !this.changes.isVisible(file)) return
-    const fresh = this.changes.get(file)
-    if (!fresh) return
+    if (this.sessionID !== sid || !this.changes.isVisible(change.file)) return { aborted: true }
+    const fresh = this.changes.get(change.file)
+    if (!fresh) return { aborted: true }
     // Depois do modal (T33): o documento pode ter ficado sujo com a
     // confirmação aberta — nesse caso também nada se escreve.
     if (this.hasDirtyTarget(target)) {
-      this.post({
-        type: "error",
-        message: `Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.`,
-      })
-      return
+      return { refused: `Há alterações não guardadas em "${fresh.file}": guarda o ficheiro primeiro.` }
     }
     const freshBefore = await this.resolveBefore(fresh)
     if (freshBefore === undefined) {
-      this.postFileChanges()
-      this.post({
-        type: "error",
-        message: `Não dá para desfazer "${fresh.file}": o ficheiro mudou depois do agente.`,
-      })
-      return
+      return {
+        refused: `Não dá para desfazer "${fresh.file}": o ficheiro mudou depois do agente.`,
+        refreshList: true,
+      }
     }
     if (undoActionFor(fresh) === "delete-file") {
       await vscode.workspace.fs.delete(target)
@@ -2495,9 +2638,68 @@ export class ChatViewProvider
       await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(freshBefore))
     }
     this.beforeByKey.delete(fileChangeKey(fresh.file))
-    if (this.changes.forget(file)) this.postFileChanges()
+    const listed = this.changes.forget(fresh.file) !== undefined
     this.fireBeforeChange(fresh.file)
     this.output.appendLine(`[chat] alteração desfeita: ${fresh.file}`)
+    return { done: true, listed }
+  }
+
+  /** "Manter tudo" (T37): tira todos os ficheiros visíveis da lista, sem tocar no disco. */
+  private keepAllFileChanges(): void {
+    let changed = false
+    for (const change of this.changes.visible()) {
+      if (this.changes.keep(change.file)) changed = true
+    }
+    if (changed) this.postFileChanges()
+  }
+
+  /**
+   * "Desfazer tudo" (T37): uma só confirmação modal para todos os
+   * ficheiros visíveis do working set e, depois, as mesmas guardas do
+   * "Desfazer" de um ficheiro aplicadas um a um (`prepareUndo`/
+   * `performUndo`: editor sujo antes e depois, patch contra o disco,
+   * `workspace.fs`, nunca `session.revert`). Os que não derem ficam com
+   * a frase de recusa juntada numa mensagem só; a lista republica-se no
+   * fim se a sessão ainda for a mesma.
+   */
+  private async undoAllFileChanges(): Promise<void> {
+    const visible = this.changes.visible()
+    if (visible.length === 0) return
+    if (this.busy) {
+      this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+      return
+    }
+    const sid = this.sessionID
+    const confirmed = await vscode.window.showWarningMessage(
+      `Desfazer todas as ${visible.length} alterações? Os ficheiros voltam ao conteúdo anterior (os criados nesta sessão são apagados) e o conteúdo atual pode perder-se.`,
+      { modal: true },
+      "Desfazer tudo",
+    )
+    if (!confirmed) return
+    const refusals: string[] = []
+    let undone = 0
+    for (const entry of visible) {
+      if (this.sessionID !== sid) break
+      if (!this.changes.isVisible(entry.file)) continue
+      const current = this.changes.get(entry.file) ?? entry
+      const prepared = await this.prepareUndo(current, false)
+      if (!("target" in prepared)) {
+        if (prepared.refused) refusals.push(prepared.refused)
+        continue
+      }
+      const done = await this.performUndo(current, prepared.target, sid)
+      if ("done" in done) undone++
+      else if (done.refused) refusals.push(done.refused)
+      if ("aborted" in done && done.aborted) break
+    }
+    this.output.appendLine(`[chat] desfazer tudo: ${undone} de ${visible.length} alteração(ões) desfeita(s)`)
+    if (this.sessionID === sid) this.postFileChanges()
+    if (refusals.length > 0) {
+      this.post({
+        type: "error",
+        message: `Não deu para desfazer tudo (${undone} de ${visible.length}). ${refusals.join(" ")}`,
+      })
+    }
   }
 
   // ---------- Blocos de código (T24) ----------
@@ -2916,12 +3118,18 @@ export class ChatViewProvider
         if (!association) return
         return this.post({ type: "userMessageID", tempID: association.tempID, messageID: association.messageID })
       }
-      case "part":
+      case "part": {
         this.usage.addPart(ev.part)
-        this.post({ type: "partUpdate", part: ev.part })
+        // Diff inline (T37): completa o diff pela reserva do working set
+        // quando o metadata não o traz; sem reserva conhecida, a part
+        // fica à espera e é reenviada quando o `session.diff` chegar.
+        const enriched = this.enrichToolPart(ev.part)
+        this.rememberDiffBackfill(enriched)
+        this.post({ type: "partUpdate", part: enriched })
         // `step-finish` é o fim de uma resposta: actualiza tokens/custo (T15).
         if (ev.part.type === "step-finish") this.postUsage()
         return
+      }
       case "delta":
         return this.post({
           type: "partDelta",
@@ -2949,6 +3157,9 @@ export class ChatViewProvider
         // contra o disco (o refresh republica a lista com os conflitos).
         this.changes.replace(ev.sessionID, ev.files)
         this.postFileChanges()
+        // Diff inline (T37): as parts de edição já mostradas sem diff
+        // ganham-no agora da reserva do working set.
+        this.backfillPartDiffs()
         for (const f of ev.files) this.fireBeforeChange(f.file)
         void this.refreshResolvedBefores(ev.sessionID)
         // Fim da volta inline (T22): esta fotografia pode ser a que faltava

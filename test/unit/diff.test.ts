@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   fileChangeKey,
+  findFileChange,
   isCreatedFileChange,
   mergeFileChanges,
   parseUnifiedPatch,
@@ -181,6 +182,39 @@ test("toUiFileChange(s): o webview recebe só caminho e contagens, sem before/af
     deletions: 1,
     undoDisabled: true,
   })
+})
+
+test("toUiFileChange (T37): ficheiro criado leva isNew; editado não leva a chave", () => {
+  const criado = change({ before: "", after: "x\n", additions: 1, deletions: 0 })
+  assert.deepEqual(toUiFileChange(criado), { file: "src/a.ts", additions: 1, deletions: 0, isNew: true })
+  assert.equal("isNew" in toUiFileChange(change()), false)
+})
+
+// ---------- findFileChange (T37) ----------
+
+test("findFileChange: exacto, case-insensitive e sufixo único nos dois sentidos", () => {
+  const list = [change({ file: "src/a.ts" }), change({ file: "C:/proj/src/b.ts" })]
+  assert.equal(findFileChange(list, "src/a.ts")?.file, "src/a.ts")
+  assert.equal(findFileChange(list, "SRC/A.TS")?.file, "src/a.ts")
+  assert.equal(findFileChange(list, "src/b.ts")?.file, "C:/proj/src/b.ts")
+  assert.equal(findFileChange(list, "C:\\proj\\src\\b.ts")?.file, "C:/proj/src/b.ts")
+  assert.equal(findFileChange(list, "outro/x.ts"), undefined)
+})
+
+test("findFileChange: sufixo ambíguo ou sem fronteira de pasta não casa", () => {
+  const list = [change({ file: "a/src/x.ts" }), change({ file: "b/src/x.ts" })]
+  assert.equal(findFileChange(list, "src/x.ts"), undefined)
+  assert.equal(findFileChange([change({ file: "dir/a.ts" })], "a.ts")?.file, "dir/a.ts")
+  assert.equal(findFileChange([change({ file: "dir/xa.ts" })], "a.ts"), undefined)
+})
+
+test("WorkingSet.find (T37): resolve absoluto<->relativo e não adivinha ambíguos", () => {
+  const ws = new WorkingSet()
+  ws.setSession("s1")
+  ws.replace("s1", [change({ file: "C:/proj/src/a.ts" }), change({ file: "src/b.ts" })])
+  assert.equal(ws.find("src/a.ts")?.file, "C:/proj/src/a.ts")
+  assert.equal(ws.find("C:\\proj\\src\\b.ts")?.file, "src/b.ts")
+  assert.equal(ws.find("zzz.ts"), undefined)
 })
 
 // ---------- undoActionFor ----------
@@ -428,7 +462,8 @@ test("WorkingSet: replace guarda a fotografia e lista para o webview sem conteú
   const ui = ws.replace("ses_1", [change(), change({ file: "novo.txt", before: "", deletions: 0 })])
   assert.deepEqual(ui, [
     { file: "src/a.ts", additions: 2, deletions: 1 },
-    { file: "novo.txt", additions: 2, deletions: 0 },
+    // before vazio sem deleções: ficheiro criado nesta sessão (T37: isNew).
+    { file: "novo.txt", additions: 2, deletions: 0, isNew: true },
   ])
   assert.deepEqual(ws.list(), ui)
   assert.equal(ws.get("src/a.ts")?.before, "antes\n")
@@ -487,7 +522,8 @@ test("WorkingSet: na forma patch, um patch novo do mesmo ficheiro volta à lista
   ws.replace("ses_1", [p1])
   ws.keep("f.txt")
   assert.deepEqual(ws.replace("ses_1", [p1]), [])
-  assert.deepEqual(ws.replace("ses_1", [p2]), [{ file: "f.txt", additions: 2, deletions: 1 }])
+  // O CREATE_PATCH (/dev/null) faz do ficheiro um criado nesta sessão: isNew (T37).
+  assert.deepEqual(ws.replace("ses_1", [p2]), [{ file: "f.txt", additions: 2, deletions: 1, isNew: true }])
 })
 
 test("WorkingSet: mantido cujo ficheiro sai da fotografia é esquecido", () => {
