@@ -15,11 +15,11 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 - As edições e os comandos `bash` seguem a configuração de permissões do OpenCode em `opencode.jsonc` (`permission`): por omissão o OpenCode permite tudo, por isso sem essa configuração não aparece pedido de aprovação; quando uma chave está em `ask`, o pedido aparece no chat e podes permitir uma vez, permitir sempre ou rejeitar (ver `/tools` e "Modos de permissão" abaixo).
 - **Subagentes** (tool `task`): os pedidos de permissão deles aparecem na conversa que os lançou, com a linha `Subagente: <título>`, e a resposta vai para a sessão do subagente. Os subagentes herdam as permissões da conversa: o modo atual aplica-se a eles, e um **Permitir sempre** dado na conversa (ou num subagente dela) aprova sem perguntar os pedidos dos subagentes com o mesmo tipo e padrões equivalentes (ex.: a mesma pasta fora do workspace).
 - O seletor de modelo usa o formato `provider/modelo`:
-  - `gateway/...`: passa pelo proxy `llm-gateway`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
+  - `gateway/...`: passa pelo proxy `model-proxy`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
   - `opencode-go/...`: vai direto ao OpenCode Go, sem proxy.
   - A lista de modelos vem dos providers configurados no OpenCode; `opencodeChat.models` só filtra e ordena (modelos da lista que não existirem nos providers ficam de fora e são registados no canal de saída). Sem essa definição, aparecem todos os modelos dos providers.
   - A barra de estado mostra o estado do servidor e o modelo ativo; um clique foca o chat.
-- O provider `gateway` está definido em `~/.config/opencode/opencode.jsonc`. A key é lida de `llm-gateway\.gateway-key`.
+- O provider `gateway` está definido em `~/.config/opencode/opencode.jsonc`. A key é lida de `model-proxy\.gateway-key`.
 - O agente predefinido é o de `opencodeChat.defaultAgent` (`build` por omissão, que edita ficheiros); entrar no modo **Plan** põe o agente `plan` (só planeia) e sair dele volta ao `build` — ver "Modos de permissão" abaixo.
 
 ## Utilização
@@ -187,7 +187,7 @@ npm install
 npm run typecheck
 npm run build
 npm test             # testes unitários (node:test)
-npm run test:e2e     # e2e com o OpenCode real (precisa do proxy llm-gateway a correr)
+npm run test:e2e     # e2e com o OpenCode real (precisa do proxy model-proxy a correr)
 npm run package      # gera opencode-chat-<versão>.vsix (vsce já vem das devDependencies)
 code --install-extension .\opencode-chat-<versão>.vsix --force
 ```

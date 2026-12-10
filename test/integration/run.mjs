@@ -41,7 +41,7 @@
  * assistente e que um edit real do Ember ao README.md da fixture
  * produz decorações e CodeLens no editor, lidas pelo comando interno
  * `opencodeChat._test.editorChanges` (T38). Por isso precisa do proxy
- * `llm-gateway` a correr e do `opencode` no PATH, como o e2e.
+ * `model-proxy` a correr e do `opencode` no PATH, como o e2e.
  *
  * Não faz parte de `npm test` (descarrega um VS Code e gasta pedidos):
  * corre com `npm run test:integration`. Sai com 0 se passar e 1 se
