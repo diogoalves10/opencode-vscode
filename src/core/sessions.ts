@@ -127,3 +127,42 @@ export function sessionListItems(
     return entry
   })
 }
+
+/** Número de sessões guardadas por omissão (`opencodeChat.maxSessions`). */
+export const DEFAULT_MAX_SESSIONS = 5
+
+/**
+ * Limite de sessões a partir da definição: inteiro >= 0; 0 desliga o limite
+ * (lista completa, nada é apagado). Valores inválidos valem o predefinido.
+ */
+export function cleanMaxSessions(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return DEFAULT_MAX_SESSIONS
+  return Math.floor(value)
+}
+
+/**
+ * Sessões a apagar para ficarem só as `keep` mais recentes. As protegidas
+ * (abertas numa conversa) nunca são apagadas e contam para o limite; o resto
+ * das vagas vai para as mais recentes. `keep` <= 0 desliga a limpeza.
+ * Devolve os ids pela ordem da lista (mais recente primeiro).
+ */
+export function sessionsToPrune(
+  sessions: readonly SessionSummary[],
+  keep: number,
+  protectedIDs: Iterable<string> = [],
+): string[] {
+  if (!Number.isFinite(keep) || keep <= 0) return []
+  const sorted = sortSessions(sessions)
+  const guarded = new Set(protectedIDs)
+  let slots = Math.max(0, Math.floor(keep) - sorted.filter((s) => guarded.has(s.id)).length)
+  const out: string[] = []
+  for (const s of sorted) {
+    if (guarded.has(s.id)) continue
+    if (slots > 0) {
+      slots--
+      continue
+    }
+    out.push(s.id)
+  }
+  return out
+}

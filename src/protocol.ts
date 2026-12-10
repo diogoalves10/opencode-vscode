@@ -257,6 +257,24 @@ export interface UiToolsList {
   tools: UiToolInfo[]
 }
 
+/** Origem de uma skill: dentro do projeto, global (pasta pessoal) ou incorporada no OpenCode. */
+export type UiSkillOrigin = "project" | "global" | "builtin"
+
+/** Uma skill carregada pelo servidor, para o bloco `/skills` (sem o corpo do SKILL.md). */
+export interface UiSkillInfo {
+  name: string
+  /** Descrição numa linha (pode vir vazia). */
+  description: string
+  origin: UiSkillOrigin
+  /** Caminho a mostrar: relativo ao projeto, com `~` para a pasta pessoal, ou "incorporada". */
+  location: string
+}
+
+/** Skills carregadas, para o bloco `/skills`: fotografia do momento, fora do histórico. */
+export interface UiSkillsList {
+  skills: UiSkillInfo[]
+}
+
 /**
  * Mensagem em fila enquanto o agente está ocupado (T18), tal como o webview
  * a mostra acima do input: só id, texto e a fotografia dos chips com que foi
@@ -534,6 +552,8 @@ export type ToWebview =
    * mensagem do servidor — cada invocação acrescenta um bloco novo.
    */
   | { type: "toolsList"; list: UiToolsList }
+  /** Resultado local do `/skills`: as skills carregadas, num bloco colapsável como o do `/tools`. */
+  | { type: "skillsList"; list: UiSkillsList }
   /**
    * Lista completa de mensagens em fila (T18); substitui a anterior, vazia
    * esconde a secção. `paused` (revisão T18) vem a `true` quando um erro de

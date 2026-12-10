@@ -255,6 +255,12 @@
           "default": "gateway/muse-ember",
           "description": "Modelo (provider/modelo) da sessão temporária que gera a mensagem de commit a partir do diff (agente plan). O plano original pedia gateway/trivial, mas esse modelo é do OpenCode Go e está sem quota."
         },
+        "opencodeChat.maxSessions": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Número de sessões guardadas neste projeto. Ao criar ou retomar uma sessão, as mais antigas além deste limite são apagadas do OpenCode (também deixam de aparecer no CLI). As sessões abertas numa conversa nunca são apagadas. A lista de Sessões mostra no máximo este número. 0 = sem limite."
+        },
         "opencodeChat.implicitContext": {
           "type": "boolean",
           "default": true,

@@ -170,10 +170,10 @@ export function cycleVariant(variants: readonly string[], current: unknown): str
   return idx === offered.length - 1 ? undefined : offered[idx + 1]
 }
 
-/** Rótulo da pílula do esforço: `⚡ high` com variante escolhida, `Padrão` sem ela. */
+/** Rótulo da pílula do esforço (depois do prefixo `Esforço:`): `high` com variante escolhida, `Padrão` sem ela. */
 export function effortPillLabel(variant: unknown): string {
   const name = cleanName(variant)
-  return name ? "⚡ " + name : "Padrão"
+  return name || "Padrão"
 }
 
 /**

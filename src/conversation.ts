@@ -98,7 +98,7 @@ import {
   shouldQueueMessage,
   type QueuedSend,
 } from "./core/queue"
-import { sessionListItems } from "./core/sessions"
+import { cleanMaxSessions, sessionListItems, sessionsToPrune } from "./core/sessions"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
 import type {
   AgentName,
@@ -167,6 +167,11 @@ function toolFileHint(part: Extract<UiPart, { type: "tool" }>): string | undefin
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** `opencodeChat.maxSessions`: sessões guardadas e mostradas (0 = sem limite). */
+function maxSessionsSetting(): number {
+  return cleanMaxSessions(vscode.workspace.getConfiguration("opencodeChat").get("maxSessions"))
 }
 
 /** Espera máxima pela resposta da sessão temporária da mensagem de commit (T25). */
@@ -930,7 +935,9 @@ export class ConversationController implements vscode.Disposable {
       picker.title = "Sessões"
       picker.placeholder = "Escolhe uma sessão para retomar, ou apaga com o ícone de apagar"
       picker.matchOnDescription = true
-      picker.items = sessionListItems(sessions, this.sessionID).map((entry) => ({
+      const max = maxSessionsSetting()
+      const entries = sessionListItems(sessions, this.sessionID)
+      picker.items = (max > 0 ? entries.slice(0, max) : entries).map((entry) => ({
         label: entry.label,
         description: entry.description,
         detail: entry.detail,
@@ -2498,6 +2505,9 @@ export class ConversationController implements vscode.Disposable {
         // `/tools` (T39): local, como `/model` — lista as ferramentas do
         // modelo activo no chat e nunca é enviado ao servidor como prompt.
         return this.showTools(modelID, agent)
+      case "skills":
+        // `/skills`: local, como `/tools` — lista as skills carregadas no chat.
+        return this.showSkills()
       case "effort":
         // `/effort` (T41): local — mostra/escolhe/limpa o esforço do modelo.
         return this.effortSlash(parsed.args, modelID)
@@ -2610,6 +2620,27 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "toolsList", list })
     } catch (err) {
       this.reportError(err, "listar ferramentas falhou")
+    }
+  }
+
+  /**
+   * `/skills`: lista, num bloco colapsável no chat, as skills que o servidor
+   * carregou (projeto, globais e incorporadas). Só leitura e local, como o
+   * `/tools`: funciona com o agente ocupado e não envia nada ao modelo.
+   */
+  private async showSkills(): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      const list = await bridge.listSkills()
+      if (this.bridge !== bridge) return
+      this.post({ type: "skillsList", list })
+    } catch (err) {
+      this.reportError(err, "listar skills falhou")
     }
   }
 
@@ -3992,6 +4023,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   private generation = 0
   /** Cadeia que serializa a atribuição de sessões iniciais (uma de cada vez). */
   private assignChain: Promise<void> = Promise.resolve()
+  /** Cadeia que serializa a limpeza das sessões antigas (uma de cada vez). */
+  private pruneChain: Promise<void> = Promise.resolve()
   private readonly exitSub: vscode.Disposable
   private readonly terminalCloseSub: vscode.Disposable
   private disposed = false
@@ -4087,6 +4120,42 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   /** Uma conversa trocou de sessão/título: avisa o anfitrião (título do painel). */
   notifySessionChanged(controller: ConversationController): void {
     this.onSessionChanged?.(controller)
+    if (controller.activeSessionID) this.pruneOldSessions()
+  }
+
+  /**
+   * Guarda só as `opencodeChat.maxSessions` sessões mais recentes do projeto
+   * (5 por omissão; 0 desliga): apaga as restantes no servidor. As sessões
+   * abertas numa conversa (sidebar ou separador) nunca são apagadas.
+   * Serializada; qualquer falha fica só no log.
+   */
+  pruneOldSessions(): void {
+    const run = async (): Promise<void> => {
+      const bridge = this.bridge
+      if (!bridge || this.disposed) return
+      const keep = maxSessionsSetting()
+      if (keep <= 0) return
+      const open = this.registry
+        .ids()
+        .map((id) => this.registry.sessionOf(id))
+        .filter((sid): sid is string => sid !== undefined)
+      const sessions = await bridge.listSessions()
+      if (this.bridge !== bridge || this.disposed) return
+      for (const sid of sessionsToPrune(sessions, keep, open)) {
+        // Pode ter sido aberta entretanto: volta a confirmar antes de apagar.
+        if (this.bridge !== bridge || this.disposed || this.registry.ownerOf(sid) !== undefined) continue
+        try {
+          await bridge.deleteSession(sid)
+          this.output.appendLine(`[chat] sessão antiga apagada (limite de ${keep}): ${sid}`)
+        } catch (err) {
+          this.output.appendLine(`[chat] apagar sessão antiga ${sid} falhou: ${errorMessage(err)}`)
+        }
+      }
+    }
+    const next = this.pruneChain.then(run, run)
+    this.pruneChain = next.catch((err: unknown) => {
+      this.output.appendLine(`[chat] limpeza de sessões falhou: ${errorMessage(err)}`)
+    })
   }
 
   /**

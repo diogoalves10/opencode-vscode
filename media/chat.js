@@ -102,6 +102,8 @@
     // pílula do esforço está aberto.
     effortByModel: {},
     effortOpen: false,
+    // Menu da pílula do modo de permissão aberto.
+    modeOpen: false,
     slashButtonDraft: null,
     dirty: new Set(),
     raf: 0,
@@ -215,10 +217,11 @@
   // a extensão é a autoridade (valida, guarda por modelo e confirma com
   // `effortChanged`); aqui só se lê o mapa por modelo e as variantes que a
   // lista de modelos já traz.
+  // Com o prefixo "Esforço:" na pílula, o rótulo é só a variante (ou "Padrão").
   function effortPillLabelJs(variant) {
     if (typeof variant !== "string") return "Padrão"
     const trimmed = variant.trim().replace(/\s+/g, " ")
-    return trimmed ? "⚡ " + trimmed : "Padrão"
+    return trimmed || "Padrão"
   }
   // Escala conhecida do esforço (espelho de `orderVariants` em
   // `core/effort.ts`): conhecidos por esta escala, desconhecidos depois
@@ -1112,6 +1115,10 @@
   effortPop.id = "composer-effort-pop"
   effortPop.setAttribute("role", "dialog")
   effortPop.setAttribute("aria-label", "Esforço")
+  const modePop = h("div", "composer-effort composer-mode-pop hidden")
+  modePop.id = "composer-mode-pop"
+  modePop.setAttribute("role", "dialog")
+  modePop.setAttribute("aria-label", "Modo de permissão")
   const composerBar = h("div", "composer-bar")
   composerBar.setAttribute("role", "toolbar")
   composerBar.setAttribute("aria-label", "Barra do compositor")
@@ -1147,7 +1154,7 @@
   modelPill.type = "button"
   modelPill.title = "Escolher o modelo"
   modelPill.setAttribute("aria-label", "Modelo. Escolher modelo")
-  modelPill.append(modelNameEl)
+  modelPill.append(h("span", "composer-pill-prefix", "Modelo:"), modelNameEl)
   modelPill.addEventListener("click", () => post({ type: "pickModel" }))
   // Pílula do esforço (T41): mostra a variante guardada do modelo activo
   // (`⚡ high`) ou `Padrão`; esconde-se quando o modelo não tem variantes.
@@ -1158,7 +1165,7 @@
   effortPill.setAttribute("aria-label", "Esforço: Padrão. Escolher esforço")
   effortPill.setAttribute("aria-expanded", "false")
   effortPill.setAttribute("aria-controls", "composer-effort-pop")
-  effortPill.append(effortLabelEl)
+  effortPill.append(h("span", "composer-pill-prefix", "Esforço:"), effortLabelEl)
   effortPill.addEventListener("click", () => toggleEffortPop())
   // A pílula e o menu vivem num invólucro posicionado (CSS): o menu é um
   // popover compacto ancorado acima da pílula, não um bloco de largura
@@ -1169,13 +1176,19 @@
   const modeLabelEl = h("span", "composer-mode-label")
   const modePill = h("button", "composer-pill composer-mode-pill")
   modePill.type = "button"
-  modePill.title = "Modo de permissão — clica para alternar (Shift+Tab no input também alterna)"
-  modePill.setAttribute("aria-label", "Modo de permissão: Perguntar. Alternar modo")
-  modePill.append(modeIconEl, modeLabelEl)
-  modePill.addEventListener("click", () => applyMode(nextPermissionMode(S.mode), true))
-  // Sem espaçador: o margin-left auto da pílula do modo (CSS) encosta o
+  modePill.title = "Modo de permissão — clica para escolher (Shift+Tab no input alterna)"
+  modePill.setAttribute("aria-label", "Modo de permissão: Perguntar. Escolher modo")
+  modePill.setAttribute("aria-expanded", "false")
+  modePill.setAttribute("aria-controls", "composer-mode-pop")
+  modePill.append(h("span", "composer-pill-prefix", "Modo:"), modeIconEl, modeLabelEl)
+  modePill.addEventListener("click", () => toggleModePop())
+  // Pílula e menu do modo num invólucro posicionado, como o do esforço;
+  // o menu abre por cima e encostado à direita (a pílula está no fim).
+  const modeWrap = h("span", "composer-mode-wrap")
+  modeWrap.append(modePill, modePop)
+  // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, modePill, sendBtn)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, modeWrap, sendBtn)
   footer.append(input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
@@ -1264,10 +1277,12 @@
     modeLabelEl.textContent = modeLabel
     // title/aria mantêm o nome do modo quando o texto está escondido
     // pelo CSS (abaixo dos 340px só se vê o ícone).
-    modePill.title = "Modo de permissão: " + modeLabel + " — clica para alternar (Shift+Tab no input também alterna)"
-    modePill.setAttribute("aria-label", "Modo de permissão: " + modeLabel + ". Alternar modo")
+    modePill.title = "Modo de permissão: " + modeLabel + " — clica para escolher (Shift+Tab no input alterna)"
+    modePill.setAttribute("aria-label", "Modo de permissão: " + modeLabel + ". Escolher modo")
+    modePill.setAttribute("aria-expanded", String(!!S.modeOpen))
     if (S.agentsOpen) renderAgentsPop()
     if (S.effortOpen) renderEffortPop()
+    if (S.modeOpen) renderModePop()
   }
   // Lista de subagentes da pílula (T35): título e estado de cada tool task;
   // o clique fecha a lista e foca o bloco correspondente nas mensagens.
@@ -1465,6 +1480,110 @@
     const target = e.target
     if (target && effortWrap.contains(target)) return
     closeEffortPop(false)
+  })
+
+  // ---------- menu do modo de permissão ----------
+  // Mesmo comportamento do menu do esforço: um item por modo, o actual com
+  // a marca; escolher aplica o modo (e avisa a extensão) e devolve o foco à
+  // pílula. Esc e clique fora fecham; setas movem, Enter escolhe.
+  function focusFirst(el) {
+    if (el && el.focus) {
+      try {
+        el.focus()
+      } catch (e) {
+        // Sem foco é aceitável; o menu continua aberto e clicável.
+      }
+    }
+  }
+  function closeModePop(refocusPill) {
+    if (!S.modeOpen) return
+    S.modeOpen = false
+    renderModePop()
+    if (refocusPill) focusFirst(modePill)
+  }
+  function toggleModePop() {
+    S.modeOpen = !S.modeOpen
+    renderModePop()
+    if (S.modeOpen) {
+      focusFirst(modePop.querySelector(".composer-effort-item.selected") || modePop.querySelector(".composer-effort-item"))
+    }
+  }
+  function renderModePop() {
+    modePill.setAttribute("aria-expanded", String(!!S.modeOpen))
+    if (!S.modeOpen) {
+      modePop.classList.add("hidden")
+      return
+    }
+    if (modePop.contains(document.activeElement)) return
+    modePop.textContent = ""
+    const current = isPermissionMode(S.mode) ? S.mode : "ask"
+    for (const mode of PERMISSION_MODES) {
+      const isCurrent = mode.id === current
+      const item = h("button", "composer-effort-item" + (isCurrent ? " selected" : ""))
+      item.type = "button"
+      item.setAttribute("aria-label", mode.label + (isCurrent ? ", actual" : ""))
+      item.append(
+        h("span", "composer-mode-icon", PERMISSION_MODE_ICONS[mode.id]),
+        h("span", "composer-effort-item-label", mode.label),
+      )
+      if (isCurrent) item.append(h("span", "composer-effort-item-check", "✓"))
+      item.addEventListener("click", () => {
+        S.modeOpen = false
+        renderModePop()
+        if (mode.id !== S.mode) applyMode(mode.id, true)
+        focusFirst(modePill)
+      })
+      modePop.append(item)
+    }
+    modePop.classList.remove("hidden")
+  }
+  function focusModeItem(which) {
+    const items = [...modePop.querySelectorAll(".composer-effort-item")]
+    if (!items.length) return
+    const index = items.indexOf(document.activeElement)
+    const selected = items.find((item) => item.classList.contains("selected")) || items[0]
+    const next =
+      index < 0
+        ? selected
+        : which === "next"
+          ? items[(index + 1) % items.length]
+          : items[(index - 1 + items.length) % items.length]
+    focusFirst(next)
+  }
+  modePop.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeModePop(true)
+      return
+    }
+    if (e.key === "Enter") {
+      const active = document.activeElement
+      if (active && active !== modePop && modePop.contains(active) && active.click) {
+        e.preventDefault()
+        active.click()
+      }
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusModeItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  modePill.addEventListener("keydown", (e) => {
+    if (!S.modeOpen) return
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeModePop(false)
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusModeItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  document.addEventListener("click", (e) => {
+    if (!S.modeOpen) return
+    const target = e.target
+    if (target && modeWrap.contains(target)) return
+    closeModePop(false)
   })
   // Botão `+` (T35): insere `@` junto ao cursor e abre o mesmo menu de
   // menções de escrever `@` — a query vazia lista ficheiros do workspace.
@@ -2913,6 +3032,72 @@
     })
   }
 
+  // ---------- skills carregadas (/skills) ----------
+  // A lista vem já convertida da extensão (src/core/skills.ts); o mesmo
+  // bloco colapsável do /tools, tudo por textContent.
+  function skillOriginLabel(origin) {
+    return { project: "projeto", global: "global", builtin: "incorporada" }[origin] || "global"
+  }
+  function renderSkillsList(skillsListData) {
+    if (!skillsListData || typeof skillsListData !== "object") return
+    const skills = (Array.isArray(skillsListData.skills) ? skillsListData.skills : []).filter(
+      (s) => s && typeof s.name === "string" && s.name,
+    )
+    const headerText = "Skills · " + skills.length
+    withScroll(() => {
+      const box = h("div", "tools-list-block")
+      const body = h("div", "tools-body")
+      const head = h("button", "tool-line tools-head")
+      head.type = "button"
+      const headLabel = (open) => headerText + ". " + (open ? "Esconder skills" : "Mostrar skills")
+      head.setAttribute("aria-expanded", "true")
+      head.setAttribute("aria-label", headLabel(true))
+      const dot = h("span", "tools-dot")
+      dot.setAttribute("aria-hidden", "true")
+      head.append(dot, h("span", "tool-verb", headerText))
+      head.addEventListener("click", () => {
+        const hidden = body.classList.toggle("hidden")
+        head.setAttribute("aria-expanded", String(!hidden))
+        head.setAttribute("aria-label", headLabel(!hidden))
+      })
+      box.append(head)
+      for (const s of skills) {
+        const origin = ["project", "global", "builtin"].includes(s.origin) ? s.origin : "global"
+        const originLabel = skillOriginLabel(origin)
+        const description = typeof s.description === "string" && s.description ? s.description : "Sem descrição."
+        const location = typeof s.location === "string" ? s.location : ""
+        const item = h("div", "tools-item")
+        const row = h("button", "tool-line tools-row")
+        row.type = "button"
+        const rowLabel = (open) =>
+          s.name + ". " + originLabel + ". " + (open ? "Esconder detalhes" : "Mostrar detalhes")
+        row.setAttribute("aria-expanded", "false")
+        row.setAttribute("aria-label", rowLabel(false))
+        row.title = location || s.name
+        row.append(h("span", "tool-verb tools-name", s.name))
+        row.append(h("span", "tool-arg", description))
+        row.append(h("span", "tool-extra skills-origin origin-" + origin, originLabel))
+        const detail = h("div", "tool-expanded tools-detail hidden")
+        detail.append(h("div", "label", "Descrição"))
+        detail.append(h("pre", "tools-description", description))
+        if (location) {
+          detail.append(h("div", "label", "Ficheiro"))
+          detail.append(h("div", "tools-params", location))
+        }
+        row.addEventListener("click", () => {
+          const hidden = detail.classList.toggle("hidden")
+          row.setAttribute("aria-expanded", String(!hidden))
+          row.setAttribute("aria-label", rowLabel(!hidden))
+        })
+        item.append(row, detail)
+        body.append(item)
+      }
+      if (skills.length === 0) body.append(h("div", "tool-child-empty", "Nenhuma skill carregada."))
+      box.append(body)
+      list.append(box)
+    })
+  }
+
   // ---------- copiar código e abrir ligações ----------
   list.addEventListener("click", (ev) => {
     const closest = ev.target.closest ? (sel) => ev.target.closest(sel) : () => null
@@ -3014,6 +3199,8 @@
         // fica — o esforço é do modelo, não da sessão.
         S.effortOpen = false
         effortPop.classList.add("hidden")
+        S.modeOpen = false
+        modePop.classList.add("hidden")
         renderComposerBar()
         S.toolExpanded.clear()
         S.toolFirstSeen.clear()
@@ -3143,6 +3330,9 @@
       }
       case "toolsList":
         renderToolsList(m.list)
+        break
+      case "skillsList":
+        renderSkillsList(m.list)
         break
       case "queueChanged":
         S.queue = Array.isArray(m.items) ? m.items : []

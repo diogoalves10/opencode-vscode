@@ -169,9 +169,9 @@ test("cycleVariant: segue a escala conhecida, não a ordem de entrada", () => {
 
 // ---------- effortPillLabel ----------
 
-test("effortPillLabel: `⚡ nome` com variante, `Padrão` sem ela", () => {
-  assert.equal(effortPillLabel("high"), "⚡ high")
-  assert.equal(effortPillLabel(" high "), "⚡ high")
+test("effortPillLabel: o nome com variante, `Padrão` sem ela", () => {
+  assert.equal(effortPillLabel("high"), "high")
+  assert.equal(effortPillLabel(" high "), "high")
   assert.equal(effortPillLabel(undefined), "Padrão")
   assert.equal(effortPillLabel(""), "Padrão")
   assert.equal(effortPillLabel("   "), "Padrão")

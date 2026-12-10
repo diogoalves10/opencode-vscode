@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  cleanMaxSessions,
+  DEFAULT_MAX_SESSIONS,
   formatSessionDate,
   sessionListItems,
+  sessionsToPrune,
   sortSessions,
   toSessionSummaries,
   toSessionSummary,
@@ -143,4 +146,41 @@ test("sessionListItems: sem sessão activa nenhum item tem detail; título vazio
   assert.equal(items[0].label, "Sem título")
   assert.equal("detail" in items[0], false)
   assert.deepEqual(sessionListItems([]), [])
+})
+
+// ---------- limite de sessões ----------
+
+test("sessionsToPrune: mantém as 5 mais recentes e apaga o resto", () => {
+  const list = [1, 2, 3, 4, 5, 6, 7].map((n) => summary("s" + n, "t" + n, n * 100))
+  assert.deepEqual(sessionsToPrune(list, 5), ["s2", "s1"])
+})
+
+test("sessionsToPrune: até ao limite não apaga nada", () => {
+  const list = [1, 2, 3].map((n) => summary("s" + n, "t" + n, n))
+  assert.deepEqual(sessionsToPrune(list, 5), [])
+  assert.deepEqual(sessionsToPrune([], 5), [])
+})
+
+test("sessionsToPrune: protegidas nunca são apagadas e contam para o limite", () => {
+  const list = [1, 2, 3, 4, 5, 6, 7].map((n) => summary("s" + n, "t" + n, n * 100))
+  // s1 (a mais antiga) está aberta: fica, e só sobram 4 vagas para as recentes.
+  assert.deepEqual(sessionsToPrune(list, 5, ["s1"]), ["s3", "s2"])
+  // Protegidas a mais que o limite: apaga todas as outras.
+  assert.deepEqual(sessionsToPrune(list.slice(0, 3), 1, ["s1", "s2"]), ["s3"])
+})
+
+test("sessionsToPrune: limite 0, negativo ou inválido não apaga nada", () => {
+  const list = [1, 2, 3].map((n) => summary("s" + n, "t" + n, n))
+  assert.deepEqual(sessionsToPrune(list, 0), [])
+  assert.deepEqual(sessionsToPrune(list, -1), [])
+  assert.deepEqual(sessionsToPrune(list, Number.NaN), [])
+})
+
+test("cleanMaxSessions: inteiro >= 0; inválido vale 5", () => {
+  assert.equal(cleanMaxSessions(5), 5)
+  assert.equal(cleanMaxSessions(0), 0)
+  assert.equal(cleanMaxSessions(3.7), 3)
+  assert.equal(cleanMaxSessions(-2), DEFAULT_MAX_SESSIONS)
+  assert.equal(cleanMaxSessions("5"), DEFAULT_MAX_SESSIONS)
+  assert.equal(cleanMaxSessions(undefined), DEFAULT_MAX_SESSIONS)
 })

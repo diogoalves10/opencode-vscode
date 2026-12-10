@@ -12,6 +12,7 @@ import type {
   SessionSummary,
   SlashCommandOption,
   UiPart,
+  UiSkillsList,
   UiTodo,
   UiToolsList,
 } from "./protocol"
@@ -151,6 +152,12 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * reserva quando a lista falha ou vem vazia.
    */
   listTools(providerID: string, modelID: string, agent: AgentName, mode: PermissionMode): Promise<UiToolsList>
+  /**
+   * Skills carregadas pelo servidor para o `/skills`: `GET /skill` do
+   * OpenCode 1.19.6 (rota real, fora do SDK v1, pedida com `fetch` e a
+   * mesma autenticação), já convertidas por `toSkillsList` (`src/core/skills.ts`).
+   */
+  listSkills(): Promise<UiSkillsList>
   /**
    * Modelos e limites de contexto de `config.providers` (SDK v1, uma só leitura
    * por ligação): a lista do seletor (T26) e a percentagem do cabeçalho (T15)

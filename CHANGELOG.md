@@ -2,6 +2,12 @@
 
 Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
+## [Unreleased]
+
+- Limite de sessões: só ficam guardadas as últimas 5 do projeto (nova definição `opencodeChat.maxSessions`, `0` desliga). As mais antigas são apagadas no servidor ao criar ou retomar uma sessão; as abertas numa conversa ficam sempre. A lista de Sessões mostra no máximo esse número.
+- Novo comando local `/skills`: lista no chat, num bloco colapsável como o do `/tools`, as skills carregadas pelo servidor (`GET /skill`), com origem (projeto, global ou incorporada), descrição e ficheiro.
+- Barra do compositor: as pílulas mostram o que são (`Modelo:`, `Esforço:`, `Modo:`; escondidos abaixo de 470px) e o esforço deixa o `⚡`. A pílula do modo abre um menu para escolher o modo em vez de alternar a cada clique; o `Shift+Tab` continua a alternar.
+
 ## [0.5.0] - 2026-12-10
 
 - Botão de esforço na barra do compositor: pílula `⚡ <variante>` (ou `Padrão`) logo a seguir à do modelo, escondida quando o modelo não declara `variants`; menu com `Padrão` primeiro e as variantes pela escala conhecida (`none` … `max`), escolha guardada por modelo e variante mostrada no total de cada turno. Novo comando local `/effort` e comando `opencodeChat.cycleEffort`, sem atalho de teclado por omissão. O README passa a mostrar como declarar `variants` (ex.: `reasoningEffort`) para providers personalizados no `opencode.jsonc`.

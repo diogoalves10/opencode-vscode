@@ -1,4 +1,5 @@
 import { createOpencodeClient, type Event, type OpencodeClient, type Part } from "@opencode-ai/sdk"
+import { homedir } from "node:os"
 import type * as vscode from "vscode"
 import type { BridgeEvent, CommandArgs, IOpencodeBridge, PromptArgs, ProviderCatalog } from "./bridgeTypes"
 import {
@@ -18,6 +19,7 @@ import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMentionResults } from "./core/mentions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
+import { toSkillsList } from "./core/skills"
 import {
   isTaskTool,
   SubagentTracker,
@@ -34,6 +36,7 @@ import type {
   SlashCommandOption,
   UiPart,
   UiTodo,
+  UiSkillsList,
   UiToolsList,
 } from "./protocol"
 
@@ -42,6 +45,9 @@ const BACKOFF_MS = [1000, 2000, 5000]
 export class OpencodeBridge implements IOpencodeBridge {
   private readonly client: OpencodeClient
   private readonly query: { directory: string }
+  /** Para as rotas reais do servidor que o SDK v1 não declara (`GET /skill`). */
+  private readonly baseUrl: string
+  private readonly auth: string
   private readonly abortCtl = new AbortController()
   private subscribed = false
   /** Papel de cada mensagem (messageID -> role), para descartar parts do utilizador. */
@@ -87,6 +93,8 @@ export class OpencodeBridge implements IOpencodeBridge {
     const auth = "Basic " + Buffer.from(`opencode:${password}`).toString("base64")
     this.client = createOpencodeClient({ baseUrl, headers: { Authorization: auth } })
     this.query = { directory }
+    this.baseUrl = baseUrl.replace(/\/+$/, "")
+    this.auth = auth
   }
 
   async createSession(title?: string): Promise<string> {
@@ -112,6 +120,15 @@ export class OpencodeBridge implements IOpencodeBridge {
     const summary = toSessionSummary(res.data)
     if (!summary) throw new Error(`Sessão não encontrada: ${sessionID}`)
     return summary
+  }
+
+  async listSkills(): Promise<UiSkillsList> {
+    // `GET /skill` existe no servidor 1.19.6 (confirmado contra o binário),
+    // mas não no SDK v1: pedido directo, com a mesma autenticação e pasta.
+    const url = `${this.baseUrl}/skill?directory=${encodeURIComponent(this.directory)}`
+    const res = await fetch(url, { headers: { Authorization: this.auth }, signal: AbortSignal.timeout(15_000) })
+    if (!res.ok) throw new Error(`Não foi possível listar as skills: HTTP ${res.status}`)
+    return toSkillsList(await res.json(), this.directory, homedir())
   }
 
   async listCommands(): Promise<SlashCommandOption[]> {

@@ -31,9 +31,9 @@ Por baixo da caixa de texto há uma barra única, da esquerda para a direita:
 - **`/`**: abre o menu de comandos de barra (ver "Comandos de barra");
 - **tempo da sessão**: tempo decorrido desde a primeira mensagem da sessão ativa (ex.: `57m`), atualizado a cada minuto;
 - **pílula de subagentes**: `● N subagentes` (`1 subagente` no singular), com o número de subagentes (tools `task`) a correr agora e o ponto aceso quando esse número é maior que zero; um clique mostra a lista de subagentes da sessão (título e estado) e clicar numa entrada foca a linha da tool `task` desse subagente na conversa;
-- **pílula do modelo**: nome curto do modelo ativo; um clique abre o seletor de modelos;
-- **pílula do esforço** (logo a seguir à do modelo, só quando o modelo ativo tem variantes de esforço declaradas — `variants` em `config.providers`; sem essa declaração, a pílula fica escondida): mostra a variante guardada desse modelo (ex.: `⚡ high`) ou `Padrão`; um clique abre um menu com `Padrão` primeiro e as variantes do modelo pela escala conhecida (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; nomes fora dessa escala ficam depois, pela ordem do servidor) — a escolha vale para os prompts seguintes desse modelo, fica guardada por modelo (mudar de modelo repõe a escolha dele) e aparece também na linha de total de cada turno (ex.: `in 35k · out 167 · $0,00 · high`);
-- **pílula do modo** (à direita): ícone e nome do modo de permissão atual (`Perguntar`, `Aceitar edições` ou `Plan`); um clique alterna o modo, como o `Shift+Tab` no input;
+- **pílula do modelo** (`Modelo: …`): nome curto do modelo ativo; um clique abre o seletor de modelos (os prefixos `Modelo:`, `Esforço:` e `Modo:` escondem-se abaixo de 470px de largura);
+- **pílula do esforço** (logo a seguir à do modelo, só quando o modelo ativo tem variantes de esforço declaradas — `variants` em `config.providers`; sem essa declaração, a pílula fica escondida): mostra `Esforço:` e a variante guardada desse modelo (ex.: `Esforço: high`) ou `Padrão`; um clique abre um menu com `Padrão` primeiro e as variantes do modelo pela escala conhecida (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; nomes fora dessa escala ficam depois, pela ordem do servidor) — a escolha vale para os prompts seguintes desse modelo, fica guardada por modelo (mudar de modelo repõe a escolha dele) e aparece também na linha de total de cada turno (ex.: `in 35k · out 167 · $0,00 · high`);
+- **pílula do modo** (à direita, `Modo: …`): ícone e nome do modo de permissão atual (`Perguntar`, `Aceitar edições` ou `Plan`); um clique abre um menu para escolher o modo (setas, Enter, Esc); o `Shift+Tab` no input continua a alternar;
 - **enviar**: a seta para cima envia (ou põe em fila, se o agente estiver ocupado); durante um turno vira o botão de parar.
 
 O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo **Plan** põe o agente `plan` e sair dele volta ao agente `build`, por isso já não há botões Build/Plan nem seletores de modelo/modo duplicados no cabeçalho. A barra de estado do VS Code mantém-se (estado do servidor e modelo ativo; um clique foca o chat).
@@ -65,6 +65,7 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 
 - Os botões **Nova** e **Sessões** no cabeçalho, e os comandos `OpenCode: Nova sessão` e `OpenCode: Sessões`, criam uma sessão nova ou abrem a lista de sessões (título e data) num `QuickPick`; **Enter** retoma a sessão escolhida e o ícone de apagar de cada item apaga a sessão, com confirmação.
 - A sessão ativa é guardada e reposta ao reabrir o VS Code, com o respetivo histórico.
+- Só ficam guardadas as últimas 5 sessões do projeto (`opencodeChat.maxSessions`; `0` = sem limite). Ao criar ou retomar uma sessão, as mais antigas são apagadas do OpenCode, sem confirmação; as abertas numa conversa nunca são apagadas. A lista mostra no máximo esse número.
 
 ### Chat num separador do editor
 
@@ -75,7 +76,7 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 ### Comandos de barra (`/`)
 
 - Com `/` no início do input aparece um menu filtrável (setas, **Enter** ou **Tab** escolhem, **Esc** fecha); o botão `/` da barra do compositor abre o mesmo menu.
-- Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/effort` (escolher o esforço do modelo: sem argumentos mostra as opções, `/effort high` escolhe uma variante, `/effort default` volta ao `Padrão`), `/plan` e `/build` (mudar de agente), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
+- Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/effort` (escolher o esforço do modelo: sem argumentos mostra as opções, `/effort high` escolhe uma variante, `/effort default` volta ao `Padrão`), `/plan` e `/build` (mudar de agente), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/skills` (listar as skills carregadas pelo servidor — do projeto, globais como `~/.claude/skills` e incorporadas —, com descrição e ficheiro de cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
 
 #### `/tools`: ferramentas do modelo ativo
 

@@ -273,3 +273,10 @@ test("findModelOption: sem correspondência (ou texto vazio) devolve undefined",
   assert.equal(findModelOption(MODELS, "  "), undefined)
   assert.equal(findModelOption([], "x"), undefined)
 })
+
+test("catálogo de incorporados: /skills aparece no menu e é incorporado", () => {
+  const skills = BUILTIN_SLASH_COMMANDS.find((c) => c.name === "skills")
+  assert.deepEqual(skills, { name: "skills", description: "Listar as skills carregadas", source: "builtin" })
+  assert.equal(parseSlash("/skills")?.kind, "skills")
+  assert.equal(parseSlash("/SKILLS extra")?.kind, "skills")
+})
