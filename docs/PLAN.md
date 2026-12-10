@@ -254,8 +254,24 @@ O objetivo é um chat informativo mas compacto, como o do Claude Code, e as alte
 - `npm run package`; paste the `vsce ls` output (use `node node_modules/@vscode/vsce/vsce ls`) in the report. Package must contain only `dist/`, `media/`, `package.json`, `README.md`, `CHANGELOG.md`.
 - Acceptance: gates; package built as `opencode-chat-0.4.0.vsix`; orchestrator runs the integration test.
 
+### T41 Effort button (reasoning variant) in the composer bar
+Facts checked by the orchestrator on the real OpenCode 1.19.6 server (2026-12-10):
+- `POST /session/{sessionID}/message` accepts a top-level `variant: string` (OpenAPI at `GET /doc`). The SDK v1 `SessionPromptData` type does not declare it: pass it through the v1 client with a narrow, documented cast; do not switch to SDK v2.
+- `config.providers` returns, per model, `variants: { [name]: { ...providerOptions } }`, e.g. `opencode-go/step-5` -> `low, medium, high, xhigh, max`; `hy4-flash` -> `none, high`; `muse-ember-1.1-free` -> `minimal … max`. Models without a `variants` key have no effort choice. The `gateway/*` models currently declare none (the orchestrator adds them to the user config separately).
+- Through the LiteLLM proxy, `reasoning_effort` reaches the Meta API for `muse-ember` (an invalid value is rejected upstream with the allowed list `none, minimal, low, medium, high, xhigh, max`).
+Do:
+- Composer bar (T35): an **effort pill** right after the model pill, showing the current variant (e.g. `⚡ high`) or `Padrão` when none is selected. Click (or Enter) opens a small menu with `Padrão` + the active model's variant names in server order; selecting one applies it to the next prompts. Hidden when the active model has no variants. Replace the grey variant text currently shown inside the model pill (T35 `variant` from `options`) so effort is shown in one place only.
+- Keyboard: a command `opencodeChat.cycleEffort` (no default keybinding) and `no default keybinding; document it in the README.
+- Persist the choice per model ID in `workspaceState` (not a security setting). On model change, restore that model's saved variant if it is still offered, else `Padrão`.
+- Send `variant` in `session.prompt` only when a variant is selected; also for queued messages (T18) and slash/command sends that create a prompt. Subagent/task calls are server-side: out of scope.
+- `/effort` slash command (local): `/effort` alone shows the options, `/effort high` sets it, `/effort default` clears it.
+- Show the variant used on the per-turn total line (T36), e.g. `in 35k · out 167 · $0,00 · high`, when known.
+- Pure logic in `src/core/effort.ts` (variant list from `config.providers` raw data, validation, cycling, restore-on-model-change, label) with tests; contract changes in `src/protocol.ts` first; UI strings pt-PT; text only via `textContent`.
+- e2e: new `--effort` scenario against the real server: read `config.providers`, send a prompt with a valid variant to a model that has variants (use an `opencode-go` model only if no `gateway/*` model has variants, and keep it to one tiny prompt), assert the request is accepted and record what the stored user/assistant message info says about the variant (if anything); send an invalid variant and record the server behaviour.
+- Acceptance: gates; new tests; e2e `--effort` passes; orchestrator renders the pill/menu at 280/420/520 px.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
