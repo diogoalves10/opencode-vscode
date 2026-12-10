@@ -169,6 +169,27 @@ pre.err { color: var(--vscode-errorForeground); }
   color: var(--vscode-descriptionForeground); font-size: 0.85em;
 }
 .tool-child-empty { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-top: 2px; }
+/* ferramentas do /tools (T39): bloco colapsável, linhas como as tools de T36 */
+.tools-list-block { display: flex; flex-direction: column; gap: 2px; font-size: 0.93em; }
+.tools-head { font-weight: 600; }
+.tools-dot {
+  width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--vscode-descriptionForeground);
+}
+.tools-body { display: flex; flex-direction: column; gap: 1px; }
+.tools-summary {
+  color: var(--vscode-descriptionForeground); font-size: 0.85em;
+  margin: 2px 0 2px 16px; overflow-wrap: anywhere;
+}
+.tools-name { font-family: var(--vscode-editor-font-family, monospace); }
+.tools-effect.effect-auto { color: var(--vscode-charts-green); }
+.tools-effect.effect-deny { color: var(--vscode-charts-red); }
+.tools-effect.effect-pattern { color: var(--vscode-descriptionForeground); }
+.tools-description { white-space: pre-wrap; }
+.tools-params {
+  font-family: var(--vscode-editor-font-family, monospace); font-size: 0.9em;
+  overflow-wrap: anywhere; margin-bottom: 4px;
+}
 .file-link {
   background: none; border: 0; padding: 0; cursor: pointer; text-align: left;
   color: var(--vscode-textLink-foreground, var(--vscode-focusBorder));

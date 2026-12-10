@@ -162,6 +162,64 @@ export interface ContextUsage {
 export type PermissionMode = "ask" | "acceptEdits" | "plan"
 
 /**
+ * Efeito do modo/agente actual sobre uma tool (T39, `/tools`), calculado na
+ * extensão (`src/core/toolsList.ts`) a partir do `config.permission` do
+ * servidor (`client.config.get()`, SDK v1; o `config.agent.<agente>.permission`
+ * do agente activo ganha ao global) e, por cima dele, do modo actual. Só
+ * três chaves de permissão existem (SDK v1 `Config.permission`): `edit`,
+ * `bash` e `webfetch` — as restantes tools (`read`, `glob`, `grep`, `list`,
+ * `todowrite`, `task`, `skill`, `question`, …) nunca levantam um pedido de
+ * permissão. Mapa tool -> chave: `edit`/`write`/`patch`/`apply_patch`/
+ * `multiedit` -> `edit`; `bash` -> `bash`; `webfetch` -> `webfetch`.
+ * - `free`: sem permissão necessária (tool sem chave) ou chave com `allow`;
+ * - `auto`: chave com `ask`, mas auto-aprovada pelo modo actual
+ *   (`acceptEdits` + chave `edit`, a regra `autoReply` de T14);
+ * - `ask`: chave com `ask` que seria perguntada ao utilizador (`bash` e
+ *   `webfetch` nunca são auto-aprovadas, nem em `acceptEdits`);
+ * - `deny`: chave com `deny` — ou, sem valor na config do servidor, a chave
+ *   `edit` no agente `plan` (por omissão o `plan` não edita, salvo se a
+ *   config do servidor disser outra coisa);
+ * - `pattern`: `bash` com um mapa por comando na config (`"depende do
+ *   comando"` — cada comando pode ter a sua regra `allow`/`ask`/`deny`).
+ * Valor em falta na config = omissão do OpenCode 1.19.6, confirmada no
+ * servidor real: `allow` (sem config, a sessão base do e2e cria ficheiros
+ * sem nenhum pedido de permissão), excepto a `edit` do agente `plan`, que
+ * é `deny` por omissão (ver `harness/runs/T39.md`).
+ */
+export type ToolPermissionEffect = "free" | "auto" | "ask" | "deny" | "pattern"
+
+/**
+ * Uma tool que o servidor oferece ao modelo activo (T39), já convertida:
+ * `name` é o id da tool, `summary` a primeira frase da descrição,
+ * `description` a descrição completa e `parameters` os nomes dos parâmetros
+ * (as chaves do esquema JSON). Sem descrição conhecida (reserva pelos ids),
+ * `summary`/`description` vêm vazios.
+ */
+export interface UiToolInfo {
+  name: string
+  summary: string
+  description: string
+  parameters: string[]
+  permission: ToolPermissionEffect
+}
+
+/**
+ * Lista de ferramentas do modelo/agente actuais para o bloco `/tools` (T39):
+ * cabeçalho `Tools · <modelID> · N` e uma linha de resumo das permissões
+ * (`summary`, em pt-PT) saem daqui já formatados pelo núcleo. É uma
+ * fotografia do momento em que o comando correu — não entra no histórico.
+ */
+export interface UiToolsList {
+  /** `"provider/modelo"` consultado ao servidor. */
+  modelID: string
+  agent: AgentName
+  mode: PermissionMode
+  /** Resumo de uma linha (pt-PT): livres, as que perguntam, auto-aprovam, ficam negadas ou dependem do comando — só os grupos não vazios. */
+  summary: string
+  tools: UiToolInfo[]
+}
+
+/**
  * Mensagem em fila enquanto o agente está ocupado (T18), tal como o webview
  * a mostra acima do input: só id, texto e a fotografia dos chips com que foi
  * escrita. O modelo/agente/parts ficam na extensão (ver `QueuedSend` em
@@ -395,6 +453,12 @@ export type ToWebview =
    * das acções "Manter"/"Desfazer" já aplicadas pela extensão.
    */
   | { type: "fileChanges"; files: UiFileChange[] }
+  /**
+   * Resultado local do `/tools` (T39): a lista de ferramentas do modelo
+   * activo, para o bloco colapsável no fim do chat. Não é uma part nem uma
+   * mensagem do servidor — cada invocação acrescenta um bloco novo.
+   */
+  | { type: "toolsList"; list: UiToolsList }
   /**
    * Lista completa de mensagens em fila (T18); substitui a anterior, vazia
    * esconde a secção. `paused` (revisão T18) vem a `true` quando um erro de

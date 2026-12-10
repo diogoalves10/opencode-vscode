@@ -7,11 +7,13 @@ import type { FileChange } from "./core/diff"
 import type {
   AgentName,
   ModelOption,
+  PermissionMode,
   PermissionRequest,
   SessionSummary,
   SlashCommandOption,
   UiPart,
   UiTodo,
+  UiToolsList,
 } from "./protocol"
 
 /**
@@ -121,6 +123,18 @@ export interface IOpencodeBridge extends vscode.Disposable {
   switchSession(sessionID: string): Promise<SessionSummary>
   /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
   listCommands(): Promise<SlashCommandOption[]>
+  /**
+   * Ferramentas do modelo para o `/tools` (T39): `tool.list({provider, model})`
+   * do SDK v1 (`GET /experimental/tool`), já convertidas por
+   * `buildToolsList` (`src/core/toolsList.ts`). `agent`/`mode` e o
+   * `config.get()` do servidor (SDK v1 `Config.permission`, com o
+   * `config.agent.<agente>.permission` activo a ganhar ao global) servem
+   * para anotar o efeito de permissão de cada tool
+   * (livre/automática/pergunta/negada/depende do comando) — a lista do
+   * servidor é por provider/modelo, não por agente. `tool.ids` entra só como
+   * reserva quando a lista falha ou vem vazia.
+   */
+  listTools(providerID: string, modelID: string, agent: AgentName, mode: PermissionMode): Promise<UiToolsList>
   /**
    * Modelos e limites de contexto de `config.providers` (SDK v1, uma só leitura
    * por ligação): a lista do seletor (T26) e a percentagem do cabeçalho (T15)

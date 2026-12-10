@@ -24,7 +24,17 @@ import {
   toUiSubagentTools,
 } from "./core/subagents"
 import { toUiTodos } from "./core/todos"
-import type { PermissionRequest, SessionSummary, SlashCommandOption, UiPart, UiTodo } from "./protocol"
+import { buildToolsList } from "./core/toolsList"
+import type {
+  AgentName,
+  PermissionMode,
+  PermissionRequest,
+  SessionSummary,
+  SlashCommandOption,
+  UiPart,
+  UiTodo,
+  UiToolsList,
+} from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
 
@@ -107,6 +117,58 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.command.list({ query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível listar os comandos: ${errText(res.error)}`)
     return toProjectSlashCommands(res.data)
+  }
+
+  async listTools(
+    providerID: string,
+    modelID: string,
+    agent: AgentName,
+    mode: PermissionMode,
+  ): Promise<UiToolsList> {
+    // Ferramentas do `/tools` (T39), endpoints experimentais do SDK v1:
+    // `tool.list` (GET /experimental/tool?provider=…&model=…) devolve os
+    // itens {id, description, parameters} DAQUELE modelo; `tool.ids`
+    // (GET /experimental/tool/ids) devolve todos os ids registados, sem
+    // filtro de modelo. Sonda real (e2e --tools, gateway/muse-ember):
+    // 12 itens na lista contra 14 ids — websearch e apply_patch só nos
+    // ids, e outro modelo (opencode-go/minimax-m4) dá 13 — por isso os
+    // ids nunca se juntam à lista quando ela responde: entrariam tools
+    // que o modelo não pode usar. Os ids são só a reserva, quando a
+    // lista falha ou não produz nenhuma tool (nomes sem descrição).
+    // A classificação de permissões sai do `config.get()` (SDK v1
+    // `Config.permission` + `config.agent.<agente>.permission`): é uma
+    // leitura em melhor esforço — sem ela valem as omissões do servidor
+    // no núcleo (allow, excepto edit negada no plano) e a lista continua
+    // a responder; a falha fica no canal de saída.
+    const label = `${providerID}/${modelID}`
+    let config: unknown
+    try {
+      const cfgRes = await this.client.config.get({ query: this.query })
+      if (!cfgRes.error && cfgRes.data) config = cfgRes.data
+      else this.output.appendLine(`[tools] config.get falhou (a usar as permissões por omissão): ${errText(cfgRes.error)}`)
+    } catch (err) {
+      this.output.appendLine(`[tools] config.get falhou (a usar as permissões por omissão): ${errText(err)}`)
+    }
+    const listRes = await this.client.tool.list({
+      query: { ...this.query, provider: providerID, model: modelID },
+    })
+    if (listRes.error) {
+      const idsRes = await this.client.tool.ids({ query: this.query })
+      if (!idsRes.error && idsRes.data && idsRes.data.length > 0) {
+        this.output.appendLine(
+          `[tools] tool.list (${label}) falhou: ${errText(listRes.error)}; a responder com os nomes de tool.ids`,
+        )
+        return buildToolsList({ modelID: label, agent, mode, ids: idsRes.data, config })
+      }
+      throw new Error(`Não foi possível listar as ferramentas de ${label}: ${errText(listRes.error)}`)
+    }
+    // ids em melhor esforço: alimenta a reserva do núcleo se a lista vier
+    // vazia, e uma falha aqui não derruba um `/tools` que a lista serviu.
+    let ids: string[] | undefined
+    const idsRes = await this.client.tool.ids({ query: this.query })
+    if (!idsRes.error && idsRes.data) ids = idsRes.data
+    else this.output.appendLine(`[tools] tool.ids falhou (ignorado): ${errText(idsRes.error)}`)
+    return buildToolsList({ modelID: label, agent, mode, tools: listRes.data, ids, config })
   }
 
   async providerCatalog(): Promise<ProviderCatalog> {

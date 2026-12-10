@@ -1912,8 +1912,8 @@ export class ChatViewProvider
   /**
    * Slash commands (T11). `/new`/`/sessions` reusam T10; `/plan`/`/build` mudam
    * o modo/agente (T14, `setPermissionMode`); `/model` abre um QuickPick (ou escolhe pelos
-   * argumentos). Os restantes exigem sessão idle e os que geram resposta
-   * mostram a invocação e deixam-na chegar por eventos.
+   * argumentos); `/tools` (T39) é local e só lê. Os restantes exigem sessão
+   * idle e os que geram resposta mostram a invocação e deixam-na chegar por eventos.
    */
   private async slash(name: string, args: string, modelID: string, agent: AgentName): Promise<void> {
     const parsed = parseSlash(`/${name}${args ? ` ${args}` : ""}`)
@@ -1938,6 +1938,10 @@ export class ChatViewProvider
         return
       case "model":
         return this.pickModel(parsed.args)
+      case "tools":
+        // `/tools` (T39): local, como `/model` — lista as ferramentas do
+        // modelo activo no chat e nunca é enviado ao servidor como prompt.
+        return this.showTools(modelID, agent)
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
     }
@@ -1964,6 +1968,42 @@ export class ChatViewProvider
     if (pick) {
       this.setActiveModel(pick.modelID)
       this.post({ type: "modelChanged", modelID: pick.modelID })
+    }
+  }
+
+  /**
+   * `/tools` (T39): lista, num bloco colapsável no chat, as ferramentas que
+   * o servidor dá ao modelo activo (`tool.list` da bridge), anotadas com o
+   * efeito do modo/agente actuais. É só leitura e local: não precisa de
+   * sessão parada (funciona com o agente ocupado), não mostra bolha de
+   * utilizador nem envia nada ao modelo, e os argumentos do comando são
+   * ignorados. O modelo é o do input (`modelID` do webview), com o activo
+   * da barra de estado como reserva; o agente efectivo é o do input, com o
+   * modo `plan` a contar sempre como agente `plan`.
+   */
+  private async showTools(modelID: string, agent: AgentName): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      const chosen =
+        typeof modelID === "string" && modelID.trim() ? modelID : this.activeModelID
+      const parsed = this.parseModel(chosen?.trim() || this.modelOptions()[0].modelID)
+      const effectiveAgent: AgentName =
+        agent === "plan" || this.permissionMode === "plan" ? "plan" : "build"
+      const list = await bridge.listTools(
+        parsed.providerID,
+        parsed.modelID,
+        effectiveAgent,
+        this.permissionMode,
+      )
+      if (this.bridge !== bridge) return
+      this.post({ type: "toolsList", list })
+    } catch (err) {
+      this.reportError(err, "listar ferramentas falhou")
     }
   }
 

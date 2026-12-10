@@ -4,7 +4,7 @@
  * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
  * o ficheiro existe e que houve pelo menos uma part `tool`.
  *
- * Sete cenários sequenciais, cada um com servidor, sessão e pasta de
+ * Oito cenários sequenciais, cada um com servidor, sessão e pasta de
  * trabalho própria (o servidor de um cenário é parado antes do seguinte
  * arrancar). Desde T06c essa pasta é `<os.tmpdir()>/opencode-vscode-e2e/<timestamp>/`,
  * fora de qualquer repositório: dentro do git, o OpenCode usa a raiz do repo
@@ -73,10 +73,26 @@
  *      `cleanCommitMessage`, apaga a sessão temporária no fim (sem
  *      verificar senão pela lista e por `session.get`) e confirma que o
  *      ficheiro ficou igual ao que estava em stage.
- * Pára no primeiro cenário que falhar. Sem argumentos corre os sete;
+ *   8. tools (T39) — sonda no servidor real os dois endpoints do `/tools`:
+ *      `tool.ids()` (`GET /experimental/tool/ids`) e `tool.list({provider,
+ *      model})` (`GET /experimental/tool`) com o modelo do cenário; regista
+ *      a forma real (contagens, chaves de cada item, uma amostra truncada,
+ *      a forma de `parameters` da tool `bash`, as diferenças entre os ids
+ *      e a lista, e o `config.permission` real (`config.get()`, com o
+ *      `config.agent.<agente>.permission` de build/plan, mais as regras
+ *      resolvidas de `app.agents` só em log)) e valida a conversão da
+ *      extensão (`buildToolsList` de `src/core/toolsList.ts`, alimentada com
+ *      essa config real) nos modos `acceptEdits`/`build` e `plan`/`plan`,
+ *      conferindo cada efeito com `expectedToolEffect` — calculado aqui, da
+ *      config crua, sem reutilizar o núcleo — e que a pseudo-tool interna
+ *      `invalid` sai da lista e da contagem do cabeçalho. Sem config forçada
+ *      o servidor real não traz `permission` (omissão confirmada: `allow`,
+ *      excepto `edit` negada no agente plan). Não envia nenhum prompt
+ *      (não custa pedidos ao modelo).
+ * Pára no primeiro cenário que falhar. Sem argumentos corre os oito;
  * `--permissions` corre só o segundo, `--accept-edits` só o terceiro,
  * `--slash` só o quarto, `--subagents` só o quinto, `--diff` só o sexto,
- * `--commit` só o sétimo.
+ * `--commit` só o sétimo, `--tools` só o oitavo.
  *
  * A variável `OPENCODE_CONFIG_CONTENT` existe no OpenCode 1.19.6: é o próprio
  * SDK (`@opencode-ai/sdk/dist/server.js`) que a passa ao `opencode serve` com
@@ -97,7 +113,8 @@
  * A conversão dos eventos usa `src/core/events.ts` (a mesma da extensão), o
  * cenário slash usa `src/core/slash.ts` e o acceptEdits usa a regra
  * `autoReply` de `src/core/permissions.ts`, importados diretamente: o Node 24
- * corre `.ts` sem compilar e esses módulos só têm imports de tipo. O arranque
+ * corre `.ts` sem compilar e esses módulos só têm imports de tipo; o cenário
+ * tools importa ainda `buildToolsList` de `src/core/toolsList.ts`. O arranque
  * do servidor espelha
  * `src/server.ts` (binário real no Windows, Basic auth, `/global/health`,
  * matar a árvore de processos).
@@ -153,6 +170,7 @@ import {
   toProjectSlashCommands,
   toServerMessageID,
 } from "../../src/core/slash.ts"
+import { buildToolsList, toolsListHeader } from "../../src/core/toolsList.ts"
 
 const HOST = "127.0.0.1"
 const PORT = Number(process.env.OPENCODE_E2E_PORT || 4097)
@@ -177,6 +195,46 @@ const BINARY = process.env.OPENCODE_BIN || "opencode"
 // `dist/server.js` passa por env ao `opencode serve`, e `permission.edit`/
 // `permission.bash` aceitam "ask" (tipo `Config` em `types.gen.d.ts`).
 const PERMISSIONS_CONFIG_CONTENT = JSON.stringify({ permission: { edit: "ask", bash: "ask" } })
+
+/**
+ * Classificação esperada de uma tool (T39, revisão) calculada AQUI, a partir
+ * da config CRUA que o servidor real devolveu (`config.get()`), de propósito
+ * sem reutilizar `src/core/toolsList.ts`: se o núcleo ler mal a config,
+ * mapear mal uma tool ou esconder mal a pseudo-tool `invalid`, a verificação
+ * do cenário `--tools` apanha-o contra estes valores.
+ * Regras (SDK v1 `Config.permission`): mapa tool -> chave `edit` (edit/write/
+ * patch/apply_patch/multiedit), `bash`, `webfetch`, resto sem chave; o
+ * `config.agent.<agente>.permission` do agente em uso ganha ao global;
+ * valor inválido cai para o nível seguinte; sem valor, a omissão confirmada
+ * no servidor real 1.19.6 (sonda `--tools`: `config.get()` sem `permission`,
+ * agentes resolvidos com `*` = allow no build e edit = deny no plan, e o
+ * cenário base a criar ficheiros sem pedidos) é `allow`, excepto a `edit`
+ * no contexto plan, que é `deny`. Por cima: `ask` da chave `edit` em modo
+ * `acceptEdits` é `auto`; mapa por comando da `bash` é `pattern`.
+ */
+function expectedToolEffect(name, mode, agent, config) {
+  const normalized = typeof name === "string" ? name.trim().toLowerCase().replace(/[\s-]+/g, "_") : ""
+  const editTools = new Set(["edit", "write", "patch", "apply_patch", "applypatch", "multiedit"])
+  const key = editTools.has(normalized) ? "edit" : normalized === "bash" || normalized === "webfetch" ? normalized : undefined
+  if (!key) return "free"
+  const isPlan = agent === "plan" || mode === "plan"
+  const lookupAgent = isPlan ? "plan" : agent
+  const records = [config?.agent?.[lookupAgent]?.permission, config?.permission]
+  for (const rec of records) {
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue
+    if (!Object.prototype.hasOwnProperty.call(rec, key)) continue
+    const raw = rec[key]
+    if (typeof raw === "string") {
+      const v = raw.trim().toLowerCase()
+      if (v === "allow") return "free"
+      if (v === "deny") return "deny"
+      if (v === "ask") return mode === "acceptEdits" && key === "edit" ? "auto" : "ask"
+      continue
+    }
+    if (key === "bash" && raw && typeof raw === "object" && !Array.isArray(raw)) return "pattern"
+  }
+  return key === "edit" && isPlan ? "deny" : "free"
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtureDir = path.join(here, "fixture")
@@ -418,6 +476,7 @@ async function runScenario(scenario) {
 
   // Estado visto nos eventos já convertidos por src/core/events.ts.
   let sessionID
+  let toolsResults // resultados da sonda tools (T39), para a verificação e o resumo
   let slashResults // resultados do cenário slash (T11), para a verificação e o resumo
   // Cenário diff (T20): entradas cruas dos eventos session.diff desta
   // sessão, por ordem, e o resultado validado no fim do prompt.
@@ -935,6 +994,193 @@ async function runScenario(scenario) {
   }
 
   /**
+   * Cenário tools (T39): sonda no servidor real os dois endpoints que o
+   * `/tools` usa — `tool.ids()` (GET /experimental/tool/ids) e
+   * `tool.list({provider, model})` (GET /experimental/tool) — e regista a
+   * forma real das respostas antes de validar a conversão da extensão
+   * (`buildToolsList`). Não envia prompt nenhum: `tool.list` só constrói as
+   * ferramentas do provider/modelo, por isso não custa pedidos ao modelo.
+   * Os erros dos endpoints ficam nos resultados (a verificação falha com
+   * eles), para a sonda deixar sempre a forma observada no log.
+   */
+  async function runToolsSteps(providerID, modelID) {
+    const results = {}
+    const modelLabel = `${providerID}/${modelID}`
+    log(`tools: a sondar tool.ids e tool.list para ${modelLabel} (${AGENT})`)
+    log(`tools: cliente expõe tool.ids=${typeof client.tool?.ids}, tool.list=${typeof client.tool?.list}`)
+
+    const idsRes = await client.tool.ids({ query })
+    results.idsError = idsRes.error ? errText(idsRes.error) : undefined
+    const ids = !idsRes.error && Array.isArray(idsRes.data) ? idsRes.data : []
+    results.idsTipo = Array.isArray(idsRes.data) ? "array" : typeof idsRes.data
+    results.idsCount = ids.length
+    results.ids = ids.filter((x) => typeof x === "string")
+    if (results.idsError) log(`tools: tool.ids falhou: ${results.idsError}`)
+    else log(`tools: tool.ids devolveu ${ids.length} id(s): ${results.ids.join(", ") || "(nenhum)"}`)
+
+    const listRes = await client.tool.list({ query: { ...query, provider: providerID, model: modelID } })
+    results.listError = listRes.error ? errText(listRes.error) : undefined
+    const rawList = !listRes.error && Array.isArray(listRes.data) ? listRes.data : []
+    results.listCount = rawList.length
+    const nameOf = (item) =>
+      item && typeof item === "object" ? (typeof item.id === "string" ? item.id : item.name) : undefined
+    results.listNames = rawList.map(nameOf).filter((n) => typeof n === "string" && n !== "")
+    results.itemKeys = rawList[0] && typeof rawList[0] === "object" ? Object.keys(rawList[0]) : []
+    if (results.listError) {
+      log(`tools: tool.list(${modelLabel}) falhou: ${results.listError}`)
+    } else {
+      log(`tools: tool.list(${modelLabel}) devolveu ${rawList.length} item(ns); chaves do 1.º: ${results.itemKeys.join(", ") || "(nenhuma)"}`)
+      for (const item of rawList.slice(0, 3)) {
+        log(`tools: item ${nameOf(item) ?? "?"} (truncado): ${truncate(safeJson(item), 700)}`)
+      }
+    }
+    const descLengths = rawList
+      .filter((i) => i && typeof i.description === "string")
+      .map((i) => i.description.length)
+    results.withDescription = descLengths.length
+    results.maxDescriptionLength = descLengths.length ? Math.max(...descLengths) : 0
+    log(
+      `tools: descrições em ${results.withDescription}/${rawList.length} item(ns) (máx. ${results.maxDescriptionLength} caracteres)`,
+    )
+    const bashRaw = rawList.find((i) => nameOf(i) === "bash")
+    results.bashParametersTipo = bashRaw ? (Array.isArray(bashRaw.parameters) ? "array" : typeof bashRaw.parameters) : "sem bash"
+    results.bashParametersKeys =
+      bashRaw && bashRaw.parameters && typeof bashRaw.parameters === "object" && !Array.isArray(bashRaw.parameters)
+        ? Object.keys(bashRaw.parameters)
+        : []
+    results.bashProperties =
+      bashRaw?.parameters && typeof bashRaw.parameters === "object" && !Array.isArray(bashRaw.parameters)
+        ? Object.keys(bashRaw.parameters.properties ?? {})
+        : []
+    if (bashRaw) {
+      log(
+        `tools: bash parameters (${results.bashParametersTipo}): chaves=${results.bashParametersKeys.join(", ") || "(nenhuma)"}; properties=${results.bashProperties.join(", ") || "(nenhuma)"}; amostra=${truncate(safeJson(bashRaw.parameters), 500)}`,
+      )
+    }
+    const listSet = new Set(results.listNames)
+    const idsSet = new Set(results.ids)
+    results.soNosIds = results.ids.filter((n) => !listSet.has(n))
+    results.soNaLista = results.listNames.filter((n) => !idsSet.has(n))
+    log(`tools: só nos ids (${results.soNosIds.length}): ${results.soNosIds.join(", ") || "(nenhum)"}`)
+    log(`tools: só na lista (${results.soNaLista.length}): ${results.soNaLista.join(", ") || "(nenhum)"}`)
+
+    // A lista depende do modelo? Sonda um segundo provider/modelo conhecido
+    // (só counts/nomes, sem o validar): se `tool.list` ignorar o modelo, os
+    // dois conjuntos são iguais e é a lista dos ids que manda.
+    const other = parseModelID("opencode-go/minimax-m4", "opencode-go")
+    const otherRes = await client.tool.list({
+      query: { ...query, provider: other.providerID, model: other.modelID },
+    })
+    results.otherError = otherRes.error ? errText(otherRes.error) : undefined
+    const otherNames =
+      !otherRes.error && Array.isArray(otherRes.data)
+        ? otherRes.data.map(nameOf).filter((n) => typeof n === "string" && n !== "")
+        : []
+    results.otherCount = otherNames.length
+    results.otherDifferent = otherNames.filter((n) => !listSet.has(n)).length + results.listNames.filter((n) => !otherNames.includes(n)).length
+    if (results.otherError) {
+      log(`tools: tool.list(opencode-go/minimax-m4) falhou: ${results.otherError}`)
+    } else {
+      log(
+        `tools: tool.list(opencode-go/minimax-m4) devolveu ${otherNames.length} item(ns); diferenças face a ${results.listNames.length}: ${results.otherDifferent}`,
+      )
+    }
+
+    // A config REAL do servidor (T39, revisão): `config.get()` (SDK v1
+    // `Config`) traz o `permission` global e o `config.agent.<nome>.permission`
+    // por agente que a classificação usa. Sem servidor com config forçada,
+    // os dois vêm em falta (`permission` ausente, `agent` vazio na sonda) —
+    // é esse facto, mais as regras resolvidas dos agentes abaixo, que fixa a
+    // omissão usada por `expectedToolEffect` (allow; edit negada no plan).
+    try {
+      const cfgRes = await client.config.get({ query })
+      results.configError = cfgRes.error ? errText(cfgRes.error) : undefined
+      results.configData = !cfgRes.error && cfgRes.data ? cfgRes.data : null
+      results.configPermission = results.configData?.permission ?? null
+      results.configAgentBuildPermission = results.configData?.agent?.build?.permission ?? null
+      results.configAgentPlanPermission = results.configData?.agent?.plan?.permission ?? null
+      if (results.configError) log(`tools: config.get falhou: ${results.configError}`)
+      else {
+        log(`tools: config.get ok (chaves: ${results.configData ? Object.keys(results.configData).join(", ") : "(sem dados)"})`)
+        log(`tools: config.permission=${truncate(safeJson(results.configPermission), 600)}`)
+        log(`tools: config.agent.build.permission=${truncate(safeJson(results.configAgentBuildPermission), 600)}`)
+        log(`tools: config.agent.plan.permission=${truncate(safeJson(results.configAgentPlanPermission), 600)}`)
+      }
+    } catch (e) {
+      results.configError = errText(e)
+      results.configData = null
+      log(`tools: config.get lançou: ${results.configError}`)
+    }
+    // Evidência da omissão nos agentes resolvidos (`app.agents`, só log): no
+    // binário instalado `permission` vem como lista de regras
+    // `{permission, pattern, action}` (a forma declarada no SDK v1 é um
+    // objecto — a sonda aceita as duas e filtra o que interessa às chaves).
+    try {
+      const agentsRes = await client.app.agents({ query })
+      const agents = !agentsRes.error && Array.isArray(agentsRes.data) ? agentsRes.data : []
+      results.agentsError = agentsRes.error ? errText(agentsRes.error) : undefined
+      results.resolvedAgentPermission = {}
+      for (const agentName of ["build", "plan"]) {
+        const found = agents.find((a) => a && a.name === agentName)
+        const raw = found?.permission
+        const relevant = Array.isArray(raw)
+          ? raw.filter((r) => r && ["*", "edit", "bash", "webfetch"].includes(r.permission))
+          : raw && typeof raw === "object"
+            ? raw
+            : null
+        results.resolvedAgentPermission[agentName] = relevant
+        log(
+          `tools: agente resolvido ${agentName}: permission(edit/bash/webfetch/*)=${truncate(safeJson(relevant), 600)}`,
+        )
+      }
+      if (results.agentsError) log(`tools: app.agents falhou: ${results.agentsError}`)
+    } catch (e) {
+      results.agentsError = errText(e)
+      log(`tools: app.agents lançou: ${results.agentsError}`)
+    }
+
+    // Conversão da extensão nos dois contextos que importam (T39/T14), com a
+    // config crua do servidor real que se acabou de ler.
+    const built = buildToolsList({
+      modelID: modelLabel,
+      agent: "build",
+      mode: "acceptEdits",
+      tools: rawList,
+      ids: results.ids,
+      config: results.configData,
+    })
+    const builtPlan = buildToolsList({
+      modelID: modelLabel,
+      agent: "plan",
+      mode: "plan",
+      tools: rawList,
+      ids: results.ids,
+      config: results.configData,
+    })
+    results.header = toolsListHeader(built)
+    results.summary = built.summary
+    results.planSummary = builtPlan.summary
+    results.builtNames = built.tools.map((t) => t.name)
+    results.withParameters = built.tools.filter((t) => t.parameters.length > 0).map((t) => t.name)
+    results.withDescriptionSummary = built.tools.filter((t) => t.description && t.summary).length
+    results.descriptionSemResumo = built.tools.filter((t) => t.description && !t.summary).map((t) => t.name)
+    const effectOf = (listBuilt, name) => listBuilt.tools.find((t) => t.name === name)?.permission
+    const paramsOf = (name) => built.tools.find((t) => t.name === name)?.parameters ?? []
+    results.bashParameters = paramsOf("bash")
+    results.editAcceptEdits = effectOf(built, "edit")
+    results.editPlan = effectOf(builtPlan, "edit")
+    results.effectsAcceptEdits = Object.fromEntries(built.tools.map((t) => [t.name, t.permission]))
+    results.effectsPlan = Object.fromEntries(builtPlan.tools.map((t) => [t.name, t.permission]))
+    results.planNames = builtPlan.tools.map((t) => t.name)
+    for (const t of built.tools) {
+      log(`tools: ${t.name} — ${truncate(t.summary || "(sem descrição)", 160)} [parâmetros: ${t.parameters.join(", ") || "(nenhum)"}; ${t.permission}]`)
+    }
+    log(`tools: cabeçalho=${JSON.stringify(results.header)}; resumo acceptEdits/build=${JSON.stringify(results.summary)}`)
+    log(`tools: resumo plan/plan=${JSON.stringify(results.planSummary)}`)
+    return results
+  }
+
+  /**
    * Cenário commit (T25): gera a mensagem a partir do diff em stage como a
    * extensão — sessão temporária nova com o agente `plan` (sem ferramentas
    * que mexam em ficheiros), diff dentro do prompt
@@ -1064,6 +1310,8 @@ async function runScenario(scenario) {
     const { providerID, modelID } = parseModelID(MODEL, "opencode-go")
     if (scenario.slash) {
       slashResults = await runSlashSteps(providerID, modelID)
+    } else if (scenario.tools) {
+      toolsResults = await runToolsSteps(providerID, modelID)
     } else if (scenario.commit) {
       commitResults = await runCommitSteps()
     } else {
@@ -1327,6 +1575,68 @@ async function runScenario(scenario) {
     for (const id of bashNotAutoApproved) {
       if (editAlwaysAnswered.has(id)) problems.push(`pedido bash ${id} foi auto-aprovado pela regra`)
     }
+  } else if (scenario.tools) {
+    if (!toolsResults) {
+      problems.push("tools: sem resultados (a sonda de tool.ids/tool.list não correu)")
+    } else {
+      if (toolsResults.listError) {
+        problems.push(`tools: tool.list(${MODEL}) falhou: ${toolsResults.listError}`)
+      }
+      if (toolsResults.idsError) {
+        problems.push(`tools: tool.ids falhou: ${toolsResults.idsError}`)
+      }
+      if (!toolsResults.listError && toolsResults.builtNames.length === 0) {
+        problems.push("tools: a conversão da extensão não produziu nenhuma tool da lista do servidor")
+      }
+      if (toolsResults.descriptionSemResumo.length > 0) {
+        problems.push(
+          `tools: descrições sem primeira frase depois da conversão: ${toolsResults.descriptionSemResumo.join(", ")}`,
+        )
+      }
+      if (toolsResults.builtNames.length > 0 && toolsResults.withParameters.length === 0) {
+        problems.push("tools: nenhuma tool convertida traz nomes de parâmetros do esquema do servidor")
+      }
+      if (toolsResults.builtNames.includes("bash") && !toolsResults.bashParameters.includes("command")) {
+        problems.push(
+          `tools: os parâmetros da bash deviam incluir "command", têm: ${toolsResults.bashParameters.join(", ") || "(nenhum)"}`,
+        )
+      }
+      if (toolsResults.configError) {
+        problems.push(`tools: config.get falhou (sem ela não há classificação contra a config real): ${toolsResults.configError}`)
+      }
+      // A pseudo-tool interna `invalid` sai da lista convertida (e de N, no
+      // cabeçalho), nas duas conversões.
+      if (toolsResults.builtNames.includes("invalid") || (toolsResults.planNames ?? []).includes("invalid")) {
+        problems.push(
+          `tools: a pseudo-tool invalid devia estar escondida; convertidas acceptEdits/build: ${toolsResults.builtNames.join(", ")}; plan/plan: ${(toolsResults.planNames ?? []).join(", ")}`,
+        )
+      }
+      // Classificação contra a config REAL: cada efeito convertido tem de
+      // bater com `expectedToolEffect` (calculado aqui da config crua, sem
+      // reutilizar o núcleo) nos dois contextos. Com a config por omissão do
+      // servidor (sem `permission`), isto dá: tudo `free` no build — a
+      // `edit` incluída, porque `allow` não precisa de auto-aprovação — e
+      // `free` excepto as de edição `deny` no plan.
+      for (const [label, effects, mode, agent] of [
+        ["acceptEdits/build", toolsResults.effectsAcceptEdits ?? {}, "acceptEdits", "build"],
+        ["plan/plan", toolsResults.effectsPlan ?? {}, "plan", "plan"],
+      ]) {
+        for (const [name, effect] of Object.entries(effects)) {
+          const expected = expectedToolEffect(name, mode, agent, toolsResults.configData)
+          if (effect !== expected) {
+            problems.push(
+              `tools: ${name} em ${label} devia ser "${expected}" pela config real (permission=${JSON.stringify(toolsResults.configPermission ?? null)}, agent.build=${JSON.stringify(toolsResults.configAgentBuildPermission ?? null)}, agent.plan=${JSON.stringify(toolsResults.configAgentPlanPermission ?? null)}), é "${effect ?? "(sem efeito)"}"`,
+            )
+          }
+        }
+      }
+      const expectedHeader = `Tools · ${MODEL} · ${toolsResults.builtNames.length}`
+      if (toolsResults.header !== expectedHeader) {
+        problems.push(
+          `tools: cabeçalho inesperado: ${JSON.stringify(toolsResults.header)}, esperado ${JSON.stringify(expectedHeader)} (N sem a invalid)`,
+        )
+      }
+    }
   } else if (!scenario.subagents && !scenario.diff && !scenario.commit) {
     const helloPath = path.join(workDir, "hello.txt")
     if (!fs.existsSync(helloPath)) {
@@ -1463,7 +1773,21 @@ async function runScenario(scenario) {
 
   if (problems.length) throw new Error(problems.join("\n  - "))
 
-  if (scenario.slash) {
+  if (scenario.tools) {
+    const r = toolsResults ?? {}
+    log(
+      `tools: tool.ids ${r.idsError ? `falhou (${r.idsError})` : `com ${r.idsCount} id(s)`}; tool.list(${MODEL}) ${r.listError ? `falhou (${r.listError})` : `com ${r.listCount} item(ns)`} (chaves do 1.º: ${r.itemKeys?.join(", ") || "?"})`,
+    )
+    log(
+      `tools: ${r.builtNames?.length ?? "?"} tool(s) convertidas (${r.builtNames?.join(", ") || "?"}); com parâmetros: ${r.withParameters?.join(", ") || "(nenhuma)"}; só nos ids: ${r.soNosIds?.join(", ") || "(nenhum)"}; só na lista: ${r.soNaLista?.join(", ") || "(nenhum)"}`,
+    )
+    log(
+      `tools: cabeçalho ${JSON.stringify(r.header)}; acceptEdits/build: ${JSON.stringify(r.summary)}; plan/plan: ${JSON.stringify(r.planSummary)} (bash: ${r.bashParameters?.join(", ") || "?"}; parâmetros crus da bash: tipo ${r.bashParametersTipo}, chaves ${r.bashParametersKeys?.join(", ") || "properties"})`,
+    )
+    log(
+      `tools: config real — permission=${JSON.stringify(r.configPermission ?? null)}, agent.build.permission=${JSON.stringify(r.configAgentBuildPermission ?? null)}, agent.plan.permission=${JSON.stringify(r.configAgentPlanPermission ?? null)}; efeitos conferidos contra ela nos dois contextos (invalid escondida)`,
+    )
+  } else if (scenario.slash) {
     const r = slashResults ?? {}
     log(
       `slash a) GET /command: ${r.commandList?.raw} comando(s) crus -> ${r.commandList?.project?.length ?? "?"} do projeto (${r.commandList?.project?.join(", ") || "nenhum"})`,
@@ -1559,6 +1883,7 @@ const SCENARIOS = [
   { name: "subagentes (T16)", title: "e2e subagents (T16)", subagents: true },
   { name: "diff (T20)", title: "e2e diff (T20)", diff: true },
   { name: "commit (T25)", title: "e2e commit (T25)", commit: true },
+  { name: "tools (T39)", title: "e2e tools (T39)", tools: true },
 ]
 
 try {
@@ -1570,11 +1895,12 @@ try {
       a !== "--accept-edits" &&
       a !== "--subagents" &&
       a !== "--diff" &&
-      a !== "--commit",
+      a !== "--commit" &&
+      a !== "--tools",
   )
   if (unknown.length) {
     throw new Error(
-      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit]`,
+      `argumento(s) desconhecido(s): ${unknown.join(", ")} — uso: node test/e2e/server-smoke.mjs [--permissions] [--accept-edits] [--slash] [--subagents] [--diff] [--commit] [--tools]`,
     )
   }
   const onlyPermissions = args.includes("--permissions")
@@ -1583,8 +1909,9 @@ try {
   const onlySubagents = args.includes("--subagents")
   const onlyDiff = args.includes("--diff")
   const onlyCommit = args.includes("--commit")
+  const onlyTools = args.includes("--tools")
   const scenarios =
-    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents || onlyDiff || onlyCommit
+    onlyPermissions || onlyAcceptEdits || onlySlash || onlySubagents || onlyDiff || onlyCommit || onlyTools
       ? SCENARIOS.filter(
           (s) =>
             (onlyPermissions && s.requirePermission) ||
@@ -1592,7 +1919,8 @@ try {
             (onlySlash && s.slash) ||
             (onlySubagents && s.subagents) ||
             (onlyDiff && s.diff) ||
-            (onlyCommit && s.commit),
+            (onlyCommit && s.commit) ||
+            (onlyTools && s.tools),
         )
       : SCENARIOS
   for (const scenario of scenarios) await runScenario(scenario)

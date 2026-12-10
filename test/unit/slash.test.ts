@@ -38,6 +38,7 @@ test("parseSlash: cada incorporado tem a sua espécie, sem argumentos", () => {
     ["/model", "model"],
     ["/plan", "plan"],
     ["/build", "build"],
+    ["/tools", "tools"],
     ["/undo", "undo"],
     ["/redo", "redo"],
     ["/init", "init"],
@@ -107,6 +108,7 @@ test("toProjectSlashCommands: converte a forma do SDK e ordena por nome", () => 
 
 test("toProjectSlashCommands: descarta inválidos, incorporados e repetidos", () => {
   const out = toProjectSlashCommands([
+    { name: "tools", description: "Do projeto" },
     { name: "new", description: "Do projeto" },
     { name: "/PLAN" },
     { name: "rever", description: "Primeira" },
@@ -157,6 +159,13 @@ test("filterSlashCommands: procura na descrição sem diacríticos; sem casos de
   assert.deepEqual(filterSlashCommands(commands, "sessoes").map((c) => c.name), ["sessions"])
   assert.deepEqual(filterSlashCommands(commands, "diff").map((c) => c.name), ["rever"])
   assert.deepEqual(filterSlashCommands(commands, "zzz"), [])
+})
+
+test("catálogo de incorporados: /tools aparece no menu (T39)", () => {
+  const tools = BUILTIN_SLASH_COMMANDS.find((c) => c.name === "tools")
+  assert.deepEqual(tools, { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" })
+  assert.deepEqual(filterSlashCommands([...BUILTIN_SLASH_COMMANDS], "tools").map((c) => c.name), ["tools"])
+  assert.deepEqual(filterSlashCommands([...BUILTIN_SLASH_COMMANDS], "TOOL").map((c) => c.name), ["tools"])
 })
 
 // ---------- auxiliares do undo/redo ----------

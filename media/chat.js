@@ -12,6 +12,7 @@
     { name: "model", description: "Escolher o modelo", source: "builtin" },
     { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
     { name: "build", description: "Mudar para o agente build", source: "builtin" },
+    { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" },
     { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
     { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
     { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
@@ -2306,6 +2307,84 @@
     withScroll(() => list.append(h("div", cls, text)))
   }
 
+  // ---------- ferramentas do modelo (/tools, T39) ----------
+  // A lista vem já convertida e anotada da extensão (src/core/toolsList.ts);
+  // aqui só se pinta o bloco colapsável, tudo por textContent. O cabeçalho
+  // (`Tools · <modelo> · N`) e o rótulo de cada efeito duplicam o núcleo.
+  function toolEffectLabel(effect) {
+    return (
+      { free: "livre", auto: "automática", ask: "pergunta", deny: "negada", pattern: "depende do comando" }[effect] ||
+      "pergunta"
+    )
+  }
+  function renderToolsList(toolsListData) {
+    if (!toolsListData || typeof toolsListData !== "object") return
+    // Defensivo: a pseudo-tool interna `invalid` nunca se mostra nem conta.
+    const tools = (Array.isArray(toolsListData.tools) ? toolsListData.tools : []).filter(
+      (t) => t && typeof t.name === "string" && t.name && t.name.trim().toLowerCase() !== "invalid",
+    )
+    const modelID = typeof toolsListData.modelID === "string" ? toolsListData.modelID : ""
+    const headerText = "Tools · " + (modelID ? modelID + " · " : "") + tools.length
+    withScroll(() => {
+      const box = h("div", "tools-list-block")
+      const body = h("div", "tools-body")
+      const head = h("button", "tool-line tools-head")
+      head.type = "button"
+      const headLabel = (open) => headerText + ". " + (open ? "Esconder ferramentas" : "Mostrar ferramentas")
+      head.setAttribute("aria-expanded", "true")
+      head.setAttribute("aria-label", headLabel(true))
+      const dot = h("span", "tools-dot")
+      dot.setAttribute("aria-hidden", "true")
+      head.append(dot, h("span", "tool-verb", headerText))
+      head.addEventListener("click", () => {
+        const hidden = body.classList.toggle("hidden")
+        head.setAttribute("aria-expanded", String(!hidden))
+        head.setAttribute("aria-label", headLabel(!hidden))
+      })
+      box.append(head)
+      if (typeof toolsListData.summary === "string" && toolsListData.summary) {
+        body.append(h("div", "tools-summary", toolsListData.summary))
+      }
+      let shown = 0
+      for (const t of tools) {
+        if (!t || typeof t.name !== "string" || !t.name) continue
+        shown++
+        const summary = typeof t.summary === "string" ? t.summary : ""
+        const effect = ["free", "auto", "ask", "deny", "pattern"].includes(t.permission) ? t.permission : "ask"
+        const effectLabel = toolEffectLabel(effect)
+        const item = h("div", "tools-item")
+        const row = h("button", "tool-line tools-row")
+        row.type = "button"
+        const rowLabel = (open) =>
+          t.name + (summary ? ". " + summary : "") + ". " + effectLabel + ". " + (open ? "Esconder detalhes" : "Mostrar detalhes")
+        row.setAttribute("aria-expanded", "false")
+        row.setAttribute("aria-label", rowLabel(false))
+        row.title = t.name
+        row.append(h("span", "tool-verb tools-name", t.name))
+        if (summary) row.append(h("span", "tool-arg", summary))
+        row.append(h("span", "tool-extra tools-effect effect-" + effect, effectLabel))
+        const detail = h("div", "tool-expanded tools-detail hidden")
+        detail.append(h("div", "label", "Descrição"))
+        const description =
+          typeof t.description === "string" && t.description ? t.description : summary || "Sem descrição."
+        detail.append(h("pre", "tools-description", description))
+        detail.append(h("div", "label", "Parâmetros"))
+        const params = Array.isArray(t.parameters) ? t.parameters.filter((p) => typeof p === "string" && p) : []
+        detail.append(h("div", "tools-params", params.length ? params.join(", ") : "Sem parâmetros."))
+        row.addEventListener("click", () => {
+          const hidden = detail.classList.toggle("hidden")
+          row.setAttribute("aria-expanded", String(!hidden))
+          row.setAttribute("aria-label", rowLabel(!hidden))
+        })
+        item.append(row, detail)
+        body.append(item)
+      }
+      if (shown === 0) body.append(h("div", "tool-child-empty", "Nenhuma ferramenta para este modelo."))
+      box.append(body)
+      list.append(box)
+    })
+  }
+
   // ---------- copiar código e abrir ligações ----------
   list.addEventListener("click", (ev) => {
     const closest = ev.target.closest ? (sel) => ev.target.closest(sel) : () => null
@@ -2486,6 +2565,9 @@
       case "fileChanges":
         S.changes = Array.isArray(m.files) ? m.files : []
         renderChanges()
+        break
+      case "toolsList":
+        renderToolsList(m.list)
         break
       case "queueChanged":
         S.queue = Array.isArray(m.items) ? m.items : []

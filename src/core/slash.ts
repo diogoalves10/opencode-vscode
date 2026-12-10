@@ -19,6 +19,7 @@ export type SlashKind =
   | "model"
   | "plan"
   | "build"
+  | "tools"
   | "undo"
   | "redo"
   | "init"
@@ -40,6 +41,7 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   model: "model",
   plan: "plan",
   build: "build",
+  tools: "tools",
   undo: "undo",
   redo: "redo",
   init: "init",
@@ -53,6 +55,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "model", description: "Escolher o modelo", source: "builtin" },
   { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
   { name: "build", description: "Mudar para o agente build", source: "builtin" },
+  { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" },
   { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
   { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
   { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
