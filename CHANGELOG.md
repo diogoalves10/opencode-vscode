@@ -2,6 +2,11 @@
 
 Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
+## [0.5.0] - 2026-12-10
+
+- Botão de esforço na barra do compositor: pílula `⚡ <variante>` (ou `Padrão`) logo a seguir à do modelo, escondida quando o modelo não declara `variants`; menu com `Padrão` primeiro e as variantes pela escala conhecida (`none` … `max`), escolha guardada por modelo e variante mostrada no total de cada turno. Novo comando local `/effort` e comando `opencodeChat.cycleEffort`, sem atalho de teclado por omissão. O README passa a mostrar como declarar `variants` (ex.: `reasoningEffort`) para providers personalizados no `opencode.jsonc`.
+- Chat num separador do editor, ao estilo Claude Code: o botão no título do editor e o comando `opencodeChat.openInEditor` abrem uma conversa nova em separador; o botão no título da sidebar move a conversa atual para um separador (a sidebar começa uma sessão nova). Cada separador é uma conversa independente (sessão, estado do compositor, fila, permissões e alterações próprias) sobre o mesmo servidor, com os eventos encaminhados por sessão; os separadores sobrevivem a um reload da janela e fechar um separador deixa as permissões pendentes por responder no servidor.
+
 ## [0.4.0] - 2026-12-10
 
 - Tools compactas ao estilo Claude Code: uma linha por tool (estado, verbo e argumento curto), resumo `⎿` de uma linha, tools de leitura agrupadas, linha `Task` compacta e um único total de tokens/custo por turno.

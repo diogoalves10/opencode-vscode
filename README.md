@@ -32,11 +32,34 @@ Por baixo da caixa de texto há uma barra única, da esquerda para a direita:
 - **tempo da sessão**: tempo decorrido desde a primeira mensagem da sessão ativa (ex.: `57m`), atualizado a cada minuto;
 - **pílula de subagentes**: `● N subagentes` (`1 subagente` no singular), com o número de subagentes (tools `task`) a correr agora e o ponto aceso quando esse número é maior que zero; um clique mostra a lista de subagentes da sessão (título e estado) e clicar numa entrada foca a linha da tool `task` desse subagente na conversa;
 - **pílula do modelo**: nome curto do modelo ativo; um clique abre o seletor de modelos;
-- **pílula do esforço** (logo a seguir à do modelo, só quando o modelo ativo oferece variantes de esforço): mostra a variante guardada desse modelo (ex.: `⚡ high`) ou `Padrão`; um clique abre um menu com `Padrão` e as variantes do modelo, por ordem do servidor — a escolha vale para os prompts seguintes desse modelo, fica guardada por modelo (mudar de modelo repõe a escolha dele) e aparece também na linha de total de cada turno (ex.: `in 35k · out 167 · $0,00 · high`);
+- **pílula do esforço** (logo a seguir à do modelo, só quando o modelo ativo tem variantes de esforço declaradas — `variants` em `config.providers`; sem essa declaração, a pílula fica escondida): mostra a variante guardada desse modelo (ex.: `⚡ high`) ou `Padrão`; um clique abre um menu com `Padrão` primeiro e as variantes do modelo pela escala conhecida (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; nomes fora dessa escala ficam depois, pela ordem do servidor) — a escolha vale para os prompts seguintes desse modelo, fica guardada por modelo (mudar de modelo repõe a escolha dele) e aparece também na linha de total de cada turno (ex.: `in 35k · out 167 · $0,00 · high`);
 - **pílula do modo** (à direita): ícone e nome do modo de permissão atual (`Perguntar`, `Aceitar edições` ou `Plan`); um clique alterna o modo, como o `Shift+Tab` no input;
 - **enviar**: a seta para cima envia (ou põe em fila, se o agente estiver ocupado); durante um turno vira o botão de parar.
 
 O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo **Plan** põe o agente `plan` e sair dele volta ao agente `build`, por isso já não há botões Build/Plan nem seletores de modelo/modo duplicados no cabeçalho. A barra de estado do VS Code mantém-se (estado do servidor e modelo ativo; um clique foca o chat).
+
+### Declarar variantes de esforço num modelo
+
+- A pílula do esforço só aparece quando o modelo ativo traz `variants` em `config.providers`. Para declarar variantes num provider personalizado (ou acrescentá-las a um modelo de um provider existente), define `provider.<provider>.models.<modelo>.variants` no `opencode.jsonc`: cada chave é o nome da variante que aparece no menu (`low`, `high`, …) e cada valor são as opções passadas ao provider quando essa variante é escolhida — por exemplo, `reasoningEffort` nos providers compatíveis com OpenAI:
+
+```jsonc
+{
+  "provider": {
+    "gateway": {
+      "models": {
+        "muse-ember": {
+          "variants": {
+            "low": { "reasoningEffort": "low" },
+            "high": { "reasoningEffort": "high" }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+- A extensão só lê os nomes das chaves de `variants`; é o servidor OpenCode que, ao receber a variante escolhida no prompt, junta essas opções às do modelo antes de chamar o provider. Os modelos sem `variants` não têm escolha de esforço (a pílula fica escondida); ver também `/effort` e o comando `OpenCode: Alternar esforço` em "Comandos de barra" e "Atalhos e comandos".
 
 ### Sessões
 
@@ -45,7 +68,7 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 
 ### Chat num separador do editor
 
-- O botão no título do editor (e o comando `OpenCode: Abrir chat num separador`) abre a mesma conversa como **separador do editor**, ao lado do ficheiro activo. Cada separador é uma conversa independente, com a sua própria sessão, fila de mensagens, permissões e alterações; podes ter vários abertos ao mesmo tempo que a sidebar, cada um a pintar só a sua sessão.
+- O botão no título do editor (e o comando `OpenCode: Abrir chat num separador`) abre uma **conversa nova** como **separador do editor**, ao lado do ficheiro activo (ou na coluna activa quando não há editor aberto). Cada separador é uma conversa independente, com a sua própria sessão, estado do compositor, fila de mensagens, permissões e alterações; podes ter vários abertos ao mesmo tempo que a sidebar, cada um a pintar só a sua sessão.
 - O botão no título da sidebar **move a conversa atual para um separador**: o separador continua a mesma sessão e a sidebar começa uma sessão nova.
 - Os separadores sobrevivem a um reload da janela do VS Code: ao reabrir, cada um volta a ligar-se à sessão que tinha. Fechar um separador não apaga a sessão no servidor nem rejeita permissões pendentes — ficam por responder no servidor e voltam a aparecer se reabrires essa sessão (na lista de sessões, por exemplo).
 
@@ -143,7 +166,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - `OpenCode: Alteração seguinte` (`opencodeChat.nextChange`) e `OpenCode: Alteração anterior` (`opencodeChat.previousChange`) saltam entre os blocos de alteração do agente no editor ativo (ver "Alterações no editor"). **Sem atalho de teclado por omissão**: atribui-lhes um nas Definições do teclado se quiseres.
 - `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor.
 - `OpenCode: Abrir chat num separador` (`opencodeChat.openInEditor`) abre uma conversa nova num separador do editor; o mesmo botão está no título do editor. Na sidebar, o botão homónimo move a conversa atual para um separador (a sidebar começa uma sessão nova). **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
-- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`.
+- `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`, `OpenCode: Abrir chat num separador`.
 
 ## Definições
 
