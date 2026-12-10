@@ -99,6 +99,7 @@ import {
   type QueuedSend,
 } from "./core/queue"
 import { cleanMaxSessions, sessionListItems, sessionsToPrune } from "./core/sessions"
+import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
 import type {
   AgentName,
@@ -1623,15 +1624,26 @@ export class ConversationController implements vscode.Disposable {
     response: "once" | "always" | "reject",
   ): Promise<void> {
     const bridge = this.bridge
+    const fromSubagent =
+      typeof sessionID === "string" && this.runtime.ancestry.isDescendantOf(sessionID, this.sessionID)
     const invalid = validatePermissionReply({
       activeSessionID: this.sessionID,
       hasBridge: bridge !== undefined,
       sessionID,
       permissionID,
+      fromSubagent,
     })
     if (invalid) {
       this.failPermissionReply(permissionID, invalid)
       return
+    }
+    // "Permitir sempre" (no pai ou num subagente) passa a valer para os
+    // subagentes desta conversa: herança das permissões do pai.
+    const request = this.pending.get(permissionID)
+    if (response === "always" && request && this.sessionID) {
+      // O que o servidor guarda com "sempre" é `always`; sem ele, os padrões pedidos.
+      const granted = request.always?.length ? request.always : (request.patterns ?? [])
+      this.runtime.grants.grant(this.sessionID, request.type, granted)
     }
     try {
       await bridge?.replyPermission(sessionID, permissionID, response)
@@ -2266,6 +2278,47 @@ export class ConversationController implements vscode.Disposable {
       return
     }
     void this.autoReplyPermission(request, response)
+  }
+
+  /**
+   * Pedido de um subagente desta conversa (encaminhado pelo runtime). Os
+   * subagentes herdam as permissões do pai: um "Permitir sempre" já dado
+   * nesta conversa para o mesmo tipo e padrões aprova sem perguntar; depois
+   * vale o modo da conversa (`autoReply`); senão o cartão aparece aqui, com
+   * o nome do subagente, e a resposta vai para a sessão filha.
+   */
+  onSubagentPermission(request: PermissionRequest): void {
+    const root = this.sessionID
+    if (!root || !this.runtime.ancestry.isDescendantOf(request.sessionID, root)) return
+    const asked = request.patterns?.length ? request.patterns : (request.always ?? [])
+    const inherited = this.runtime.grants.matches(root, request.type, asked)
+      ? ("always" as const)
+      : autoReply(this.permissionMode, request.type)
+    if (inherited) {
+      void this.replySubagentPermission(request, inherited)
+      return
+    }
+    this.pending.add(request, true)
+    this.post({ type: "permission", request })
+  }
+
+  /** Responde sem perguntar a um pedido de subagente; se falhar, mostra o cartão. */
+  private async replySubagentPermission(request: PermissionRequest, response: "always"): Promise<void> {
+    if (this.autoReplied.has(request.id)) return
+    const bridge = this.bridge
+    if (!bridge) return
+    this.autoReplied.add(request.id)
+    try {
+      await bridge.replyPermission(request.sessionID, request.id, response)
+      this.output.appendLine(
+        `[chat] permissão ${request.type} do subagente ${request.subagent ?? request.sessionID} aprovada (herdada da conversa): ${request.id}`,
+      )
+    } catch (err) {
+      this.autoReplied.delete(request.id)
+      this.output.appendLine(`[chat] auto-resposta à permissão do subagente falhou: ${errorMessage(err)}`)
+      this.pending.add(request, true)
+      this.post({ type: "permission", request })
+    }
   }
 
   /**
@@ -3873,8 +3926,11 @@ export class ConversationController implements vscode.Disposable {
       return
     }
     const sid = ev.kind === "permission" ? ev.request.sessionID : ev.sessionID
+    // Resolução de um pedido de subagente que esta conversa tem pendente.
+    const subagentResolution =
+      ev.kind === "permissionResolved" && sid !== this.sessionID && this.pending.get(ev.permissionID) !== undefined
     // Eventos sem sessão só valem enquanto está ocupado.
-    if (sid === undefined ? !this.busy : sid !== this.sessionID) return
+    if (!subagentResolution && (sid === undefined ? !this.busy : sid !== this.sessionID)) return
     if (ev.kind === "status") {
       this.busy = ev.state === "busy"
       this.setServerActivity(ev.state === "busy" ? "busy" : "ready")
@@ -4025,6 +4081,10 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   private assignChain: Promise<void> = Promise.resolve()
   /** Cadeia que serializa a limpeza das sessões antigas (uma de cada vez). */
   private pruneChain: Promise<void> = Promise.resolve()
+  /** Sessões filhas (subagentes) -> pai, aprendidas ao encaminhar permissões. */
+  readonly ancestry = new SessionAncestry()
+  /** "Permitir sempre" por conversa (sessão raiz), herdados pelos subagentes. */
+  readonly grants = new InheritedGrants()
   private readonly exitSub: vscode.Disposable
   private readonly terminalCloseSub: vscode.Disposable
   private disposed = false
@@ -4406,6 +4466,11 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       for (const c of this.controllers.values()) c.onEvent(ev)
       return
     }
+    if (ev.kind === "permission" && ev.request.sessionID && this.registry.ownerOf(ev.request.sessionID) === undefined) {
+      // Sessão sem dono: normalmente um subagente. Sobe até à conversa dona.
+      void this.routeSubagentPermission(ev.request)
+      return
+    }
     const snapshots = [...this.controllers.values()].map((c) => ({
       id: c.id,
       sessionID: c.activeSessionID,
@@ -4414,6 +4479,46 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     }))
     for (const id of routeEvent(ev, snapshots)) {
       this.controllers.get(id)?.onEvent(ev)
+    }
+  }
+
+  /**
+   * Pedido de permissão de uma sessão que nenhuma conversa possui (um
+   * subagente, sessão filha de uma tool `task`): sobe pelo `parentID`
+   * (`session.get`, guardado em `ancestry`) até uma sessão com dono e entrega
+   * o pedido a essa conversa. Sem dono em toda a cadeia, fica só no log —
+   * como antes, mas agora com aviso.
+   */
+  private async routeSubagentPermission(request: PermissionRequest): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) return
+    const child = request.sessionID
+    let title = ""
+    let current = child
+    try {
+      for (let depth = 0; depth < 8; depth++) {
+        let parent = this.ancestry.parent(current)
+        if (parent === undefined) {
+          const info = await bridge.sessionParent(current)
+          if (this.bridge !== bridge) return
+          if (current === child) title = info.title
+          if (!info.parentID) break
+          this.ancestry.link(current, info.parentID)
+          parent = info.parentID
+        }
+        const ownerID = this.registry.ownerOf(parent)
+        if (ownerID !== undefined) {
+          const owner = this.controllers.get(ownerID)
+          if (owner) {
+            owner.onSubagentPermission(title ? { ...request, subagent: title } : request)
+            return
+          }
+        }
+        current = parent
+      }
+      this.output.appendLine(`[chat] pedido de permissão ${request.id} da sessão ${child} sem conversa dona: ignorado`)
+    } catch (err) {
+      this.output.appendLine(`[chat] encaminhar permissão do subagente falhou: ${errorMessage(err)}`)
     }
   }
 

@@ -300,6 +300,9 @@ test("toPermissionRequestAny: permission.asked (edit/hello.txt do T06b) vira Per
     title: "edit: e2e/exemplo/hello.txt",
     // detail = patterns juntos; o diff não entra inteiro
     detail: "hello.txt",
+    // padrões pedidos e os que o "sempre" guarda (herança para subagentes)
+    patterns: ["hello.txt"],
+    always: ["hello.txt"],
   })
   assert.ok((req.detail?.length ?? 0) <= 501)
   assert.ok(!(req.detail ?? "").includes("+ola"))
@@ -337,6 +340,7 @@ test("toPermissionRequestAny: permission.asked de bash usa metadata.command como
     type: "bash",
     title: "bash",
     detail: "echo ola > hello.txt",
+    always: ["echo ola *"],
   })
 })
 
@@ -380,6 +384,7 @@ test("toPermissionRequestAny: forma v1 (permission.updated) mantém type/title/p
     type: "edit",
     title: "Editar ficheiro",
     detail: "src/a.ts, src/b.ts",
+    patterns: ["src/a.ts", "src/b.ts"],
   })
 })
 
@@ -413,6 +418,7 @@ test("toPermissionRequestAny: campos em falta ou de outro tipo não lançam", ()
     // patterns como string vale por um padrão; sem tipo conhecido usa o genérico
     title: "permission: a.ts",
     detail: "a.ts",
+    patterns: ["a.ts"],
   })
 })
 

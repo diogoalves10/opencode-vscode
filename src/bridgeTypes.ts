@@ -138,6 +138,8 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * "switch", quem guarda a sessão activa é o `ChatViewProvider`.
    */
   switchSession(sessionID: string): Promise<SessionSummary>
+  /** Pai e título de uma sessão (`session.get`): para subir de um subagente até à conversa. */
+  sessionParent(sessionID: string): Promise<{ parentID?: string; title: string }>
   /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
   listCommands(): Promise<SlashCommandOption[]>
   /**

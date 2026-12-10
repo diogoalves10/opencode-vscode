@@ -2927,6 +2927,7 @@
     withScroll(() => {
       const card = h("div", "permission")
       card.setAttribute("role", "alertdialog")
+      if (r.subagent) card.append(h("div", "perm-subagent", "Subagente: " + r.subagent))
       card.append(h("div", "perm-title", r.title))
       card.append(h("div", "perm-type", "Tipo: " + r.type))
       if (r.detail) card.append(h("pre", null, r.detail))

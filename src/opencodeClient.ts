@@ -131,6 +131,14 @@ export class OpencodeBridge implements IOpencodeBridge {
     return toSkillsList(await res.json(), this.directory, homedir())
   }
 
+  async sessionParent(sessionID: string): Promise<{ parentID?: string; title: string }> {
+    const res = await this.client.session.get({ path: { id: sessionID }, query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível ler a sessão: ${errText(res.error)}`)
+    const parentID = typeof res.data.parentID === "string" && res.data.parentID ? res.data.parentID : undefined
+    const title = typeof res.data.title === "string" ? res.data.title : ""
+    return parentID ? { parentID, title } : { title }
+  }
+
   async listCommands(): Promise<SlashCommandOption[]> {
     const res = await this.client.command.list({ query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível listar os comandos: ${errText(res.error)}`)

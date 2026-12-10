@@ -198,7 +198,10 @@ export function routeEvent(
 ): string[] {
   const sid = eventSessionID(ev)
   if (sid !== undefined) {
-    return controllers.filter((c) => c.sessionID === sid).map((c) => c.id)
+    const owners = controllers.filter((c) => c.sessionID === sid).map((c) => c.id)
+    // Resolução de um pedido de um subagente (sessão filha sem dono): vai a
+    // quem o tem pendente, como as resoluções sem sessão.
+    if (owners.length > 0 || ev.kind !== "permissionResolved") return owners
   }
   if (ev.kind === "permissionResolved" && ev.permissionID) {
     const holders = controllers

@@ -4,6 +4,7 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Correção: os pedidos de permissão dos subagentes (sessões filhas da tool `task`) eram descartados e o subagente ficava parado para sempre (ex.: leituras fora do workspace, `external_directory`). Agora chegam à conversa que os lançou, com o nome do subagente, e os subagentes herdam as permissões da conversa: o modo atual e cada "Permitir sempre" para o mesmo tipo e padrões.
 - Limite de sessões: só ficam guardadas as últimas 5 do projeto (nova definição `opencodeChat.maxSessions`, `0` desliga). As mais antigas são apagadas no servidor ao criar ou retomar uma sessão; as abertas numa conversa ficam sempre. A lista de Sessões mostra no máximo esse número.
 - Novo comando local `/skills`: lista no chat, num bloco colapsável como o do `/tools`, as skills carregadas pelo servidor (`GET /skill`), com origem (projeto, global ou incorporada), descrição e ficheiro.
 - Barra do compositor: as pílulas mostram o que são (`Modelo:`, `Esforço:`, `Modo:`; escondidos abaixo de 470px) e o esforço deixa o `⚡`. A pílula do modo abre um menu para escolher o modo em vez de alternar a cada clique; o `Shift+Tab` continua a alternar.

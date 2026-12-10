@@ -319,6 +319,12 @@ export interface PermissionRequest {
   title: string
   /** Detalhe extra (comando, ficheiro), já em texto. */
   detail?: string
+  /** Padrões pedidos (`patterns` do servidor): servem para herdar um "Permitir sempre". */
+  patterns?: string[]
+  /** Padrões que o servidor guarda com "Permitir sempre" (`always`). */
+  always?: string[]
+  /** Título do subagente quando o pedido vem de uma sessão filha (a resposta vai para essa sessão). */
+  subagent?: string
 }
 
 // ---------- Webview -> Extensão ----------

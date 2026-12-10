@@ -13,6 +13,7 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 - O servidor fica protegido por uma senha aleatória (basic auth), gerada a cada arranque.
 - O chat usa o SDK `@opencode-ai/sdk@1.19.6`: o prompt é assíncrono e a resposta chega em streaming por SSE.
 - As edições e os comandos `bash` seguem a configuração de permissões do OpenCode em `opencode.jsonc` (`permission`): por omissão o OpenCode permite tudo, por isso sem essa configuração não aparece pedido de aprovação; quando uma chave está em `ask`, o pedido aparece no chat e podes permitir uma vez, permitir sempre ou rejeitar (ver `/tools` e "Modos de permissão" abaixo).
+- **Subagentes** (tool `task`): os pedidos de permissão deles aparecem na conversa que os lançou, com a linha `Subagente: <título>`, e a resposta vai para a sessão do subagente. Os subagentes herdam as permissões da conversa: o modo atual aplica-se a eles, e um **Permitir sempre** dado na conversa (ou num subagente dela) aprova sem perguntar os pedidos dos subagentes com o mesmo tipo e padrões equivalentes (ex.: a mesma pasta fora do workspace).
 - O seletor de modelo usa o formato `provider/modelo`:
   - `gateway/...`: passa pelo proxy `llm-gateway`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
   - `opencode-go/...`: vai direto ao OpenCode Go, sem proxy.

@@ -218,6 +218,8 @@ pre.err { color: var(--vscode-errorForeground); }
 .tools-effect.effect-deny { color: var(--vscode-charts-red); }
 .tools-effect.effect-pattern { color: var(--vscode-descriptionForeground); }
 .tools-description { white-space: pre-wrap; }
+/* pedido de permissão vindo de um subagente (sessão filha) */
+.perm-subagent { color: var(--vscode-descriptionForeground); font-size: 0.9em; margin-bottom: 2px; }
 /* origem das skills do /skills */
 .skills-origin.origin-project { color: var(--vscode-charts-blue); }
 .skills-origin.origin-builtin { color: var(--vscode-descriptionForeground); }

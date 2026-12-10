@@ -31,10 +31,20 @@ export class PendingPermissions {
    * anterior em vez de duplicar. Pedidos de outra sessão são ignorados; sem
    * sessão conhecida, a do pedido passa a ser a sessão activa.
    */
-  add(request: PermissionRequest): void {
+  add(request: PermissionRequest, fromSubagent = false): void {
+    if (fromSubagent) {
+      // Pedido de um subagente (sessão filha), já encaminhado para esta conversa.
+      if (this.sessionID !== undefined) this.byID.set(request.id, request)
+      return
+    }
     if (this.sessionID === undefined) this.sessionID = request.sessionID
     if (request.sessionID !== this.sessionID) return
     this.byID.set(request.id, request)
+  }
+
+  /** Pedido pendente pelo id, ou `undefined`. */
+  get(permissionID: string): PermissionRequest | undefined {
+    return this.byID.get(permissionID)
   }
 
   /** Esquece um pedido já resolvido. Id desconhecido não faz nada. */
@@ -64,8 +74,10 @@ export function validatePermissionReply(input: {
   hasBridge: boolean
   sessionID: unknown
   permissionID: unknown
+  /** A sessão do pedido é um subagente (filha) da sessão activa. */
+  fromSubagent?: boolean
 }): string | undefined {
-  const { activeSessionID, hasBridge, sessionID, permissionID } = input ?? {}
+  const { activeSessionID, hasBridge, sessionID, permissionID, fromSubagent } = input ?? {}
   if (
     typeof sessionID !== "string" ||
     sessionID.trim() === "" ||
@@ -77,7 +89,7 @@ export function validatePermissionReply(input: {
   if (!hasBridge) {
     return "Não há ligação ao servidor: não foi possível responder ao pedido de permissão."
   }
-  if (!activeSessionID || sessionID !== activeSessionID) {
+  if (!activeSessionID || (sessionID !== activeSessionID && !fromSubagent)) {
     return "Este pedido de permissão é de outra sessão: não foi possível responder-lhe."
   }
   return undefined
