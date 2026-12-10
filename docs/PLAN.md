@@ -287,6 +287,18 @@ Do:
 - `npm run package`; paste `node node_modules/@vscode/vsce/vsce ls` in the report. Package must contain only `dist/`, `media/`, `package.json`, `README.md`, `CHANGELOG.md`.
 - Acceptance: gates; `opencode-chat-0.5.0.vsix` built; orchestrator runs the integration test.
 
+## Fase 6: ver os agentes (pedido do utilizador, 2026-12-10)
+
+### T44 "Agentes" button: open the agent-traces page in a VS Code tab
+- Depends on `agent-traces` T07 (server, live mode, `scripts/start.ps1`, URL `?dir=&session=`). Repo: `~\Desktop\dev\agent-traces`, server on `127.0.0.1:4310`.
+- New command `opencodeChat.showAgents` ("OpenCode: Ver agentes") and a button **Agentes** in the chat header (sidebar and editor tabs), next to Sessões/Nova.
+- Behaviour: check `GET http://127.0.0.1:<port>/api/projects` (setting `opencodeChat.tracesPort`, default 4310). If it does not answer, start the server hidden (setting `opencodeChat.tracesPath`, default the repo above: `node src/server/main.ts --dir <workspace> --port <port>`, after `npm run build` only if `public/app.js` is missing), wait up to 30 s, and stop it when the extension deactivates (only if the extension started it).
+- Open `http://127.0.0.1:<port>/?dir=<workspace>&session=<active session>` in the VS Code **Simple Browser** (`simpleBrowser.show`), beside the chat. Always 127.0.0.1; resolve with `vscode.env.asExternalUri` for remote setups.
+- In the subagents pill list (T35), each subagent gets a secondary action "Ver no trace" that opens the same page with `&session=<child session id>`.
+- URL building and argument parsing in `src/core/agentsView.ts` with unit tests (encoding of Windows paths, missing session, custom port).
+- Errors in pt-PT: server folder missing, `node` missing, timeout. No new runtime dependencies.
+- Acceptance: gates; orchestrator checks the button opens the page with the active session selected.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43`
