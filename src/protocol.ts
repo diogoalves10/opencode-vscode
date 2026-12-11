@@ -327,6 +327,38 @@ export interface PermissionRequest {
   subagent?: string
 }
 
+/** Uma opção de uma pergunta do agente (tool `question` do OpenCode 1.19.6). */
+export interface QuestionOption {
+  label: string
+  description?: string
+}
+
+/** Uma pergunta de um pedido `question.asked`, já normalizada (`toQuestionRequest`). */
+export interface QuestionItem {
+  question: string
+  /** Rótulo curto (separador do cartão). */
+  header: string
+  options: QuestionOption[]
+  /** Escolha múltipla (`multiple` do servidor; omisso = uma só). */
+  multiple: boolean
+  /** Resposta escrita permitida (`custom` do servidor; omisso = permitida). */
+  custom: boolean
+}
+
+/**
+ * Pedido da tool `question` (evento `question.asked`, fora do SDK v1): o
+ * agente fica parado até `POST /question/{id}/reply` ou `/reject`.
+ */
+export interface QuestionRequest {
+  id: string
+  sessionID: string
+  questions: QuestionItem[]
+  /** `tool.callID` da part `question` que fez a pergunta, quando vem. */
+  callID?: string
+  /** Título do subagente quando a pergunta vem de uma sessão filha. */
+  subagent?: string
+}
+
 // ---------- Webview -> Extensão ----------
 export type FromWebview =
   | { type: "ready" }
@@ -389,6 +421,18 @@ export type FromWebview =
   /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
   | { type: "addFileChip"; path: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
+  /**
+   * Resposta a uma pergunta do agente: `answers` tem uma lista de rótulos
+   * por pergunta, pela ordem do pedido (texto escrito entra como rótulo).
+   * A extensão valida (`validateQuestionAnswers`) e envia a
+   * `POST /question/{id}/reply`; o cartão fecha com `questionResolved`.
+   */
+  | { type: "questionReply"; questionID: string; answers: string[][] }
+  /**
+   * "Ignorar" (ou Esc) no cartão da pergunta: `POST /question/{id}/reject`.
+   * No 1.19.6 a tool termina em erro e o agente pára a volta (confirmado contra o servidor real).
+   */
+  | { type: "questionReject"; questionID: string }
   /**
    * Botão "Voltar a este ponto" de uma mensagem do utilizador (T17):
    * `session.revert` a partir dessa mensagem, com a mesma confirmação modal
@@ -581,6 +625,15 @@ export type ToWebview =
    * e mostra `message` como aviso de erro; o pedido continua pendente.
    */
   | { type: "permissionFailed"; permissionID: string; message: string }
+  /** Pergunta do agente à espera de resposta: o webview mostra o cartão (repetido = ignorado). */
+  | { type: "question"; request: QuestionRequest }
+  /**
+   * Pergunta fechada (`question.replied`/`question.rejected`): o cartão
+   * passa a resumo. `answers` presente = respondida; ausente = ignorada.
+   */
+  | { type: "questionResolved"; questionID: string; answers?: string[][] }
+  /** A resposta à pergunta não chegou ao servidor: reactivar o cartão e mostrar o erro. */
+  | { type: "questionFailed"; questionID: string; message: string }
   /** Lista completa de tarefas da sessão activa (substitui a anterior); vazia esconde a secção. */
   | { type: "todos"; todos: UiTodo[] }
   /**

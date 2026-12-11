@@ -13,6 +13,7 @@ import {
   graphMcpConfig,
   mergeGraphConfig,
 } from "./core/graph"
+import { withSubagentQuestionDeny } from "./core/questions"
 
 const HOST = "127.0.0.1"
 const POLL_MS = 300
@@ -88,8 +89,9 @@ export class OpencodeServer implements IOpencodeServer {
       graphifyPath: expandHome(graphCfg.get<string>("graphifyPath") ?? "", os.homedir()),
     })
     const existingConfig = parseExistingConfig(process.env.OPENCODE_CONFIG_CONTENT)
-    const mergedConfig = mergeGraphConfig(existingConfig, fragment)
-    const configContent = mergedConfig ? JSON.stringify(mergedConfig) : undefined
+    // Subagentes sem a tool `question` (como no Claude Code): ver `withSubagentQuestionDeny`.
+    const mergedConfig = withSubagentQuestionDeny(mergeGraphConfig(existingConfig, fragment))
+    const configContent = JSON.stringify(mergedConfig)
     if (fragment) {
       this.output.appendLine(
         `[server] grafo graphify: MCP local ligado (${fragment.mcp.graphify.command.join(" ")})`,

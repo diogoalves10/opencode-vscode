@@ -302,6 +302,17 @@ export function toolArgument(part: ToolLikePart): string {
       return cleanOneLine(firstText(rec, ["url", "href"])) ?? cleanOneLine(firstLine(part.title)) ?? ""
     case "websearch":
       return cleanOneLine(firstText(rec, ["query", "q", "prompt"])) ?? cleanOneLine(firstLine(part.title)) ?? ""
+    case "question": {
+      // Tool `question` (1.19.6): os cabeçalhos das perguntas, não o JSON.
+      const questions = rec?.questions
+      if (Array.isArray(questions)) {
+        const headers = questions
+          .map((q) => cleanOneLine(firstText(q && typeof q === "object" ? (q as Record<string, unknown>) : undefined, ["header", "question"])))
+          .filter((t): t is string => t !== undefined)
+        if (headers.length) return headers.join(" · ")
+      }
+      return cleanOneLine(part.title) ?? ""
+    }
     case "todowrite":
     case "todoread": {
       const todos = rec?.todos

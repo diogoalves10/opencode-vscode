@@ -31,6 +31,8 @@ export interface RoutableEvent {
   request?: { sessionID: string }
   /** `permission.replied` pode não trazer sessão (forma atual do servidor). */
   permissionID?: string
+  /** Resolução de uma pergunta (`question.replied`/`rejected`). */
+  questionID?: string
 }
 
 /** Fotografia de um controlador para o encaminhamento puro de eventos. */
@@ -40,6 +42,8 @@ export interface ConversationSnapshot {
   busy: boolean
   /** Permissões pendentes conhecidas deste controlador (ids). */
   pendingPermissionIDs?: readonly string[]
+  /** Perguntas pendentes conhecidas deste controlador (ids). */
+  pendingQuestionIDs?: readonly string[]
 }
 
 function clean(value: unknown): string | undefined {
@@ -182,7 +186,7 @@ export class ConversationRegistry {
 
 /** Sessão de um evento da bridge, na forma que `onEvent` sempre usou. */
 export function eventSessionID(ev: RoutableEvent): string | undefined {
-  return ev.kind === "permission" ? ev.request?.sessionID : ev.sessionID
+  return ev.kind === "permission" || ev.kind === "question" ? ev.request?.sessionID : ev.sessionID
 }
 
 /**
@@ -201,13 +205,18 @@ export function routeEvent(
     const owners = controllers.filter((c) => c.sessionID === sid).map((c) => c.id)
     // Resolução de um pedido de um subagente (sessão filha sem dono): vai a
     // quem o tem pendente, como as resoluções sem sessão.
-    if (owners.length > 0 || ev.kind !== "permissionResolved") return owners
+    if (owners.length > 0 || (ev.kind !== "permissionResolved" && ev.kind !== "questionResolved")) return owners
   }
   if (ev.kind === "permissionResolved" && ev.permissionID) {
     const holders = controllers
       .filter((c) => (c.pendingPermissionIDs ?? []).includes(ev.permissionID as string))
       .map((c) => c.id)
     if (holders.length > 0) return holders
+  }
+  if (ev.kind === "questionResolved") {
+    // Uma pergunta resolvida só interessa a quem a tem aberta.
+    const id = ev.questionID
+    return id ? controllers.filter((c) => (c.pendingQuestionIDs ?? []).includes(id)).map((c) => c.id) : []
   }
   return controllers.filter((c) => c.busy).map((c) => c.id)
 }

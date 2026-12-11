@@ -10,6 +10,7 @@ import * as vscode from "vscode"
 import type { ChatViewProvider } from "./chatView"
 import type { ChatPanelManager } from "./chatPanels"
 import type { ChatRuntime } from "./conversation"
+import type { FromWebview } from "./protocol"
 
 export function registerTestCommands(
   provider: ChatViewProvider,
@@ -64,6 +65,18 @@ export function registerTestCommands(
     // conversas registadas na runtime — sidebar incluída.
     vscode.commands.registerCommand("opencodeChat._test.conversations", () => {
       return panels.conversationsSnapshot()
+    }),
+    // T46: perguntas da tool `question` na conversa da sidebar (abertas,
+    // eventos mostrada/avisada/resolvida, webview pronto e visível).
+    vscode.commands.registerCommand("opencodeChat._test.questions", () => {
+      return provider.controller.testQuestionState()
+    }),
+    // T46: mensagem como se viesse do webview da sidebar (ex.: questionReply).
+    vscode.commands.registerCommand("opencodeChat._test.webviewMessage", (msg?: unknown) => {
+      if (!msg || typeof msg !== "object" || typeof (msg as { type?: unknown }).type !== "string") {
+        throw new Error("opencodeChat._test.webviewMessage quer uma mensagem {type, …} do webview.")
+      }
+      return provider.controller.testWebviewMessage(msg as FromWebview)
     }),
   )
 }

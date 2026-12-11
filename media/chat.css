@@ -263,6 +263,66 @@ pre.err { color: var(--vscode-errorForeground); }
 .perm-type { color: var(--vscode-descriptionForeground); font-size: 0.85em; margin-bottom: 4px; }
 .permission pre { background: var(--vscode-textCodeBlock-background); border-radius: 3px; max-height: 160px; overflow: auto; white-space: pre-wrap; }
 .perm-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+/* perguntas do agente (tool `question`) */
+.question {
+  border: 2px solid var(--vscode-focusBorder); border-radius: 6px;
+  padding: 8px; background: var(--vscode-editor-background);
+}
+.question:focus { outline: none; }
+.question.q-sending { opacity: 0.7; }
+.q-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-bottom: 4px; }
+.q-badge { font-weight: 600; color: var(--vscode-focusBorder); }
+.q-subagent { color: var(--vscode-descriptionForeground); font-size: 0.9em; }
+.q-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.q-tab {
+  border: 1px solid var(--vscode-panel-border, transparent); border-radius: 10px;
+  padding: 1px 8px; background: transparent; color: var(--vscode-descriptionForeground);
+  cursor: pointer; font-size: 0.9em;
+}
+.q-tab.active {
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  border-color: var(--vscode-focusBorder);
+}
+.q-header {
+  display: inline-block; font-size: 0.85em; padding: 0 6px; border-radius: 8px;
+  background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); margin-bottom: 4px;
+}
+.q-text { font-weight: 600; margin-bottom: 6px; white-space: pre-wrap; }
+.q-hint { color: var(--vscode-descriptionForeground); font-size: 0.85em; margin-bottom: 4px; }
+.q-options { display: flex; flex-direction: column; gap: 4px; }
+.q-option, .q-other {
+  display: flex; gap: 8px; align-items: flex-start; text-align: left; width: 100%;
+  padding: 5px 8px; border-radius: 4px; cursor: pointer;
+  border: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, transparent));
+  background: var(--vscode-input-background); color: var(--vscode-foreground); font: inherit;
+}
+.q-option:hover:not(:disabled), .q-option:focus-visible { border-color: var(--vscode-focusBorder); outline: none; }
+.q-option.chosen, .q-other.chosen {
+  border-color: var(--vscode-focusBorder);
+  background: var(--vscode-list-activeSelectionBackground, var(--vscode-input-background));
+  color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground));
+}
+.q-option:disabled { cursor: default; opacity: 0.7; }
+.q-num {
+  flex: none; min-width: 1.4em; text-align: center; font-size: 0.85em; border-radius: 3px;
+  background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
+}
+.q-body { display: flex; flex-direction: column; min-width: 0; }
+.q-label { font-weight: 600; }
+.q-desc { color: var(--vscode-descriptionForeground); font-size: 0.9em; overflow-wrap: anywhere; }
+.q-other { margin-top: 4px; align-items: center; cursor: text; }
+.q-other-input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  color: inherit; font: inherit;
+}
+.q-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.q-keys { color: var(--vscode-descriptionForeground); font-size: 0.8em; margin-left: auto; }
+.question.resolved { border-width: 1px; border-color: var(--vscode-panel-border, var(--vscode-focusBorder)); padding: 6px 8px; }
+.q-resolved-title { font-weight: 600; color: var(--vscode-descriptionForeground); margin-bottom: 2px; }
+.q-resolved-line { overflow-wrap: anywhere; }
+.q-resolved-header { color: var(--vscode-descriptionForeground); }
+
 .btn { border: 1px solid transparent; border-radius: 2px; padding: 3px 10px; cursor: pointer; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .btn.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }

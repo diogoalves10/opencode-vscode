@@ -144,6 +144,17 @@ test("toolLineLabel skill/grep/glob/list: argumento de cada uma", () => {
   assert.equal(toolLineLabel(tool({ tool: "list", input: JSON.stringify({ path: "src/" }) })), "List src/")
 })
 
+test("toolArgument: question mostra os cabeçalhos das perguntas, não o JSON", () => {
+  const input = JSON.stringify({
+    questions: [
+      { question: "Onde?", header: "Interface", options: [] },
+      { question: "Sem cabeçalho?", options: [] },
+    ],
+  })
+  assert.equal(toolArgument(tool({ tool: "question", input })), "Interface · Sem cabeçalho?")
+  assert.equal(toolArgument(tool({ tool: "question", input: "{trunc", title: "Pergunta" })), "Pergunta")
+})
+
 test("toolArgument: tool desconhecida cai para campos conhecidos e depois para o título", () => {
   assert.equal(toolLineLabel(tool({ tool: "custom", input: JSON.stringify({ query: "pergunta" }) })), "Custom pergunta")
   assert.equal(toolLineLabel(tool({ tool: "custom", title: "Fazer uma coisa" })), "Custom Fazer uma coisa")

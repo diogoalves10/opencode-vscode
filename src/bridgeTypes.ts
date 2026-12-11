@@ -9,6 +9,7 @@ import type {
   ModelOption,
   PermissionMode,
   PermissionRequest,
+  QuestionRequest,
   SessionSummary,
   SlashCommandOption,
   UiPart,
@@ -84,6 +85,10 @@ export type BridgeEvent =
   | { kind: "permission"; request: PermissionRequest }
   /** `sessionID` pode vir ausente na forma atual de `permission.replied` ({requestID, reply}). */
   | { kind: "permissionResolved"; sessionID?: string; permissionID: string }
+  /** Pergunta da tool `question` (`question.asked`, fora do SDK v1). */
+  | { kind: "question"; request: QuestionRequest }
+  /** `question.replied` (com `answers`) ou `question.rejected` (sem). */
+  | { kind: "questionResolved"; sessionID?: string; questionID: string; answers?: string[][] }
   | { kind: "status"; sessionID: string; state: "busy" | "idle" }
   /** Lista completa de tarefas do agente (`todo.updated`), já convertida; substitui a anterior. */
   | { kind: "todos"; sessionID: string; todos: UiTodo[] }
@@ -188,6 +193,17 @@ export interface IOpencodeBridge extends vscode.Disposable {
   prompt(sessionID: string, args: PromptArgs): Promise<void>
   abort(sessionID: string): Promise<void>
   replyPermission(sessionID: string, permissionID: string, response: "once" | "always" | "reject"): Promise<void>
+  /**
+   * Perguntas da tool `question` (OpenCode 1.19.6, rotas fora do SDK v1,
+   * pedidas com `fetch` e a mesma autenticação, como o `GET /skill`):
+   * `POST /question/{id}/reply` com uma lista de rótulos por pergunta,
+   * `POST /question/{id}/reject` e `GET /question` (pendentes do projeto).
+   * Opcionais na interface para os fakes de teste antigos continuarem
+   * válidos; o cliente real implementa-os sempre.
+   */
+  replyQuestion?(questionID: string, answers: string[][]): Promise<void>
+  rejectQuestion?(questionID: string): Promise<void>
+  pendingQuestions?(): Promise<QuestionRequest[]>
   /** Liga ao stream SSE (com reconexão) e entrega eventos já convertidos. Só uma subscrição ativa. */
   subscribe(handler: (ev: BridgeEvent) => void): void
   /** Estado atual da sessão, para ressincronizar depois de uma reconexão. */

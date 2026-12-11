@@ -172,6 +172,7 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
       kind: "panel",
       initialSessionID: state.sessionID,
       focus: () => panel.reveal(panel.viewColumn, false),
+      isVisible: () => panel.visible,
     })
     this.panels.set(id, { panel, controller })
     panel.title = panelTitle(controller.sessionTitle, state.sessionID)

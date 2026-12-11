@@ -4,6 +4,11 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Perguntas do agente (tool `question` do OpenCode): o agente ficava parado para sempre num passo porque a pergunta nunca aparecia no chat. Agora aparece um cartão como no Claude Code e no Copilot: opções clicáveis (teclas 1–9), "Outra resposta" escrita, escolha múltipla, um separador por pergunta, Enviar e Ignorar (Esc). Uma pergunta de escolha única envia-se com um clique; escrever no compositor responde a uma pergunta aberta. Repõe as perguntas pendentes ao reabrir a vista ou reconectar e avisa com uma notificação quando o chat não está visível (também com a barra lateral fechada). Depois de respondida, o cartão fica no histórico como resumo e a linha da tool mostra o cabeçalho da pergunta.
+- Subagentes como no Claude Code: nunca perguntam ao utilizador. O servidor arranca com a tool `question` negada aos subagentes `general` e `explore` (mesmo que a config do projeto a permita) e uma pergunta de outro subagente é recusada sem cartão; o subagente devolve o relatório e é o agente principal quem pergunta. Os pedidos de permissão dos subagentes continuam a aparecer na conversa, com o nome do subagente.
+
+- Correção: o botão "Agentes" abria um separador do Browser vazio no VS Code com o Browser integrado (1.150). A extensão passa a usar `simpleBrowser.api.open`, que entrega o URL do agent-traces em texto ao novo Browser e continua a funcionar com o Simple Browser antigo.
+
 - Correção: os pedidos de permissão dos subagentes (sessões filhas da tool `task`) eram descartados e o subagente ficava parado para sempre (ex.: leituras fora do workspace, `external_directory`). Agora chegam à conversa que os lançou, com o nome do subagente, e os subagentes herdam as permissões da conversa: o modo atual e cada "Permitir sempre" para o mesmo tipo e padrões.
 - Limite de sessões: só ficam guardadas as últimas 5 do projeto (nova definição `opencodeChat.maxSessions`, `0` desliga). As mais antigas são apagadas no servidor ao criar ou retomar uma sessão; as abertas numa conversa ficam sempre. A lista de Sessões mostra no máximo esse número.
 - Novo comando local `/skills`: lista no chat, num bloco colapsável como o do `/tools`, as skills carregadas pelo servidor (`GET /skill`), com origem (projeto, global ou incorporada), descrição e ficheiro.

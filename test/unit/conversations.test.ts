@@ -106,6 +106,33 @@ describe("routeEvent", () => {
     assert.deepEqual(routeEvent(ev, controllers), ["panel-2"])
   })
 
+  test("pergunta nova usa a sessão dentro do pedido", () => {
+    const ev = { kind: "question", request: { sessionID: "ses_b" } }
+    assert.equal(eventSessionID(ev), "ses_b")
+    assert.deepEqual(routeEvent(ev, controllers), ["panel-1"])
+  })
+
+  test("questionResolved de um subagente vai a quem tem a pergunta aberta", () => {
+    const withQuestion: ConversationSnapshot[] = [
+      ...controllers.slice(0, 2),
+      { id: "panel-2", sessionID: "ses_c", busy: true, pendingQuestionIDs: ["que_1"] },
+    ]
+    assert.deepEqual(
+      routeEvent({ kind: "questionResolved", sessionID: "ses_child", questionID: "que_1" }, withQuestion),
+      ["panel-2"],
+    )
+    // Do dono da sessão: vai ao dono, como qualquer evento com sessão.
+    assert.deepEqual(
+      routeEvent({ kind: "questionResolved", sessionID: "ses_a", questionID: "que_9" }, withQuestion),
+      ["sidebar"],
+    )
+    // Sem ninguém com ela aberta: ninguém recebe (nem os ocupados).
+    assert.deepEqual(
+      routeEvent({ kind: "questionResolved", sessionID: "ses_child", questionID: "que_9" }, withQuestion),
+      [],
+    )
+  })
+
   test("permissionResolved sem sessão vai a quem tem o pedido pendente", () => {
     assert.deepEqual(
       routeEvent({ kind: "permissionResolved", permissionID: "perm_1" }, controllers),

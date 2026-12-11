@@ -59,6 +59,9 @@
     // chega `userMessageID` (T17); o botão lê sempre o `ref` actual.
     userBlocks: new Map(),
     permissions: new Map(), // permissionID -> elemento
+    // Perguntas do agente (tool `question`): questionID -> { card, request,
+    // picks: [{ selected: Set<label>, custom: string }], tab, sent }.
+    questions: new Map(),
     todos: [],
     todosOpen: true,
     // Mensagens em fila com o agente ocupado (T18): a lista vem da extensão
@@ -484,6 +487,17 @@
     }
     if (key === "websearch") {
       return cleanToolLine(firstToolText(rec, ["query", "q", "prompt"])) || cleanToolLine(firstToolLine(part.title)) || ""
+    }
+    if (key === "question") {
+      // Duplica o caso `question` de src/core/toolSummary.ts: cabeçalhos, não o JSON.
+      const questions = rec ? rec.questions : undefined
+      if (Array.isArray(questions)) {
+        const headers = questions
+          .map((q) => cleanToolLine(firstToolText(q && typeof q === "object" ? q : undefined, ["header", "question"])))
+          .filter((t) => t)
+        if (headers.length) return headers.join(" · ")
+      }
+      return cleanToolLine(part.title) || ""
     }
     if (key === "todowrite" || key === "todoread") {
       const todos = rec ? rec.todos : undefined
@@ -1772,6 +1786,14 @@
     // envia-se na mesma e é a extensão quem decide, com o `busy` dela. Guardar
     // já a última mensagem para o ↑ a recuperar mesmo antes de ela ter bolha.
     S.lastUserText = text
+    // O agente está parado numa pergunta: o texto escrito responde-lhe.
+    if (answerOpenQuestionWith(text)) {
+      input.value = ""
+      resetMention()
+      autosize()
+      updateSend()
+      return
+    }
     post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
     S.slashButtonDraft = null
     input.value = ""
@@ -3047,6 +3069,307 @@
     })
   }
 
+  // ---------- perguntas do agente (tool `question`) ----------
+  // Como o AskUserQuestion do Claude Code e as perguntas do Copilot: cartão
+  // no chat com opções clicáveis (1–9), "Outra resposta" escrita, escolha
+  // múltipla, um separador por pergunta, Enviar e Ignorar (Esc). O agente
+  // está parado até à resposta; o cartão fica no histórico como resumo.
+
+  function questionAnswers(q) {
+    return q.request.questions.map((item, i) => {
+      const pick = q.picks[i]
+      const labels = item.options.map((o) => o.label).filter((l) => pick.selected.has(l))
+      const custom = pick.custom.trim()
+      if (custom && !labels.includes(custom)) labels.push(custom)
+      return labels
+    })
+  }
+
+  function questionComplete(q) {
+    return questionAnswers(q).every((a) => a.length > 0)
+  }
+
+  function submitQuestion(q) {
+    if (q.sent || !questionComplete(q)) return
+    q.sent = true
+    q.card.classList.add("q-sending")
+    renderQuestion(q)
+    post({ type: "questionReply", questionID: q.request.id, answers: questionAnswers(q) })
+  }
+
+  function dismissQuestion(q) {
+    if (q.sent) return
+    q.sent = true
+    q.card.classList.add("q-sending")
+    renderQuestion(q)
+    post({ type: "questionReject", questionID: q.request.id })
+  }
+
+  // Próxima pergunta sem resposta depois da actual (ou -1).
+  function nextUnanswered(q) {
+    const answers = questionAnswers(q)
+    for (let k = 1; k <= answers.length; k++) {
+      const i = (q.tab + k) % answers.length
+      if (answers[i].length === 0) return i
+    }
+    return -1
+  }
+
+  // Escolha de uma opção: única = substitui e avança (ou envia, se for a
+  // última em falta); múltipla = alterna.
+  function chooseOption(q, index, optionIndex) {
+    if (q.sent) return
+    const item = q.request.questions[index]
+    const option = item.options[optionIndex]
+    if (!option) return
+    const pick = q.picks[index]
+    if (item.multiple) {
+      if (pick.selected.has(option.label)) pick.selected.delete(option.label)
+      else pick.selected.add(option.label)
+      renderQuestion(q, optionIndex)
+      return
+    }
+    pick.selected = new Set([option.label])
+    pick.custom = ""
+    const next = nextUnanswered(q)
+    if (next === -1) {
+      submitQuestion(q)
+      return
+    }
+    q.tab = next
+    renderQuestion(q, 0)
+  }
+
+  function renderQuestion(q, focusOption) {
+    const { card, request } = q
+    card.textContent = ""
+    const top = h("div", "q-top")
+    top.append(h("span", "q-badge", "❓ Pergunta do agente"))
+    if (request.subagent) top.append(h("span", "q-subagent", "Subagente: " + request.subagent))
+    card.append(top)
+
+    const many = request.questions.length > 1
+    if (many) {
+      const tabs = h("div", "q-tabs")
+      tabs.setAttribute("role", "tablist")
+      const answers = questionAnswers(q)
+      request.questions.forEach((item, i) => {
+        const t = h("button", "q-tab" + (i === q.tab ? " active" : ""), (answers[i].length ? "✓ " : "○ ") + item.header)
+        t.type = "button"
+        t.setAttribute("role", "tab")
+        t.setAttribute("aria-selected", String(i === q.tab))
+        t.disabled = q.sent
+        t.addEventListener("click", () => {
+          q.tab = i
+          renderQuestion(q, 0)
+        })
+        tabs.append(t)
+      })
+      card.append(tabs)
+    }
+
+    const index = q.tab
+    const item = request.questions[index]
+    const pick = q.picks[index]
+    if (!many) card.append(h("div", "q-header", item.header))
+    card.append(h("div", "q-text", item.question))
+    if (item.multiple) card.append(h("div", "q-hint", "Escolhe uma ou mais opções."))
+
+    const options = h("div", "q-options")
+    options.setAttribute("role", item.multiple ? "group" : "radiogroup")
+    const buttons = []
+    item.options.forEach((option, i) => {
+      const chosen = pick.selected.has(option.label)
+      const b = h("button", "q-option" + (chosen ? " chosen" : ""))
+      b.type = "button"
+      b.disabled = q.sent
+      b.setAttribute("role", item.multiple ? "checkbox" : "radio")
+      b.setAttribute("aria-checked", String(chosen))
+      const mark = item.multiple ? (chosen ? "☑" : "☐") : String(i + 1)
+      b.append(h("span", "q-num", mark))
+      const body = h("span", "q-body")
+      body.append(h("span", "q-label", option.label))
+      if (option.description) body.append(h("span", "q-desc", option.description))
+      b.append(body)
+      b.addEventListener("click", () => chooseOption(q, index, i))
+      options.append(b)
+      buttons.push(b)
+    })
+    card.append(options)
+
+    let other = null
+    if (item.custom) {
+      const row = h("label", "q-other" + (pick.custom.trim() ? " chosen" : ""))
+      row.append(h("span", "q-num", String(item.options.length + 1)))
+      other = h("input", "q-other-input")
+      other.type = "text"
+      other.placeholder = item.options.length ? "Outra resposta…" : "Escreve a resposta…"
+      other.value = pick.custom
+      other.disabled = q.sent
+      other.setAttribute("aria-label", "Outra resposta para: " + item.header)
+      other.addEventListener("input", () => {
+        pick.custom = other.value
+        // Escolha única: a resposta escrita substitui a opção marcada.
+        if (!item.multiple && other.value.trim()) pick.selected.clear()
+        row.classList.toggle("chosen", other.value.trim() !== "")
+        for (const [i, b] of buttons.entries()) {
+          const chosen = pick.selected.has(item.options[i].label)
+          b.classList.toggle("chosen", chosen)
+          b.setAttribute("aria-checked", String(chosen))
+        }
+        updateQuestionActions(q)
+      })
+      other.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+          ev.preventDefault()
+          ev.stopPropagation()
+          if (!other.value.trim()) return
+          const next = nextUnanswered(q)
+          if (next === -1) submitQuestion(q)
+          else {
+            q.tab = next
+            renderQuestion(q, 0)
+          }
+        } else if (ev.key === "Escape") {
+          ev.preventDefault()
+          ev.stopPropagation()
+          dismissQuestion(q)
+        }
+      })
+      row.append(other)
+      card.append(row)
+    }
+
+    const actions = h("div", "q-actions")
+    const sendBtn = h("button", "btn primary q-send", many ? "Enviar respostas" : "Enviar")
+    sendBtn.type = "button"
+    sendBtn.addEventListener("click", () => submitQuestion(q))
+    const skipBtn = h("button", "btn secondary q-skip", "Ignorar")
+    skipBtn.type = "button"
+    skipBtn.title = "Recusa a pergunta: o agente pára esta volta (Esc)"
+    skipBtn.addEventListener("click", () => dismissQuestion(q))
+    actions.append(sendBtn, skipBtn)
+    actions.append(
+      h("span", "q-keys", q.sent ? "A enviar…" : "1–9 escolhe · ↑↓ navega · Enter envia · Esc ignora"),
+    )
+    card.append(actions)
+    q.sendBtn = sendBtn
+    q.skipBtn = skipBtn
+    updateQuestionActions(q)
+
+    if (focusOption !== undefined && !q.sent) {
+      const target = buttons[Math.min(focusOption, buttons.length - 1)] || other
+      if (target) target.focus()
+    }
+  }
+
+  function updateQuestionActions(q) {
+    if (!q.sendBtn) return
+    q.sendBtn.disabled = q.sent || !questionComplete(q)
+    q.skipBtn.disabled = q.sent
+  }
+
+  function onQuestionKey(q, ev) {
+    if (q.sent || ev.target instanceof HTMLInputElement) return
+    const item = q.request.questions[q.tab]
+    if (ev.key === "Escape") {
+      ev.preventDefault()
+      dismissQuestion(q)
+      return
+    }
+    if (/^[1-9]$/.test(ev.key)) {
+      const n = Number(ev.key) - 1
+      ev.preventDefault()
+      if (n < item.options.length) chooseOption(q, q.tab, n)
+      else if (n === item.options.length && item.custom) q.card.querySelector(".q-other-input")?.focus()
+      return
+    }
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      const focusables = [...q.card.querySelectorAll(".q-option, .q-other-input")]
+      const at = focusables.indexOf(document.activeElement)
+      const step = ev.key === "ArrowDown" ? 1 : -1
+      const next = focusables[(at + step + focusables.length) % focusables.length]
+      if (next) {
+        ev.preventDefault()
+        next.focus()
+      }
+      return
+    }
+    if ((ev.key === "ArrowRight" || ev.key === "ArrowLeft") && q.request.questions.length > 1) {
+      ev.preventDefault()
+      const n = q.request.questions.length
+      q.tab = (q.tab + (ev.key === "ArrowRight" ? 1 : n - 1)) % n
+      renderQuestion(q, 0)
+      return
+    }
+    // Enter numa opção já é o clique do botão; fora dela envia se estiver completa.
+    if (ev.key === "Enter" && !(ev.target instanceof HTMLButtonElement)) {
+      ev.preventDefault()
+      submitQuestion(q)
+    }
+  }
+
+  function addQuestion(r) {
+    if (!r || !Array.isArray(r.questions) || r.questions.length === 0 || S.questions.has(r.id)) return
+    const card = h("div", "question")
+    card.setAttribute("role", "dialog")
+    card.setAttribute("aria-label", "Pergunta do agente")
+    card.tabIndex = -1
+    const q = {
+      card,
+      request: r,
+      picks: r.questions.map(() => ({ selected: new Set(), custom: "" })),
+      tab: 0,
+      sent: false,
+    }
+    card.addEventListener("keydown", (ev) => onQuestionKey(q, ev))
+    S.questions.set(r.id, q)
+    // Foco no cartão (como o Claude Code), salvo se o utilizador está a
+    // escrever no compositor.
+    const typing = document.activeElement === input && input.value.trim() !== ""
+    withScroll(() => {
+      list.append(card)
+      renderQuestion(q, typing ? undefined : 0)
+    })
+  }
+
+  // Pergunta fechada: o cartão passa a resumo no histórico.
+  function resolveQuestion(questionID, answers) {
+    const q = S.questions.get(questionID)
+    if (!q) return
+    S.questions.delete(questionID)
+    const { card, request } = q
+    card.textContent = ""
+    card.className = "question resolved"
+    card.removeAttribute("role")
+    card.tabIndex = -1
+    if (!Array.isArray(answers)) {
+      card.append(h("div", "q-resolved-title", "Pergunta ignorada"))
+      card.append(h("div", "q-resolved-line", request.questions.map((i) => i.question).join(" · ")))
+      return
+    }
+    card.append(h("div", "q-resolved-title", "✓ Respondeste"))
+    request.questions.forEach((item, i) => {
+      const given = Array.isArray(answers[i]) ? answers[i] : []
+      const line = h("div", "q-resolved-line")
+      line.append(h("span", "q-resolved-header", item.header + ": "))
+      line.append(h("span", null, given.length ? given.join(", ") : "(sem resposta)"))
+      card.append(line)
+    })
+  }
+
+  // Compositor com uma pergunta aberta de uma só pergunta que aceita texto:
+  // o que se escreve é a resposta (a "Outra resposta" do Claude Code).
+  function answerOpenQuestionWith(text) {
+    for (const q of S.questions.values()) {
+      if (q.sent || q.request.questions.length !== 1 || !q.request.questions[0].custom) continue
+      q.picks[0] = { selected: new Set(), custom: text }
+      submitQuestion(q)
+      return true
+    }
+    return false
+  }
+
   function notice(cls, text) {
     withScroll(() => list.append(h("div", cls, text)))
   }
@@ -3273,6 +3596,7 @@
         S.blocks.clear()
         S.userBlocks.clear()
         S.permissions.clear()
+        S.questions.clear()
         S.todos = []
         renderTodos()
         S.changes = []
@@ -3390,6 +3714,23 @@
         const c = S.permissions.get(m.permissionID)
         if (c) {
           for (const x of c.querySelectorAll("button")) x.disabled = false
+        }
+        if (typeof m.message === "string" && m.message) notice("error-notice", m.message)
+        break
+      }
+      case "question":
+        addQuestion(m.request)
+        break
+      case "questionResolved":
+        resolveQuestion(m.questionID, m.answers)
+        break
+      case "questionFailed": {
+        // A resposta não chegou: o cartão volta a ficar activo, com o erro.
+        const q = S.questions.get(m.questionID)
+        if (q) {
+          q.sent = false
+          q.card.classList.remove("q-sending")
+          renderQuestion(q, 0)
         }
         if (typeof m.message === "string" && m.message) notice("error-notice", m.message)
         break

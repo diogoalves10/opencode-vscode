@@ -103,12 +103,14 @@ import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
 import { TracesServer } from "./traces"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
+import { isSubagentQuestion, validateQuestionAnswers } from "./core/questions"
 import type {
   AgentName,
   FromWebview,
   ModelOption,
   PermissionMode,
   PermissionRequest,
+  QuestionRequest,
   ToWebview,
   UiFileChange,
   UiPart,
@@ -132,6 +134,12 @@ export interface ConversationOptions {
   initialSessionID?: string
   /** Foca o anfitrião desta conversa (a vista ou o painel dela). */
   focus?: () => void | Promise<void> | Thenable<void>
+  /**
+   * O anfitrião está no ecrã? Os webviews ficam vivos escondidos
+   * (`retainContextWhenHidden`), por isso "pronto" não quer dizer "visível":
+   * é isto que decide o aviso de uma pergunta do agente.
+   */
+  isVisible?: () => boolean
 }
 
 /**
@@ -210,6 +218,7 @@ export class ConversationController implements vscode.Disposable {
   /** Anfitrião: a sidebar (principal) ou um separador do editor. */
   readonly kind: ConversationKind
   private readonly focusHost: ConversationOptions["focus"]
+  private readonly hostVisible: ConversationOptions["isVisible"]
   /**
    * Sessão a retomar quando a ligação (re)nasce: a inicial de um separador
    * restaurado/movido e, depois, a última sessão deste controlador — é o
@@ -300,6 +309,14 @@ export class ConversationController implements vscode.Disposable {
   private permissionMode: PermissionMode = "ask"
   /** IDs com auto-resposta em curso ou à espera do `permission.replied`: nunca se responde duas vezes. */
   private readonly autoReplied = new Set<string>()
+  /**
+   * Perguntas da tool `question` abertas nesta conversa (da sessão activa ou
+   * de um subagente dela), por id: o agente está parado à espera. Saem com
+   * `questionResolved`; o cartão do webview repõe-se daqui.
+   */
+  private readonly questions = new Map<string, QuestionRequest>()
+  /** Perguntas de subagentes já recusadas sem cartão (para não recusar duas vezes). */
+  private readonly autoRejectedQuestions = new Set<string>()
   /**
    * Uso da sessão activa para o cabeçalho (T15): tokens da última resposta e
    * custo acumulado, alimentado pelos `step-finish` ao vivo e pelo histórico
@@ -438,6 +455,7 @@ export class ConversationController implements vscode.Disposable {
     this.id = id
     this.kind = options.kind
     this.focusHost = options.focus
+    this.hostVisible = options.isVisible
     this.desiredSessionID = options.initialSessionID
     this.context = runtime.context
     this.output = runtime.output
@@ -1330,6 +1348,10 @@ export class ConversationController implements vscode.Disposable {
         return this.addFileChip(msg.path)
       case "permissionReply":
         return this.permissionReply(msg.sessionID, msg.permissionID, msg.response)
+      case "questionReply":
+        return this.questionReply(msg.questionID, msg.answers)
+      case "questionReject":
+        return this.questionReject(msg.questionID)
       case "revertToMessage":
         return this.revertToMessage(msg.messageID)
       case "redoRevert":
@@ -1389,6 +1411,7 @@ export class ConversationController implements vscode.Disposable {
       await this.replayHistory(this.bridge, this.sessionID)
       this.postChips()
       this.postPendingPermissions()
+      this.postPendingQuestions()
       this.postTodos()
       this.postFileChanges()
       this.postQueue()
@@ -1744,6 +1767,178 @@ export class ConversationController implements vscode.Disposable {
   }
 
   /**
+   * Resposta do cartão a uma pergunta do agente: valida contra o pedido
+   * (`validateQuestionAnswers`) e envia a `POST /question/{id}/reply`. Em
+   * sucesso o cartão fecha pelo `questionResolved` do servidor; em falha o
+   * webview recebe `questionFailed` e reactiva o cartão.
+   */
+  private async questionReply(questionID: string, answers: unknown): Promise<void> {
+    const request = typeof questionID === "string" ? this.questions.get(questionID) : undefined
+    const bridge = this.bridge
+    if (!request) return this.failQuestion(questionID, "Esta pergunta já não está à espera de resposta.")
+    if (!bridge?.replyQuestion) return this.failQuestion(questionID, "Sem ligação ao servidor do OpenCode.")
+    const checked = validateQuestionAnswers(request, answers)
+    if ("error" in checked) return this.failQuestion(questionID, checked.error)
+    try {
+      await bridge.replyQuestion(questionID, checked.answers)
+    } catch (err) {
+      this.output.appendLine(`[chat] responder à pergunta ${questionID} falhou: ${errorMessage(err)}`)
+      this.failQuestion(questionID, errorMessage(err))
+    }
+  }
+
+  /** "Ignorar" no cartão: `POST /question/{id}/reject`; a tool termina em erro e o agente pára a volta. */
+  private async questionReject(questionID: string): Promise<void> {
+    const bridge = this.bridge
+    if (typeof questionID !== "string" || !this.questions.has(questionID)) {
+      return this.failQuestion(questionID, "Esta pergunta já não está à espera de resposta.")
+    }
+    if (!bridge?.rejectQuestion) return this.failQuestion(questionID, "Sem ligação ao servidor do OpenCode.")
+    try {
+      await bridge.rejectQuestion(questionID)
+    } catch (err) {
+      this.output.appendLine(`[chat] ignorar a pergunta ${questionID} falhou: ${errorMessage(err)}`)
+      this.failQuestion(questionID, errorMessage(err))
+    }
+  }
+
+  private failQuestion(questionID: string, message: string): void {
+    this.post({ type: "questionFailed", questionID: String(questionID), message })
+  }
+
+  /** Perguntas abertas desta conversa (encaminhamento das resoluções, como as permissões). */
+  pendingQuestionIDs(): string[] {
+    return [...this.questions.keys()]
+  }
+
+  /** A pergunta pertence à sessão activa ou a um subagente dela? */
+  private ownsQuestion(request: QuestionRequest): boolean {
+    const sid = this.sessionID
+    if (!sid) return false
+    return request.sessionID === sid || this.runtime.ancestry.isDescendantOf(request.sessionID, sid)
+  }
+
+  /** Mostra uma pergunta nova (da sessão activa ou de um subagente encaminhado pelo runtime). */
+  private offerQuestion(request: QuestionRequest): void {
+    if (this.questions.has(request.id) || !this.ownsQuestion(request)) return
+    // Como no Claude Code, os subagentes não perguntam ao utilizador: a
+    // config do servidor já lhes nega a tool (`withSubagentQuestionDeny`);
+    // se uma pergunta de subagente chegar na mesma (subagente próprio ou
+    // config do utilizador), é recusada logo e nunca aparece.
+    if (isSubagentQuestion(request, this.sessionID)) {
+      void this.rejectSubagentQuestion(request)
+      return
+    }
+    this.questions.set(request.id, request)
+    this.noteQuestionEvent(`shown:${request.id}${request.subagent ? `:subagent=${request.subagent}` : ""}`)
+    this.post({ type: "question", request })
+    this.notifyQuestion(request)
+  }
+
+  /** Pergunta de um subagente desta conversa (encaminhada pelo runtime, com o título dele). */
+  onSubagentQuestion(request: QuestionRequest): void {
+    this.offerQuestion(request)
+  }
+
+  /** Recusa sem cartão a pergunta de um subagente (uma vez por id). */
+  private async rejectSubagentQuestion(request: QuestionRequest): Promise<void> {
+    if (this.autoRejectedQuestions.has(request.id)) return
+    this.autoRejectedQuestions.add(request.id)
+    this.noteQuestionEvent(`subagent-rejected:${request.id}`)
+    this.output.appendLine(
+      `[chat] pergunta do subagente ${request.subagent ?? request.sessionID} recusada: os subagentes não perguntam ao utilizador (${request.id})`,
+    )
+    try {
+      await this.bridge?.rejectQuestion?.(request.id)
+    } catch (err) {
+      this.output.appendLine(`[chat] recusar a pergunta do subagente falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * Com o chat escondido, a pergunta não se vê e o agente fica parado:
+   * avisa com uma notificação que abre a conversa (como o Copilot e o
+   * Claude Code chamam a atenção quando esperam pelo utilizador).
+   */
+  private notifyQuestion(request: QuestionRequest): void {
+    // Cartão no ecrã: webview pronto e anfitrião visível (um webview
+    // escondido continua "pronto" por causa do `retainContextWhenHidden`).
+    if (this.webview && this.webviewReady && (this.hostVisible?.() ?? true)) return
+    const first = request.questions[0]?.question ?? "O agente tem uma pergunta."
+    const who = request.subagent ? `Subagente ${request.subagent}: ` : ""
+    this.noteQuestionEvent(`notified:${request.id}`)
+    void vscode.window.showInformationMessage(`${who}${first}`, "Responder").then((choice) => {
+      if (choice === "Responder") void this.focusConversation()
+    })
+  }
+
+  /** Últimos eventos de perguntas desta conversa (só para os testes de integração). */
+  private readonly questionEvents: string[] = []
+  private noteQuestionEvent(entry: string): void {
+    this.questionEvents.push(entry)
+    if (this.questionEvents.length > 50) this.questionEvents.shift()
+  }
+
+  /** Fotografia das perguntas (só testes de integração): abertas, eventos e estado do webview. */
+  testQuestionState(): {
+    open: QuestionRequest[]
+    events: string[]
+    webviewReady: boolean
+    visible: boolean
+  } {
+    return {
+      open: [...this.questions.values()],
+      events: [...this.questionEvents],
+      webviewReady: this.webview !== undefined && this.webviewReady,
+      visible: this.hostVisible?.() ?? true,
+    }
+  }
+
+  /** Mensagem como se viesse do webview (só testes de integração). */
+  testWebviewMessage(msg: FromWebview): Promise<void> {
+    return this.onMessage(msg)
+  }
+
+  /** Volta a mostrar as perguntas abertas desta conversa (vista recriada ou reconexão). */
+  private postPendingQuestions(): void {
+    for (const request of this.questions.values()) {
+      if (this.ownsQuestion(request)) this.post({ type: "question", request })
+    }
+  }
+
+  /**
+   * Relê `GET /question` (pendentes do projeto) e junta as desta conversa:
+   * cobre a pergunta feita enquanto a ligação estava em baixo ou antes de a
+   * extensão arrancar — o caso em que o agente ficava parado sem cartão.
+   */
+  private async resyncQuestions(bridge: IOpencodeBridge): Promise<void> {
+    if (!bridge.pendingQuestions) return
+    try {
+      const pending = await bridge.pendingQuestions()
+      if (this.bridge !== bridge) return
+      const open = new Set(pending.map((q) => q.id))
+      for (const id of [...this.questions.keys()]) {
+        if (!open.has(id)) {
+          this.questions.delete(id)
+          this.post({ type: "questionResolved", questionID: id })
+        }
+      }
+      for (const request of pending) {
+        if (this.questions.has(request.id)) continue
+        if (this.ownsQuestion(request)) {
+          this.offerQuestion(request)
+        } else if (request.sessionID !== this.sessionID) {
+          // Talvez de um subagente cuja ligação ao pai ainda não se conhece
+          // (extensão reiniciada): o runtime sobe pelo `parentID` até ao dono.
+          this.runtime.routeQuestion(request)
+        }
+      }
+    } catch (err) {
+      this.output.appendLine(`[chat] ler perguntas pendentes falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
    * Ficheiro escolhido no menu `@` (`addFileChip`): vira chip com o mesmo
    * formato de `fileToPart`, depois de confirmar que está dentro do
    * workspace (como `openFile`) e existe. Um caminho já anexado como chip
@@ -1880,6 +2075,7 @@ export class ConversationController implements vscode.Disposable {
     } catch (err) {
       this.output.appendLine(`[chat] ressincronização falhou: ${errorMessage(err)}`)
     }
+    await this.resyncQuestions(bridge)
     await this.resyncTodos(bridge, sid)
     await this.resyncChanges(bridge, sid)
     await this.resyncRedo(bridge, sid)
@@ -4035,10 +4231,11 @@ export class ConversationController implements vscode.Disposable {
       void this.resync()
       return
     }
-    const sid = ev.kind === "permission" ? ev.request.sessionID : ev.sessionID
+    const sid = ev.kind === "permission" || ev.kind === "question" ? ev.request.sessionID : ev.sessionID
     // Resolução de um pedido de subagente que esta conversa tem pendente.
     const subagentResolution =
-      ev.kind === "permissionResolved" && sid !== this.sessionID && this.pending.get(ev.permissionID) !== undefined
+      (ev.kind === "permissionResolved" && sid !== this.sessionID && this.pending.get(ev.permissionID) !== undefined) ||
+      (ev.kind === "questionResolved" && this.questions.has(ev.questionID))
     // Eventos sem sessão só valem enquanto está ocupado.
     if (!subagentResolution && (sid === undefined ? !this.busy : sid !== this.sessionID)) return
     if (ev.kind === "status") {
@@ -4120,6 +4317,18 @@ export class ConversationController implements vscode.Disposable {
         this.pending.resolve(ev.permissionID)
         this.autoReplied.delete(ev.permissionID)
         return this.post({ type: "permissionResolved", permissionID: ev.permissionID })
+      case "question":
+        return this.offerQuestion(ev.request)
+      case "questionResolved":
+        this.questions.delete(ev.questionID)
+        this.noteQuestionEvent(
+          `resolved:${ev.questionID}:${ev.answers ? JSON.stringify(ev.answers) : "rejected"}`,
+        )
+        return this.post(
+          ev.answers
+            ? { type: "questionResolved", questionID: ev.questionID, answers: ev.answers }
+            : { type: "questionResolved", questionID: ev.questionID },
+        )
       case "status":
         return this.post({ type: "status", state: ev.state })
       case "todos":
@@ -4627,11 +4836,16 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       void this.routeSubagentPermission(ev.request)
       return
     }
+    if (ev.kind === "question" && this.registry.ownerOf(ev.request.sessionID) === undefined) {
+      this.routeQuestion(ev.request)
+      return
+    }
     const snapshots = [...this.controllers.values()].map((c) => ({
       id: c.id,
       sessionID: c.activeSessionID,
       busy: c.isBusy,
       pendingPermissionIDs: c.pendingPermissionIDs(),
+      pendingQuestionIDs: c.pendingQuestionIDs(),
     }))
     for (const id of routeEvent(ev, snapshots)) {
       this.controllers.get(id)?.onEvent(ev)
@@ -4646,36 +4860,76 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * como antes, mas agora com aviso.
    */
   private async routeSubagentPermission(request: PermissionRequest): Promise<void> {
-    const bridge = this.bridge
-    if (!bridge) return
-    const child = request.sessionID
-    let title = ""
-    let current = child
     try {
-      for (let depth = 0; depth < 8; depth++) {
-        let parent = this.ancestry.parent(current)
-        if (parent === undefined) {
-          const info = await bridge.sessionParent(current)
-          if (this.bridge !== bridge) return
-          if (current === child) title = info.title
-          if (!info.parentID) break
-          this.ancestry.link(current, info.parentID)
-          parent = info.parentID
-        }
-        const ownerID = this.registry.ownerOf(parent)
-        if (ownerID !== undefined) {
-          const owner = this.controllers.get(ownerID)
-          if (owner) {
-            owner.onSubagentPermission(title ? { ...request, subagent: title } : request)
-            return
-          }
-        }
-        current = parent
+      const found = await this.findAncestorOwner(request.sessionID)
+      if (found === "lost") return
+      if (found) {
+        found.owner.onSubagentPermission(found.title ? { ...request, subagent: found.title } : request)
+        return
       }
-      this.output.appendLine(`[chat] pedido de permissão ${request.id} da sessão ${child} sem conversa dona: ignorado`)
+      this.output.appendLine(
+        `[chat] pedido de permissão ${request.id} da sessão ${request.sessionID} sem conversa dona: ignorado`,
+      )
     } catch (err) {
       this.output.appendLine(`[chat] encaminhar permissão do subagente falhou: ${errorMessage(err)}`)
     }
+  }
+
+  /**
+   * Pergunta da tool `question` de uma sessão: vai à conversa dona dela ou,
+   * sendo de um subagente, à conversa dona do antepassado (como as
+   * permissões). Sem dono em toda a cadeia, fica só no log.
+   */
+  routeQuestion(request: QuestionRequest): void {
+    const directID = this.registry.ownerOf(request.sessionID)
+    if (directID !== undefined) {
+      this.controllers.get(directID)?.onSubagentQuestion(request)
+      return
+    }
+    void (async () => {
+      try {
+        const found = await this.findAncestorOwner(request.sessionID)
+        if (found === "lost") return
+        if (found) {
+          found.owner.onSubagentQuestion(found.title ? { ...request, subagent: found.title } : request)
+          return
+        }
+        this.output.appendLine(`[chat] pergunta ${request.id} da sessão ${request.sessionID} sem conversa dona: ignorada`)
+      } catch (err) {
+        this.output.appendLine(`[chat] encaminhar pergunta do subagente falhou: ${errorMessage(err)}`)
+      }
+    })()
+  }
+
+  /**
+   * Sobe pelo `parentID` (`session.get`, guardado em `ancestry`) desde uma
+   * sessão sem dono até à primeira com conversa dona. Devolve essa conversa
+   * e o título da sessão de partida (o nome do subagente), `undefined` sem
+   * dono em toda a cadeia, ou `"lost"` se a ligação caiu a meio.
+   */
+  private async findAncestorOwner(
+    child: string,
+  ): Promise<{ owner: ConversationController; title: string } | undefined | "lost"> {
+    const bridge = this.bridge
+    if (!bridge) return "lost"
+    let title = ""
+    let current = child
+    for (let depth = 0; depth < 8; depth++) {
+      let parent = this.ancestry.parent(current)
+      if (parent === undefined) {
+        const info = await bridge.sessionParent(current)
+        if (this.bridge !== bridge) return "lost"
+        if (current === child) title = info.title
+        if (!info.parentID) return undefined
+        this.ancestry.link(current, info.parentID)
+        parent = info.parentID
+      }
+      const ownerID = this.registry.ownerOf(parent)
+      const owner = ownerID !== undefined ? this.controllers.get(ownerID) : undefined
+      if (owner) return { owner, title }
+      current = parent
+    }
+    return undefined
   }
 
   /**

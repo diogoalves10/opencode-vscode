@@ -27,6 +27,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   /** A conversa da sidebar (a principal da runtime). */
   readonly controller: ConversationController
+  /** A vista resolvida, para saber se está no ecrã (`retainContextWhenHidden` mantém o webview vivo escondido). */
+  private view: vscode.WebviewView | undefined
 
   constructor(
     private readonly runtime: ChatRuntime,
@@ -35,10 +37,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.controller = runtime.createController("sidebar", {
       kind: "sidebar",
       focus: () => vscode.commands.executeCommand("opencodeChat.view.focus"),
+      isVisible: () => this.view?.visible ?? false,
     })
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
+    this.view = view
+    view.onDidDispose(() => {
+      if (this.view === view) this.view = undefined
+    })
     const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, "media")
     view.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] }
     view.webview.html = this.controller.renderHtml(view.webview, mediaRoot)

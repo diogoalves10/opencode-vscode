@@ -17,6 +17,7 @@ import { variantFromMessageInfo } from "./core/effort"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMentionResults } from "./core/mentions"
+import { toQuestionRequest, toQuestionResolved } from "./core/questions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
 import { toSkillsList } from "./core/skills"
@@ -32,6 +33,7 @@ import type {
   AgentName,
   PermissionMode,
   PermissionRequest,
+  QuestionRequest,
   SessionSummary,
   SlashCommandOption,
   UiPart,
@@ -338,6 +340,45 @@ export class OpencodeBridge implements IOpencodeBridge {
       body: { response },
     })
     if (res.error) throw new Error(`Não foi possível responder à permissão: ${errText(res.error)}`)
+  }
+
+  /**
+   * Rotas da tool `question` (OpenCode 1.19.6, confirmadas no binário; o
+   * SDK v1 não as declara): pedido directo com a mesma autenticação e pasta,
+   * como o `GET /skill`.
+   */
+  private async questionRequest(path: string, init: { method: "GET" | "POST"; body?: unknown }): Promise<Response> {
+    const url = `${this.baseUrl}${path}?directory=${encodeURIComponent(this.directory)}`
+    const headers: Record<string, string> = { Authorization: this.auth }
+    if (init.body !== undefined) headers["Content-Type"] = "application/json"
+    return fetch(url, {
+      method: init.method,
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: AbortSignal.timeout(15_000),
+    })
+  }
+
+  async replyQuestion(questionID: string, answers: string[][]): Promise<void> {
+    const res = await this.questionRequest(`/question/${encodeURIComponent(questionID)}/reply`, {
+      method: "POST",
+      body: { answers },
+    })
+    if (!res.ok) throw new Error(`Não foi possível responder à pergunta: HTTP ${res.status}`)
+  }
+
+  async rejectQuestion(questionID: string): Promise<void> {
+    const res = await this.questionRequest(`/question/${encodeURIComponent(questionID)}/reject`, { method: "POST" })
+    if (!res.ok) throw new Error(`Não foi possível ignorar a pergunta: HTTP ${res.status}`)
+  }
+
+  async pendingQuestions(): Promise<QuestionRequest[]> {
+    const res = await this.questionRequest("/question", { method: "GET" })
+    if (!res.ok) throw new Error(`Não foi possível ler as perguntas pendentes: HTTP ${res.status}`)
+    const data: unknown = await res.json()
+    return (Array.isArray(data) ? data : [])
+      .map(toQuestionRequest)
+      .filter((q): q is QuestionRequest => q !== undefined)
   }
 
   async getStatus(sessionID: string): Promise<"busy" | "idle"> {
@@ -872,6 +913,15 @@ export class OpencodeBridge implements IOpencodeBridge {
     if (ev.type === "permission.asked") {
       if (!ev.properties) return []
       return [{ kind: "permission", request: toPermissionRequestAny(ev.properties) }]
+    }
+    // Tool `question` (1.19.6): o agente pára até à resposta do utilizador.
+    if (ev.type === "question.asked") {
+      const request = toQuestionRequest(ev.properties)
+      return request ? [{ kind: "question", request }] : []
+    }
+    if (ev.type === "question.replied" || ev.type === "question.rejected") {
+      const resolved = toQuestionResolved(ev.type, ev.properties)
+      return resolved ? [{ kind: "questionResolved", ...resolved }] : []
     }
     if (ev.type !== "message.part.delta" || !ev.properties) return []
     const { sessionID, messageID, partID, field, delta } = ev.properties

@@ -69,7 +69,8 @@ import { runTests } from "@vscode/test-electron"
 const here = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(here, "..", "..")
 const fixtureDir = path.join(repoRoot, "test", "e2e", "fixture")
-const suitePath = path.join(here, "suite.js")
+// OPENCODE_INT_SUITE escolhe outra suite desta pasta (ex.: questions-suite.js, T46).
+const suitePath = path.join(here, path.basename(process.env.OPENCODE_INT_SUITE || "suite.js"))
 const cachePath = path.join(repoRoot, ".vscode-test")
 const TIMEOUT_MS = Number(process.env.OPENCODE_INT_TIMEOUT_MS || 900_000)
 
@@ -220,6 +221,8 @@ try {
       // P02: o modelo dos prompts reais vem do ambiente do pai; sem ele a
       // suite falha esses passos com uma mensagem em pt-PT (ver suite.js).
       OPENCODE_INT_MODEL: (process.env.OPENCODE_INT_MODEL || "").trim(),
+      // T46: pasta para as capturas da janela de teste (opcional).
+      OPENCODE_INT_SHOTS: (process.env.OPENCODE_INT_SHOTS || "").trim(),
     },
     launchArgs: [
       workspaceDir,
