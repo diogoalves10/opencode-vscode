@@ -162,6 +162,9 @@ export function toUiAgentsList(raw: unknown, config?: unknown): UiAgentsList {
       const rec = asRecord(item)
       const name = rec ? normalizeAgentName(rec.name) : undefined
       if (!rec || !name || seen.has(name)) continue
+      // `hidden`: agentes internos do OpenCode (compaction, summary, title),
+      // que o servidor declara `primary` mas não são para escolher.
+      if (rec.hidden === true) continue
       seen.add(name)
       if (rec.disable === true) disabled.add(name)
       const modelID = modelIDOf(rec)

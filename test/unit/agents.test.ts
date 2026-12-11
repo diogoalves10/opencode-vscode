@@ -94,6 +94,15 @@ test("toUiAgentsList: disable tira da pílula mas fica na lista completa; builtI
   assert.equal(list.agents.find((a) => a.name === "novo")?.builtIn, undefined)
 })
 
+test("toUiAgentsList: os agentes internos (hidden) não aparecem", () => {
+  const list = toUiAgentsList([
+    { name: "build", mode: "primary" },
+    { name: "compaction", mode: "primary", hidden: true },
+  ])
+  assert.deepEqual(list.agents.map((a) => a.name), ["build"])
+  assert.deepEqual(list.primary.map((a) => a.name), ["build"])
+})
+
 test("toUiAgentsList: entrada que não é lista vale por listas vazias", () => {
   assert.deepEqual(toUiAgentsList(undefined), { agents: [], primary: [] })
   assert.deepEqual(toUiAgentsList({ name: "build" }), { agents: [], primary: [] })

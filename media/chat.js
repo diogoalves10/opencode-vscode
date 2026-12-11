@@ -1542,7 +1542,10 @@
   agentWrap.append(agentPill, agentPop)
   // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, agentWrap, modeWrap, sendBtn)
+  // Modo e Enviar quebram juntos: o Enviar nunca fica sozinho numa linha.
+  const sendWrap = h("span", "composer-send-wrap")
+  sendWrap.append(modeWrap, sendBtn)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, agentWrap, sendWrap)
   footer.append(shellChip, input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 

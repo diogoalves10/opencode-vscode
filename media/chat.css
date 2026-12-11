@@ -565,7 +565,8 @@ pre.err { color: var(--vscode-errorForeground); }
 /* Envolve a pílula do esforço e o seu menu-popover (ancorado nela). */
 .composer-effort-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
 .composer-effort-pill { flex: none; flex-shrink: 0; max-width: none; }
-.composer-mode-wrap { flex: none; flex-shrink: 0; min-width: 0; margin-left: auto; display: inline-flex; }
+.composer-send-wrap { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 4px; }
+.composer-mode-wrap { flex: none; min-width: 0; display: inline-flex; }
 /* pílula do agente (T52), logo antes da do modo: o nome nunca trunca a
    palavra inteira (é curto por definição, como o do esforço) */
 .composer-agent-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
