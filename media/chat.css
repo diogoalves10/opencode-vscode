@@ -583,6 +583,20 @@ pre.err { color: var(--vscode-errorForeground); }
   border-radius: 2px; padding: 4px 6px;
 }
 .input::placeholder { color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground)); }
+/* modo shell `!` (T48): chip por cima do input e texto mono */
+.shell-chip {
+  flex: none; display: flex; align-items: center; gap: 6px;
+  font-size: 0.85em; line-height: 1.4;
+}
+.shell-chip-label {
+  flex: none; font-weight: 700; padding: 0 6px; border-radius: 8px;
+  background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
+}
+.shell-chip-hint { flex: none; color: var(--vscode-descriptionForeground); }
+.input.shell {
+  font-family: var(--vscode-editor-font-family, monospace);
+  border-color: var(--vscode-focusBorder, var(--vscode-input-border, var(--vscode-panel-border)));
+}
 /* Enviar/parar quadrado, só com ícone (revisão visual T35): seta para cima
    ao enviar e quadrado de parar durante um turno, sem texto no botão. */
 .send {

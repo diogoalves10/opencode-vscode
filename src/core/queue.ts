@@ -53,6 +53,13 @@ export interface QueuedSend {
    * do diff do ficheiro no fim da volta. Ausente nas mensagens do chat.
    */
   inlineFileCandidates?: string[]
+  /**
+   * Comando shell do modo `!` (T48): quando presente, `text` é a bolha
+   * (`! <comando>`) e `command` é o comando sem o `!`, para a entrega
+   * chamar `runShell` em vez de `prompt`. Só na extensão, como o modelo:
+   * `toQueuedMessage` não o projeta — a fila mostra a bolha como as outras.
+   */
+  shellCommand?: string
 }
 
 /** Projeção de uma mensagem em fila para o webview: sem modelo, parts nem sessão. */

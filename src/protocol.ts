@@ -385,6 +385,17 @@ export type FromWebview =
    */
   | { type: "setEffort"; modelID: string; variant?: string }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
+  /**
+   * Comando shell do modo `!` (T48): `command` já sem o `!` inicial,
+   * normalizado pelo webview (`parseShellInput` em `src/core/shell.ts`).
+   * A extensão valida de novo e chama `runShell` da bridge
+   * (`session.shell` do SDK v1) — nunca corre nada no host da extensão
+   * nem pede permissão (foi o utilizador quem escreveu o comando).
+   * Com o agente ocupado o comando entra na fila normal (T18), porque o
+   * servidor 1.19.6 rejeita `shell` a meio de uma volta (sonda T48).
+   * `modelID`/`agent` são os do compositor, como no `send`.
+   */
+  | { type: "shell"; command: string; modelID: string; agent: AgentName }
   /** Remover uma mensagem da fila (T18): a extensão tira-a e confirma com `queueChanged`. */
   | { type: "removeQueued"; id: string }
   /**

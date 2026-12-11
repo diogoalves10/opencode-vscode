@@ -113,6 +113,10 @@
     graph: null,
     graphBuilding: false,
     slashButtonDraft: null,
+    // Modo shell do compositor (T48): `!` como primeiro carácter de um
+    // composer vazio entra no modo (chip "Shell", input mono); Backspace
+    // com o input vazio ou Esc saem. Não entra no estado guardado.
+    shellMode: false,
     dirty: new Set(),
     raf: 0,
   }
@@ -152,6 +156,25 @@
     const byPrefix = commands.filter((c) => slashFold(c.name).startsWith(q))
     if (byPrefix.length > 0) return byPrefix
     return commands.filter((c) => slashFold(c.name).includes(q) || slashFold(c.description).includes(q))
+  }
+
+  // ---------- modo shell `!` (T48; duplica src/core/shell.ts) ----------
+  // Manter em sincronia com o núcleo: um `!` inicial sai, os espaços das
+  // pontas aparam-se, vazio e >4000 chars rejeitam-se. O modo dedicado
+  // (chip "Shell") guarda o texto SEM o `!`; o texto normal que começa
+  // por `!` também é comando (comportamento Copilot). A extensão valida
+  // de novo e corre só via `session.shell` — nunca neste host.
+  const SHELL_COMMAND_MAX_LENGTH_JS = 4000
+  function parseShellInputJs(raw) {
+    if (typeof raw !== "string") return { kind: "empty" }
+    const trimmed = raw.trim()
+    const withoutBang = trimmed.startsWith("!") ? trimmed.slice(1).trim() : trimmed
+    if (withoutBang === "") return { kind: "empty" }
+    if (withoutBang.length > SHELL_COMMAND_MAX_LENGTH_JS) return { kind: "too-long", command: withoutBang }
+    return { kind: "shell", command: withoutBang }
+  }
+  function isShellTextJs(text) {
+    return typeof text === "string" && text.trimStart().startsWith("!")
   }
 
   // ---------- menções @ (duplica src/core/mentions.ts: JS puro sem imports) ----------
@@ -1144,6 +1167,11 @@
   mentionMenu.setAttribute("role", "listbox")
   mentionMenu.setAttribute("aria-label", "Ficheiros")
   const footer = h("div", "footer")
+  // Chip do modo shell (T48): visível só no modo `!`, por cima do input.
+  const shellChip = h("div", "shell-chip hidden")
+  const shellChipLabel = h("span", "shell-chip-label", "Shell")
+  const shellChipHint = h("span", "shell-chip-hint", "Enter corre o comando; Esc sai do modo")
+  shellChip.append(shellChipLabel, shellChipHint)
   const input = h("textarea", "input")
   input.rows = 2
   input.placeholder = "Escreve uma mensagem… (Enter envia ou põe em fila, Shift+Tab muda o modo)"
@@ -1256,7 +1284,7 @@
   // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
   composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, modeWrap, sendBtn)
-  footer.append(input, agentsPop, composerBar)
+  footer.append(shellChip, input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
@@ -1741,6 +1769,39 @@
     renderSlashMenu()
   }
 
+  // ---------- modo shell (T48) ----------
+  // Pinta o chip e o input mono; placeholders/aria em pt-PT. Ao entrar,
+  // esconde os menus de slash/@ (desativados no modo) e ao sair limpa.
+  function applyShellMode(on) {
+    S.shellMode = !!on
+    shellChip.classList.toggle("hidden", !S.shellMode)
+    input.classList.toggle("shell", S.shellMode)
+    if (S.shellMode) {
+      input.placeholder = "Comando de shell… (Enter corre, Esc sai)"
+      input.title = "Modo shell: o comando corre no servidor, sem pedir permissão"
+      input.setAttribute("aria-label", "Comando de shell")
+    } else {
+      input.placeholder = "Escreve uma mensagem… (Enter envia ou põe em fila, Shift+Tab muda o modo)"
+      input.title = "Enter envia ou põe em fila; Esc pára o agente; ↑ recupera a última mensagem"
+      input.setAttribute("aria-label", "Mensagem")
+    }
+    if (S.shellMode) {
+      slashMenu.classList.add("hidden")
+      slashMenu.textContent = ""
+      hideMentionMenu()
+    }
+    updateSend()
+  }
+  function exitShellMode() {
+    if (!S.shellMode) return
+    input.value = ""
+    applyShellMode(false)
+    resetMention()
+    autosize()
+    renderSlashMenu()
+    updateMentionMenu()
+    input.focus()
+  }
   function updateSend() {
     if (S.busy) {
       sendBtn.textContent = "■"
@@ -1769,6 +1830,26 @@
     renderSlashMenu()
   }
   function send() {
+    // Modo shell (T48) ou texto normal começado por `!`: comando para o
+    // servidor (`shell`), nunca um prompt. No modo dedicado o rascunho
+    // fica no input ao enviar — como no Claude Code, sai-se do modo com
+    // Esc ou com um envio; vazio/longo demais fica em `error-notice`.
+    if (S.shellMode || isShellTextJs(input.value)) {
+      const parsed = parseShellInputJs(input.value)
+      if (parsed.kind === "empty") {
+        if (S.shellMode) exitShellMode()
+        return
+      }
+      if (parsed.kind === "too-long") {
+        notice("error-notice", "Comando de shell demasiado longo.")
+        return
+      }
+      const command = parsed.command
+      post({ type: "shell", command, modelID: S.model, agent: S.agent || "build" })
+      S.lastUserText = "! " + command
+      exitShellMode()
+      return
+    }
     const text = input.value.trim()
     if (!text) return
     // Texto começado por "/" fora do menu vai como slash (a extensão decide;
@@ -1987,12 +2068,20 @@
   }
   sendBtn.addEventListener("click", () => (S.busy ? post({ type: "abort" }) : send()))
   input.addEventListener("input", () => {
+    // A entrada no modo shell (T48) acontece no keydown, antes de o `!`
+    // entrar no texto; aqui só se mantêm os menus fechados no modo.
     autosize()
     updateSend()
     S.slashIndex = 0
     if (S.slashDismissedFor !== null && input.value !== S.slashDismissedFor) S.slashDismissedFor = null
-    renderSlashMenu()
-    updateMentionMenu()
+    if (S.shellMode) {
+      slashMenu.classList.add("hidden")
+      slashMenu.textContent = ""
+      hideMentionMenu()
+    } else {
+      renderSlashMenu()
+      updateMentionMenu()
+    }
   })
   input.addEventListener("blur", () => closeMentionMenu())
   input.addEventListener("focus", () => updateMentionMenu())
@@ -2006,6 +2095,28 @@
   })
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return
+    // Modo shell (T48): Esc sai do modo (sem parar o agente); Backspace
+    // com o input vazio também sai. Os menus de slash/@ não abrem aqui.
+    if (S.shellMode && e.key === "Escape" && !S.busy) {
+      e.preventDefault()
+      exitShellMode()
+      return
+    }
+    if (S.shellMode && e.key === "Backspace" && input.value === "") {
+      e.preventDefault()
+      exitShellMode()
+      return
+    }
+    // `!` como primeiro carácter de um composer vazio entra no modo shell
+    // (T48): o `!` não fica no texto e o chip aparece. Um segundo `!`
+    // logo a seguir (ex.: `!!comando`) não entra — fica texto normal
+    // começado por `!` e o `send` trata-o como comando (Copilot).
+    if (!S.shellMode && e.key === "!" && input.value === "" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault()
+      applyShellMode(true)
+      input.focus()
+      return
+    }
     // Menu @ primeiro: nunca está aberto ao mesmo tempo que o de slash.
     const mentionMenuVisible = !mentionMenu.classList.contains("hidden")
     if (mentionMenuVisible && e.key === "Escape") {
@@ -2065,8 +2176,10 @@
       }
     }
     if (e.key === "Escape" && S.busy) {
-      // Esc no input pára o agente (T18); com um menu aberto, o Esc acima já
-      // fechou o menu e não pára nada. A extensão limpa também a fila.
+      // Esc no input pára o agente (T18) — também no modo shell (T48):
+      // ocupado, Esc pára; livre, Esc sai do modo (tratado acima). Com um
+      // menu aberto, o Esc acima já fechou o menu e não pára nada. A
+      // extensão limpa também a fila.
       e.preventDefault()
       post({ type: "abort" })
       return

@@ -201,6 +201,23 @@ export interface IOpencodeBridge extends vscode.Disposable {
   initSession(sessionID: string, providerID: string, modelID: string, messageID: string): Promise<void>
   /** Comando do projeto (`session.command`); a resposta chega por eventos SSE. */
   runCommand(sessionID: string, args: CommandArgs): Promise<void>
+  /**
+   * Comando de shell do utilizador (T48, modo `!`): `session.shell` do SDK
+   * v1 (`POST /session/{id}/shell`, corpo `{agent, model?, command}`). O
+   * servidor devolve a mensagem do assistente com a part `bash` já
+   * concluída e emite os mesmos eventos de um prompt; a saída entra na
+   * conversa e o agente vê-a na volta seguinte (sonda T48). Sem pedido de
+   * permissão: o comando foi escrito pelo utilizador. Opcional na
+   * interface para os fakes de teste antigos continuarem válidos; o
+   * cliente real implementa-o sempre. Rejeita com `SessionBusyError`
+   * quando a sessão está ocupada.
+   */
+  runShell?(
+    sessionID: string,
+    command: string,
+    agent: AgentName,
+    model?: { providerID: string; modelID: string },
+  ): Promise<void>
   /** Envia o prompt sem bloquear (prompt_async). Resolve quando o servidor aceita o pedido. */
   prompt(sessionID: string, args: PromptArgs): Promise<void>
   abort(sessionID: string): Promise<void>

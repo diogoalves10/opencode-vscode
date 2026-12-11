@@ -98,6 +98,7 @@ import {
   shouldQueueMessage,
   type QueuedSend,
 } from "./core/queue"
+import { parseShellInput, shellBubbleText } from "./core/shell"
 import {
   cleanMaxSessions,
   cleanRenameTitle,
@@ -1493,6 +1494,9 @@ export class ConversationController implements vscode.Disposable {
       case "send":
         this.setActiveModel(msg.modelID)
         return this.send(msg.text, msg.modelID, msg.agent)
+      case "shell":
+        this.setActiveModel(msg.modelID)
+        return this.sendShell(msg.command, msg.modelID, msg.agent)
       case "removeQueued":
         if (this.messageQueue.remove(msg.id)) this.postQueue()
         return
@@ -2915,6 +2919,62 @@ export class ConversationController implements vscode.Disposable {
   }
 
   /**
+   * Comando shell do utilizador (T48, modo `!`): valida de novo (a webview
+   * já normalizou com a cópia de `core/shell.ts`, mas o protocolo não é
+   * fronteira de confiança), monta a entrada em fila com a bolha
+   * `! <comando>` e entrega-a como as outras mensagens: directa se a
+   * sessão estiver idle ou em fila (T18) se estiver ocupada — a sonda
+   * T48 confirmou que o servidor 1.19.6 rejeita `shell` a meio de uma
+   * volta com `SessionBusyError`, por isso não há envio mid-turn. Sem
+   * prompt de permissão e sem correr nada no host: só `session.shell`
+   * na bridge (`runShell`).
+   */
+  private async sendShell(rawCommand: string, modelID: string, agent: AgentName): Promise<void> {
+    const parsed = parseShellInput(rawCommand)
+    if (parsed.kind === "empty") {
+      this.post({ type: "error", message: "Escreve um comando depois de ! (ex.: !ls)." })
+      return
+    }
+    if (parsed.kind === "too-long") {
+      this.post({ type: "error", message: "Comando de shell demasiado longo." })
+      return
+    }
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      if (!bridge.runShell) throw new Error("O servidor não suporta comandos de shell.")
+      const bubble = shellBubbleText(parsed.command)
+      const entry: QueuedSend = {
+        id: randomUUID(),
+        sessionID: sid,
+        text: bubble,
+        modelID,
+        agent,
+        chips: [],
+        parts: [{ type: "text", text: bubble }],
+        shellCommand: parsed.command,
+      }
+      // Como no `send`: entregar à mão retoma uma fila pausada por erro.
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+        if (this.messageQueue.enqueue(entry)) {
+          this.postQueue()
+          void this.drainQueue()
+        }
+        return
+      }
+      await this.deliverPrompt(bridge, sid, entry)
+      this.post({ type: "redoAvailable", available: false })
+    } catch (err) {
+      this.output.appendLine(`[chat] envio do comando shell falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  /**
    * Envia de facto uma mensagem já preparada (directa do `send` ou vinda da
    * fila, T18): bolha otimista com id provisório à espera do id real
    * (`userMessage` da bridge, T17) e `prompt` no servidor. Não mexe nos
@@ -2950,13 +3010,23 @@ export class ConversationController implements vscode.Disposable {
     // vivo, para a linha de total do turno a mostrar (T36).
     this.liveTurnVariant = entry.variant
     try {
-      await bridge.prompt(sid, {
-        parts: entry.parts,
-        providerID: parsed.providerID,
-        modelID: parsed.modelID,
-        agent: entry.agent,
-        ...(entry.variant ? { variant: entry.variant } : {}),
-      })
+      // Comando shell (T48): `runShell` em vez de `prompt` — a bolha já vai
+      // como `! <comando>` e a saída chega como a part `bash` concluída.
+      if (entry.shellCommand !== undefined) {
+        if (!bridge.runShell) throw new Error("O servidor não suporta comandos de shell.")
+        await bridge.runShell(sid, entry.shellCommand, entry.agent, {
+          providerID: parsed.providerID,
+          modelID: parsed.modelID,
+        })
+      } else {
+        await bridge.prompt(sid, {
+          parts: entry.parts,
+          providerID: parsed.providerID,
+          modelID: parsed.modelID,
+          agent: entry.agent,
+          ...(entry.variant ? { variant: entry.variant } : {}),
+        })
+      }
     } catch (err) {
       this.liveTurnVariant = undefined
       this.pendingUserMessages.discard(tempID)

@@ -326,6 +326,37 @@ export class OpencodeBridge implements IOpencodeBridge {
     if (res.error) throw new Error(`Não foi possível executar o comando: ${errText(res.error)}`)
   }
 
+  /**
+   * Comando shell do utilizador (T48, modo `!`): `session.shell` do SDK v1
+   * (`POST /session/{id}/shell`). O servidor cria uma mensagem de
+   * utilizador sintética ("The following tool was executed by the user")
+   * e uma mensagem do assistente com a part `bash` já concluída
+   * (`input.command`, `output`), e emite os eventos normais
+   * (`session.status` busy/idle, `message.part.updated`) — a saída entra
+   * na conversa e o agente vê-a na volta seguinte (sonda T48). Sem pedido
+   * de permissão: o comando foi escrito pelo utilizador. Com a sessão
+   * ocupada o servidor rejeita com `SessionBusyError`; quem chama decide
+   * (a fila de T18, no controlador).
+   */
+  async runShell(
+    sessionID: string,
+    command: string,
+    agent: AgentName,
+    model?: { providerID: string; modelID: string },
+  ): Promise<void> {
+    if (model) this.activeModelLabel = `${model.providerID}/${model.modelID}`
+    const res = await this.client.session.shell({
+      path: { id: sessionID },
+      query: this.query,
+      body: {
+        agent,
+        ...(model ? { model } : {}),
+        command,
+      },
+    })
+    if (res.error) throw new Error(`Não foi possível executar o comando de shell: ${errText(res.error)}`)
+  }
+
   async prompt(sessionID: string, args: PromptArgs): Promise<void> {
     // O ChatViewProvider passa o modelo em uso nestes args; guardamos o rótulo para a mensagem de quota.
     this.activeModelLabel = `${args.providerID}/${args.modelID}`
