@@ -32,6 +32,7 @@ export type SlashKind =
   | "export"
   | "bookmarks"
   | "mcp"
+  | "review-plan"
   | "command"
   | "unknown"
 
@@ -63,6 +64,7 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   export: "export",
   bookmarks: "bookmarks",
   mcp: "mcp",
+  "review-plan": "review-plan",
 }
 
 /** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
@@ -86,6 +88,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "export", description: "Exportar a conversa", source: "builtin" },
   { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
   { name: "mcp", description: "Gerir servidores MCP", source: "builtin" },
+  { name: "review-plan", description: "Rever plano", source: "builtin" },
 ]
 
 const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"

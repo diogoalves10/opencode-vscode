@@ -42,6 +42,14 @@ import {
 import { firstUserMessageStartedAt, validStartedAt } from "./core/composerBar"
 import { contextLimitFor, SessionUsage } from "./core/contextUsage"
 import {
+  buildFeedbackPrompt,
+  buildImplementPrompt,
+  hasPlanTurn,
+  lastPlanTurn,
+  planDocumentName,
+  planDocumentText,
+} from "./core/planReview"
+import {
   cleanEffortByModel,
   cleanVariants,
   cycleVariant,
@@ -175,6 +183,7 @@ import type {
   UiFileChange,
   UiMcpServer,
   UiPart,
+  UiPlanReview,
   UiTodo,
 } from "./protocol"
 
@@ -575,6 +584,22 @@ export class ConversationController implements vscode.Disposable {
    * sessão limpam-na.
    */
   private liveTurnVariant: string | undefined
+
+  // ----- T56: revisão do plano -----
+  /**
+   * Barra de revisão do plano desta sessão (T56): o último turno de texto
+   * produzido em modo Plan, com o texto original do plano e se o documento
+   * foi aberto. Nasce no `idle` de um turno Plan (ou na reposição, quando o
+   * último turno já é um plano); cai com a sessão (`setSessionID`), com o
+   * "Rejeitar" e com o "Implementar". Guardar o texto original em memória —
+   * e não relê-lo do documento — é o que permite o diff do feedback sem
+   * depender de o untitled ainda estar aberto.
+   */
+  private planReviewState:
+    | { messageID: string; originalText: string; opened: boolean }
+    | undefined
+  /** Agente efectivo da última volta ao vivo (T56): o `idle` só mostra a barra se ela correu com `plan`. */
+  private liveTurnAgent: AgentName | undefined
 
   // ----- T50: copiar/exportar/marcadores -----
   /** Marcadores desta runtime, partilhados entre conversas (ver `ChatRuntime.bookmarks`). */
@@ -2298,6 +2323,18 @@ export class ConversationController implements vscode.Disposable {
       case "manageMcp":
         // Clique na pílula MCP (T53): o mesmo painel do `/mcp`.
         return this.showMcpPanel()
+      case "openPlanReview":
+        // Barra de revisão do plano (T56): "Abrir plano".
+        return this.openPlanReview(msg.messageID)
+      case "implementPlan":
+        // "Implementar" (T56): sai do Plan e envia o texto do documento.
+        return this.implementPlan(msg.messageID, msg.text, msg.modelID, msg.agent)
+      case "sendPlanFeedback":
+        // "Enviar feedback" (T56): fica no Plan e envia diff + comentários.
+        return this.sendPlanFeedback(msg.messageID, msg.text, msg.modelID, msg.agent)
+      case "rejectPlan":
+        // "Rejeitar" (T56): fica no Plan e fecha a barra.
+        return this.rejectPlan(msg.messageID)
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
@@ -2330,6 +2367,9 @@ export class ConversationController implements vscode.Disposable {
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
       this.postBookmarks()
+      // Barra de revisão do plano (T56): repõe-se do histórico já com o
+      // turno pronto, sem voltar a abrir o documento.
+      void this.resyncPlanReview()
       // As bolhas voltam do histórico já com o id real (T17): os provisórios
       // pendentes eram da vista anterior e já não têm bloco onde trocar.
       this.pendingUserMessages.clear()
@@ -3283,6 +3323,310 @@ export class ConversationController implements vscode.Disposable {
     }
   }
 
+  // ----- T56: revisão do plano -----
+
+  /** Envia ao webview a barra de revisão actual (ou `null` para a esconder). */
+  private postPlanReview(): void {
+    const state = this.planReviewState
+    const review: UiPlanReview | null = state
+      ? { messageID: state.messageID, opened: state.opened }
+      : null
+    this.post({ type: "planReview", review })
+  }
+
+  /**
+   * Último turno do assistente com texto de plano do histórico da sessão
+   * activa (T56), validado contra a sessão desta conversa. Sem sessão ou
+   * sem ligação, `undefined`.
+   */
+  private async lastPlanTurnOfHistory(
+    messageID?: string,
+  ): Promise<{ messageID: string; text: string } | undefined> {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) return undefined
+    const history = await bridge.history(sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return undefined
+    return lastPlanTurn(history, messageID)
+  }
+
+  /**
+   * "Abrir plano" (T56): abre o plano como documento Markdown editável
+   * (untitled `plan-<curto>.md`, beside do chat) e repõe a barra com
+   * `opened: true` (o webview passa a mostrar também "Enviar feedback").
+   * Reabrir com o documento já aberto só o foca — nunca o reescreve por
+   * cima das edições do utilizador. Sem plano conhecido desta sessão,
+   * erro em pt-PT.
+   */
+  private async openPlanReview(messageID: string): Promise<void> {
+    try {
+      const expected = this.planReviewState?.messageID
+      const wanted =
+        typeof messageID === "string" && messageID.trim() !== "" ? messageID.trim() : undefined
+      // A barra só existe para o turno que a extensão guardou; sem barra
+      // (vista recriada), o do clique é o único id conhecido — e continua
+      // a ser validado contra o histórico abaixo.
+      const target = wanted ?? expected
+      if (!target) {
+        this.post({ type: "error", message: "Não há nenhum plano para rever." })
+        return
+      }
+      const turn = await this.lastPlanTurnOfHistory(target)
+      if (!turn) {
+        this.post({
+          type: "error",
+          message: "Este plano não está no histórico desta sessão.",
+        })
+        return
+      }
+      this.planReviewState = { messageID: turn.messageID, originalText: turn.text, opened: true }
+      this.postPlanReview()
+      await this.showPlanDocument(turn.text)
+    } catch (err) {
+      this.reportError(err, "abrir plano falhou")
+    }
+  }
+
+  /** Documento untitled do plano, beside do chat; já aberto, só foca. */
+  private async showPlanDocument(planText: string): Promise<void> {
+    const name = planDocumentName(this.sessionID)
+    const existing = vscode.workspace.textDocuments.find(
+      (d) => d.isUntitled && d.fileName === name,
+    )
+    if (existing) {
+      await vscode.window.showTextDocument(existing, { preview: false, viewColumn: vscode.ViewColumn.Beside })
+      await this.focusConversation()
+      return
+    }
+    const doc = await vscode.workspace.openTextDocument({
+      language: "markdown",
+      content: planDocumentText(planText),
+    })
+    await vscode.languages.setTextDocumentLanguage(doc, "markdown")
+    await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.Beside })
+    await this.focusConversation()
+  }
+
+  /**
+   * "Implementar" (T56): sai do Plan (modo e agente voltam atrás) e envia
+   * o prompt de implementação com o texto actual do documento. O agente
+   * do envio é o efectivo depois da saída do Plan — nunca `plan` aqui, e
+   * nunca colapsado para `build` quando a conversa tinha outro primário
+   * guardado (`effectiveAgentForSend` resolve por esta ordem). Sem texto
+   * no documento, erro em pt-PT e nada sai nem muda.
+   */
+  private async implementPlan(
+    messageID: string,
+    text: string,
+    modelID: string,
+    agent: AgentName,
+  ): Promise<void> {
+    try {
+      const turn = await this.planTurnForAction(messageID)
+      if (!turn) return
+      const prompt = buildImplementPrompt(text)
+      if (!prompt) {
+        this.post({
+          type: "error",
+          message: "O documento do plano está vazio: escreve o plano ou volta a abrir o documento.",
+        })
+        return
+      }
+      if (this.permissionMode === "plan") this.setPermissionMode("ask")
+      this.planReviewState = undefined
+      this.postPlanReview()
+      await this.sendPromptText(prompt, modelID, this.effectiveAgentForSend(agent))
+    } catch (err) {
+      this.reportError(err, "implementar o plano falhou")
+    }
+  }
+
+  /**
+   * "Enviar feedback" (T56): fica no Plan e envia o diff entre o plano
+   * original e o documento editado, mais os comentários do utilizador.
+   * Sem diff nem comentários, erro em pt-PT e nada é enviado.
+   */
+  private async sendPlanFeedback(
+    messageID: string,
+    text: string,
+    modelID: string,
+    agent: AgentName,
+  ): Promise<void> {
+    try {
+      const turn = await this.planTurnForAction(messageID)
+      if (!turn) return
+      const prompt = buildFeedbackPrompt(turn.text, text)
+      if (!prompt) {
+        this.post({
+          type: "error",
+          message: "Sem alterações nem comentários no documento: edita o plano ou acrescenta um comentário.",
+        })
+        return
+      }
+      // Fica no Plan: o agente efectivo continua o `plan` (modo manda).
+      await this.sendPromptText(prompt, modelID, this.effectiveAgentForSend(agent))
+      // O plano antigo foi revisto: a barra cai; o próximo turno Plan
+      // volta a mostrá-la com o texto revisto.
+      this.planReviewState = undefined
+      this.postPlanReview()
+    } catch (err) {
+      this.reportError(err, "enviar feedback do plano falhou")
+    }
+  }
+
+  /**
+   * "Rejeitar" (T56): fica no Plan e fecha a barra. Só o turno guardado
+   * (ou o indicado e conhecido do histórico) pode ser rejeitado.
+   */
+  private async rejectPlan(messageID: string): Promise<void> {
+    try {
+      const turn = await this.planTurnForAction(messageID)
+      if (!turn) return
+      this.planReviewState = undefined
+      this.postPlanReview()
+    } catch (err) {
+      this.reportError(err, "rejeitar o plano falhou")
+    }
+  }
+
+  /** Turno do plano validado para uma acção da barra (T56); erro pt-PT quando não existe. */
+  private async planTurnForAction(
+    messageID: string,
+  ): Promise<{ messageID: string; text: string } | undefined> {
+    const wanted = typeof messageID === "string" ? messageID.trim() : ""
+    if (!wanted) {
+      this.post({ type: "error", message: "Não há nenhum plano para rever." })
+      return undefined
+    }
+    const inHistory = await this.lastPlanTurnOfHistory(wanted)
+    if (!inHistory) {
+      this.post({
+        type: "error",
+        message: "Este plano não está no histórico desta sessão.",
+      })
+      return undefined
+    }
+    // O original guardado na barra é a referência do diff; sem barra
+    // (vista recriada), vale o texto do histórico tal qual.
+    if (this.planReviewState?.messageID === inHistory.messageID) {
+      return { messageID: inHistory.messageID, text: this.planReviewState.originalText }
+    }
+    return inHistory
+  }
+
+  /**
+   * Envia um prompt de texto montado pela extensão (T56) pelo caminho
+   * normal do `send` — fila (T18) incluída — sem tocar nos chips do
+   * input: o texto já traz tudo o que precisa. Modelo/variante são os do
+   * compositor, como no envio normal.
+   */
+  private async sendPromptText(text: string, modelID: string, agent: AgentName): Promise<void> {
+    await this.ensureConnected()
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+    const variant = this.variantForModel(modelID)
+    const entry: QueuedSend = {
+      id: randomUUID(),
+      sessionID: sid,
+      text,
+      modelID,
+      agent,
+      ...(variant ? { variant } : {}),
+      chips: [],
+      parts: [{ type: "text", text }],
+    }
+    if (this.messageQueue.paused) this.messageQueue.resume()
+    if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+      if (this.messageQueue.enqueue(entry)) {
+        this.postQueue()
+        void this.drainQueue()
+      }
+      return
+    }
+    await this.deliverPrompt(bridge, sid, entry)
+    this.post({ type: "redoAvailable", available: false })
+  }
+
+  /**
+   * `/review-plan` (T56): paridade Copilot — abre o documento do plano
+   * actual. Fora do Plan, erro em pt-PT (a barra só faz sentido no Plan).
+   * Sem turno de plano conhecido, erro em pt-PT.
+   */
+  private async reviewPlanSlash(): Promise<void> {
+    if (this.permissionMode !== "plan") {
+      this.post({
+        type: "error",
+        message: "A revisão do plano só está disponível no modo Plan.",
+      })
+      return
+    }
+    try {
+      const turn =
+        this.planReviewState ??
+        (await this.lastPlanTurnOfHistory()) ??
+        undefined
+      const target = turn?.messageID
+      if (!target) {
+        this.post({
+          type: "error",
+          message: "Não há nenhum plano para rever nesta sessão.",
+        })
+        return
+      }
+      await this.openPlanReview(target)
+    } catch (err) {
+      this.reportError(err, "rever o plano falhou")
+    }
+  }
+
+  /**
+   * Fim de um turno Plan (T56): lê o histórico e, havendo texto de plano,
+   * guarda-o como referência e mostra a barra. Chamado no `idle`; uma
+   * leitura falhada fica só no canal de saída (a barra da vista anterior
+   * não é apagada por um erro de leitura).
+   */
+  private async notePlanTurnFinished(): Promise<void> {
+    if (this.permissionMode !== "plan" && this.liveTurnAgent !== "plan") return
+    try {
+      const turn = await this.lastPlanTurnOfHistory()
+      if (!turn) return
+      this.planReviewState = {
+        messageID: turn.messageID,
+        originalText: turn.text,
+        opened: false,
+      }
+      this.postPlanReview()
+    } catch (err) {
+      this.output.appendLine(`[chat] rever plano falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * Relê o histórico reposto à procura de um plano já pronto (T56, vista
+   * recriada/reinício): se o último turno com texto é um plano e o modo
+   * actual é Plan, repõe a barra sem voltar a abrir o documento.
+   */
+  private async resyncPlanReview(): Promise<void> {
+    if (this.permissionMode !== "plan") return
+    if (this.planReviewState) {
+      this.postPlanReview()
+      return
+    }
+    try {
+      const turn = await this.lastPlanTurnOfHistory()
+      if (!turn) return
+      this.planReviewState = {
+        messageID: turn.messageID,
+        originalText: turn.text,
+        opened: false,
+      }
+      this.postPlanReview()
+    } catch (err) {
+      this.output.appendLine(`[chat] rever plano falhou: ${errorMessage(err)}`)
+    }
+  }
+
   /**
    * Relê as alterações via `session.diff` (endpoint) e repõe a secção
    * "Alterações" (T20): cobre a vista recriada, a reconexão e o rearranque,
@@ -3664,6 +4008,9 @@ export class ConversationController implements vscode.Disposable {
       this.postSessionTime()
       // A variante ao vivo era da sessão anterior (T41): cai com ela.
       this.liveTurnVariant = undefined
+      // A revisão do plano era da sessão anterior (T56): cai com ela.
+      this.planReviewState = undefined
+      this.liveTurnAgent = undefined
       if (previous !== undefined) this.runtime.registry.release(this.id)
       if (sid !== undefined) {
         const claimed = this.runtime.registry.claim(this.id, sid)
@@ -4016,6 +4363,9 @@ export class ConversationController implements vscode.Disposable {
     // Variante desta volta (T41): carimba os `step-finish` que chegarem ao
     // vivo, para a linha de total do turno a mostrar (T36).
     this.liveTurnVariant = entry.variant
+    // Agente desta volta (T56): o `idle` só mostra a barra do plano quando
+    // a volta correu com o agente `plan`.
+    this.liveTurnAgent = entry.agent
     try {
       // Comando shell (T48): `runShell` em vez de `prompt` — a bolha já vai
       // como `! <comando>` e a saída chega como a part `bash` concluída.
@@ -4036,6 +4386,7 @@ export class ConversationController implements vscode.Disposable {
       }
     } catch (err) {
       this.liveTurnVariant = undefined
+      this.liveTurnAgent = undefined
       this.pendingUserMessages.discard(tempID)
       if (inlineWaitID !== undefined) this.inlineDiff.cancel(inlineWaitID)
       this.busy = false
@@ -4196,6 +4547,9 @@ export class ConversationController implements vscode.Disposable {
       case "mcp":
         // `/mcp` (T53): local — painel de servidores MCP.
         return this.showMcpPanel()
+      case "review-plan":
+        // `/review-plan` (T56): local — abre o documento do plano actual.
+        return this.reviewPlanSlash()
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
     }
@@ -5927,6 +6281,11 @@ export class ConversationController implements vscode.Disposable {
       this.inlineDiff.onIdle(ev.sessionID)
       // A volta acabou (T41): a variante ao vivo só vale até aqui.
       this.liveTurnVariant = undefined
+      // Fim de um turno Plan com texto (T56): mostra a barra de revisão
+      // com o plano acabado de chegar — antes do dreno, para o próximo
+      // envio não apagar o estado por baixo da leitura do histórico.
+      void this.notePlanTurnFinished()
+      this.liveTurnAgent = undefined
       void this.drainQueue()
     }
   }

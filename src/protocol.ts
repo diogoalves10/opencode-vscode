@@ -412,6 +412,20 @@ export interface UiBookmark {
   createdAt: number
 }
 
+/**
+ * Barra de revisão do plano (T56): o último turno do assistente em modo
+ * Plan com texto, pronto a reverter ("Abrir plano" / "Implementar" /
+ * "Rejeitar"). `messageID` é o turno; `opened` passa a `true` quando o
+ * documento Markdown foi aberto — só então a barra mostra também
+ * "Enviar feedback". Sem `messageID` válido, a mensagem `planReview`
+ * traz `review: null` e a barra esconde-se.
+ */
+export interface UiPlanReview {
+  messageID: string
+  /** `true` depois de o documento do plano ter sido aberto nesta sessão. */
+  opened: boolean
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -740,7 +754,23 @@ export type FromWebview =
    * "Adicionar servidor…"). Só aparece pílula quando há servidor falhado ou
    * a precisar de autenticação.
    */
-  | { type: "manageMcp" }
+   | { type: "manageMcp" }
+   /**
+    * Acções da barra de revisão do plano (T56): "Abrir plano" pede o
+    * documento Markdown editável (untitled `plan-<curto>.md`) do turno
+    * indicado; "Implementar" sai do Plan e envia o texto do documento;
+    * "Enviar feedback" fica no Plan e envia o diff + comentários;
+    * "Rejeitar" fecha a barra. `messageID` é o turno do assistente do
+    * plano; a extensão valida-o contra o histórico da sessão activa
+    * (guarda `hasPlanTurn` de `src/core/planReview.ts`) antes de tocar em
+    * qualquer coisa. `modelID`/`agent` dos envios são os do compositor,
+    * como no `send`; o texto do documento só viaja nestas acções — a
+    * extensão nunca lê o editor por baixo.
+    */
+   | { type: "openPlanReview"; messageID: string }
+   | { type: "implementPlan"; messageID: string; text: string; modelID: string; agent: AgentName }
+   | { type: "sendPlanFeedback"; messageID: string; text: string; modelID: string; agent: AgentName }
+   | { type: "rejectPlan"; messageID: string }
 
 /**
  * Estado do grafo do projeto (T45) para a pílula da barra do compositor,
@@ -972,5 +1002,14 @@ export type ToWebview =
    * autenticação). Vai no `init`/ressincronização e depois de cada acção do
    * painel `/mcp`.
    */
-  | { type: "mcpChanged"; servers: UiMcpServer[]; summary: UiMcpSummary | null }
-  | { type: "error"; message: string }
+   | { type: "mcpChanged"; servers: UiMcpServer[]; summary: UiMcpSummary | null }
+   /**
+    * Barra de revisão do plano (T56): vai no `idle` de um turno Plan com
+    * texto — ou já no `init`/reposição quando o último turno já é um
+    * plano. `messageID` é o turno do assistente; `opened` é `true` assim
+    * que o documento foi aberto (a barra passa a mostrar também "Enviar
+    * feedback"). Substitui a anterior, como os `bookmarks`/`todos`; sem
+    * plano (ou depois de "Rejeitar"), `null` esconde-a.
+    */
+   | { type: "planReview"; review: UiPlanReview | null }
+   | { type: "error"; message: string }

@@ -92,6 +92,13 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
 }
 .redo-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .redo-btn { flex: none; }
+/* barra de revisão do plano (T56): acções do último turno Plan com texto */
+.plan-review-bar {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 8px; border-top: 1px solid var(--vscode-panel-border);
+  background: var(--vscode-editor-background);
+}
+.plan-review-btn { font-size: 0.85em; padding: 2px 8px; }
 .msg.assistant { display: flex; flex-direction: column; gap: 2px; }
 .separator {
   text-align: center; color: var(--vscode-descriptionForeground);

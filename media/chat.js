@@ -24,6 +24,7 @@
     { name: "export", description: "Exportar a conversa", source: "builtin" },
     { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
     { name: "mcp", description: "Gerir servidores MCP", source: "builtin" },
+    { name: "review-plan", description: "Rever plano", source: "builtin" },
   ]
 
   const S = {
@@ -146,6 +147,12 @@
     // copyBtn, bookmarkBtn } e messageID -> createdAt com data conhecida.
     turnActions: new Map(),
     turnCreatedAt: new Map(),
+    // Barra de revisão do plano (T56): { messageID, opened } do último
+    // turno Plan com texto, ou null sem plano (a barra esconde-se). O
+    // texto do documento nunca vive aqui — viaja das acções para a
+    // extensão. Não entra no estado guardado da vista: a extensão
+    // repõe-a no `init`/reposição (planReview, substitui a anterior).
+    planReview: null,
     slashButtonDraft: null,
     // Modo shell do compositor (T48): `!` como primeiro carácter de um
     // composer vazio entra no modo (chip "Shell", input mono); Backspace
@@ -1375,6 +1382,11 @@
   findWrap.append(findInput, findCounter, findHint, findCaseBtn, findWordBtn, findRegexBtn, findPrevBtn, findNextBtn, findCloseBtn)
   // Barra do checkpoint revertido (T17): aparece depois de um revert/undo e
   // o "Refazer" pede `redoRevert` (a extensão confirma antes do unrevert).
+  // Barra de revisão do plano (T56): aparece no fim de um turno Plan com
+  // texto (`planReview` da extensão, substitui a anterior) e esconde-se
+  // sem plano. Os botões são (re)criados em renderPlanReview — o texto do
+  // documento nunca vive aqui, só o messageID do turno.
+  const planReviewWrap = h("div", "plan-review-bar hidden")
   const redoWrap = h("div", "redo-bar hidden")
   const redoText = h("span", "redo-text", "Sessão revertida: há mensagens para refazer.")
   const redoBtn = h("button", "btn secondary redo-btn", "Refazer")
@@ -1569,7 +1581,7 @@
   sendWrap.append(modeWrap, sendMenuBtn, sendBtn, sendPop)
   composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, agentWrap, sendWrap)
   footer.append(shellChip, input, agentsPop, composerBar)
-  app.append(header, usageWrap, list, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, planReviewWrap, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function agentCleanName(v) {
@@ -3850,6 +3862,53 @@
     }
   }
 
+  // ---------- barra de revisão do plano (T56) ----------
+  // A última mensagem do assistente em modo Plan com texto ganha esta
+  // barra: "Abrir plano", "Implementar", "Rejeitar" — e, depois de o
+  // documento ser aberto (`opened`), também "Enviar feedback". O texto
+  // do documento untitled nunca é lido aqui: "Implementar" e "Enviar
+  // feedback" vão como prompt pela extensão, que os lê do editor; esta
+  // vista só manda o pedido com o messageID (a extensão valida contra o
+  // histórico). Fica sempre visível (não é hover) — é a acção seguinte
+  // do fluxo Plan.
+  function renderPlanReview() {
+    const bar = planReviewWrap
+    const review = S.planReview
+    if (!review || typeof review.messageID !== "string" || !review.messageID) {
+      bar.textContent = ""
+      bar.classList.add("hidden")
+      return
+    }
+    const openBtn = h("button", "btn secondary plan-review-btn", "Abrir plano")
+    openBtn.type = "button"
+    openBtn.title = "Abrir o plano como documento Markdown editável"
+    openBtn.setAttribute("aria-label", "Abrir plano")
+    openBtn.addEventListener("click", () => post({ type: "openPlanReview", messageID: review.messageID }))
+    bar.textContent = ""
+    bar.append(openBtn)
+    if (review.opened) {
+      const feedbackBtn = h("button", "btn secondary plan-review-btn", "Enviar feedback")
+      feedbackBtn.type = "button"
+      feedbackBtn.title = "Enviar as alterações e os comentários do documento ao agente, para rever o plano"
+      feedbackBtn.addEventListener("click", () =>
+        post({ type: "sendPlanFeedback", messageID: review.messageID, text: "", modelID: S.model, agent: S.agent || "build" }),
+      )
+      bar.append(feedbackBtn)
+    }
+    const implementBtn = h("button", "btn primary plan-review-btn", "Implementar")
+    implementBtn.type = "button"
+    implementBtn.title = "Sair do Plan e implementar o plano do documento"
+    implementBtn.addEventListener("click", () =>
+      post({ type: "implementPlan", messageID: review.messageID, text: "", modelID: S.model, agent: S.agent || "build" }),
+    )
+    const rejectBtn = h("button", "btn danger plan-review-btn", "Rejeitar")
+    rejectBtn.type = "button"
+    rejectBtn.title = "Fechar esta revisão e continuar no Plan"
+    rejectBtn.addEventListener("click", () => post({ type: "rejectPlan", messageID: review.messageID }))
+    bar.append(implementBtn, rejectBtn)
+    bar.classList.remove("hidden")
+  }
+
   function scrollToMessage(messageID) {
     if (typeof messageID !== "string" || !messageID) return
     let el = S.blocks.get(messageID) || null
@@ -5181,6 +5240,10 @@
         S.turnCreatedAt.clear()
         S.bookmarks = []
         S.bookmarkedIDs = new Set()
+        // Barra do plano (T56): pertencia à sessão anterior; a extensão
+        // repõe-na do histórico logo a seguir se esta sessão tiver um.
+        S.planReview = null
+        renderPlanReview()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -5269,6 +5332,15 @@
         break
       case "bookmarks":
         applyBookmarks(m.bookmarks)
+        break
+      case "planReview":
+        // Barra de revisão do plano (T56): substitui a anterior, como os
+        // `bookmarks`/`todos`; sem plano (`null`), esconde-a.
+        S.planReview =
+          m.review && typeof m.review === "object" && typeof m.review.messageID === "string" && m.review.messageID
+            ? { messageID: m.review.messageID, opened: m.review.opened === true }
+            : null
+        renderPlanReview()
         break
       case "scrollToMessage":
         scrollToMessage(m.messageID)
