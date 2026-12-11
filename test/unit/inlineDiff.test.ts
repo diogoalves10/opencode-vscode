@@ -19,7 +19,7 @@ import {
 // no `state.metadata` (patch com preâmbulo `Index:`/`===`, sem
 // before/after/status); a tool `write` de ficheiro novo traz só
 // `filepath`/`exists:false` e o conteúdo completo no input.
-const ABS = "C:\\Users\\x\\Temp\\opencode-vscode-e2e\\inline-diff-x\\existente.txt"
+const ABS = "C:\\work\\demo\\existente.txt"
 const EDIT_PATCH = [
   `Index: ${ABS}`,
   "===================================================================",

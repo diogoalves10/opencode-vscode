@@ -17,11 +17,13 @@
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import * as fs from "node:fs"
+import * as os from "node:os"
 import * as path from "node:path"
 import * as vscode from "vscode"
 import {
   agentsViewUrl,
   cleanTracesPath,
+  expandHome,
   cleanTracesPort,
   tracesHealthUrl,
 } from "./core/agentsView"
@@ -76,7 +78,7 @@ export class TracesServer implements vscode.Disposable {
     const cfg = vscode.workspace.getConfiguration("opencodeChat")
     return {
       port: cleanTracesPort(cfg.get<number>("tracesPort")),
-      tracesPath: cleanTracesPath(cfg.get<string>("tracesPath")),
+      tracesPath: expandHome(cleanTracesPath(cfg.get<string>("tracesPath")), os.homedir()),
     }
   }
 

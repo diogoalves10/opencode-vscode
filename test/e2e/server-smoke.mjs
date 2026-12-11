@@ -1,8 +1,12 @@
 /**
  * Teste e2e (T06/T06b): sobe o OpenCode de verdade (`opencode serve`) sobre
- * uma cópia da fixture, pede a `gateway/muse-ember` (agente `build`) para
- * criar `hello.txt`, aprova as permissões com `once` e verifica no fim que
- * o ficheiro existe e que houve pelo menos uma part `tool`.
+ * uma cópia da fixture, pede ao modelo de `OPENCODE_E2E_MODEL` (agente
+ * `build`) para criar `hello.txt`, aprova as permissões com `once` e
+ * verifica no fim que o ficheiro existe e que houve pelo menos uma
+ * part `tool`. Sem `OPENCODE_E2E_MODEL` (formato `provider/modelo`) os
+ * cenários que enviam prompts falham de imediato com uma mensagem em
+ * pt-PT a pedir a variável (P02); o cenário `--tools` não envia prompts
+ * e corre sem modelo.
  *
  * Oito cenários sequenciais, cada um com servidor, sessão e pasta de
  * trabalho própria (o servidor de um cenário é parado antes do seguinte
@@ -29,7 +33,7 @@
  *   4. slash (T11) — exercita no servidor real os endpoints dos slash
  *      commands da bridge, com os mesmos argumentos de `src/opencodeClient.ts`
  *      e a conversão de `src/core/slash.ts`, numa sessão nova com
- *      `gateway/muse-ember`: a) `GET /command` sem erro; b) dois prompts
+ *      modelo de `OPENCODE_E2E_MODEL`: a) `GET /command` sem erro; b) dois prompts
  *      ("Responde só: um"/"dois"), cada um até `session.idle`, verificando
  *      (T17) que o `message.updated` com `role === "user"` chega DEPOIS do
  *      prompt já com o id real (`msg_…`) — é esse id, capturado ao vivo e
@@ -72,10 +76,10 @@
  *      extensão: `pickCommitDiff` + `buildCommitPrompt` de
  *      `src/core/commit.ts` (diff dentro do prompt, agente `plan` — sem
  *      ferramentas que mexam em ficheiros — modelo
- *      `OPENCODE_E2E_COMMIT_MODEL`, por omissão `gateway/muse-ember`; o
+ *      `OPENCODE_E2E_COMMIT_MODEL` (senão `OPENCODE_E2E_MODEL`); o
  *      plano dizia `gateway/trivial`, mas o trivial é Go e está sem quota,
- *      por isso a extensão tem `opencodeChat.commitModel` com o mesmo
- *      default). Espera a resposta por polling ao histórico, limpa-a com
+ *      por isso a extensão tem `opencodeChat.commitModel` próprio).
+ *      Espera a resposta por polling ao histórico, limpa-a com
  *      `cleanCommitMessage`, apaga a sessão temporária no fim (sem
  *      verificar senão pela lista e por `session.get`) e confirma que o
  *      ficheiro ficou igual ao que estava em stage.
@@ -96,9 +100,10 @@
  *      excepto `edit` negada no agente plan). Não envia nenhum prompt
  *      (não custa pedidos ao modelo).
  * Cenário effort (T41): sonda no servidor real a variante de esforço —
- * lê `config.providers` e escolhe um modelo com `variants` (primeiro um
- * `gateway/*`, senão um `opencode-go/*`; `OPENCODE_E2E_EFFORT_MODEL`
- * força um `provider/modelo`), envia um prompt mínimo com `variant`
+ * lê `config.providers` e escolhe um modelo com `variants` (o provider de
+ * `OPENCODE_E2E_MODEL` primeiro, senão o primeiro candidato;
+ * `OPENCODE_E2E_EFFORT_MODEL` força um `provider/modelo`), envia um prompt
+ * mínimo com `variant`
  * válida e regista o que as mensagens guardadas dizem dela; depois envia
  * uma variante inválida de propósito e regista a reacção do servidor.
  * Regista ainda, do `GET /doc`, se os esquemas de
@@ -134,9 +139,13 @@
  * `src/server.ts` (binário real no Windows, Basic auth, `/global/health`,
  * matar a árvore de processos).
  *
- * Variáveis opcionais: OPENCODE_BIN (binário), OPENCODE_E2E_PORT (4097),
- * OPENCODE_E2E_MODEL (gateway/muse-ember), OPENCODE_E2E_AGENT (build),
- * OPENCODE_E2E_COMMIT_MODEL (gateway/muse-ember, cenário commit),
+ * Variáveis: OPENCODE_E2E_MODEL (obrigatória, formato `provider/modelo`,
+ * ex.: `opencode-go/minimax-m4` — sem ela os cenários que enviam prompts
+ * falham com um erro em pt-PT; o `--tools` corre sem ela),
+ * OPENCODE_BIN (binário, opcional), OPENCODE_E2E_PORT (4097),
+ * OPENCODE_E2E_AGENT (build),
+ * OPENCODE_E2E_COMMIT_MODEL (modelo do cenário commit; por omissão
+ * `OPENCODE_E2E_MODEL`),
  * OPENCODE_E2E_EFFORT_MODEL (força o modelo do cenário effort),
  * OPENCODE_E2E_GRAPHIFY (caminho do graphify.exe do cenário graph;
  * predefinido: a venv em ~/.graphify/venv), OPENCODE_E2E_TIMEOUT_MS (180000).
@@ -203,11 +212,29 @@ const PORT = Number(process.env.OPENCODE_E2E_PORT || 4097)
 const TIMEOUT_MS = Number(process.env.OPENCODE_E2E_TIMEOUT_MS || 180_000)
 const HEALTH_TIMEOUT_MS = 30_000
 const STDERR_LINES = 15
-const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
+const MODEL = (process.env.OPENCODE_E2E_MODEL || "").trim()
+/**
+ * Modelo obrigatório por variável de ambiente (P02): sem modelo configurado
+ * não há provider a usar — mensagem clara em pt-PT em vez de um alias
+ * privado embutido no código. `OPENCODE_E2E_MODEL` (formato
+ * `provider/modelo`) serve os cenários que enviam prompts; a resolução é
+ * preguiçosa (`requiredModel` só é chamada quando o cenário precisa dela)
+ * para o `--tools` continuar a correr sem modelo nenhum.
+ */
+function requiredModel(value, envName, hint) {
+  const v = (value || "").trim()
+  if (v) return v
+  throw new Error(
+    `Falta o modelo do teste e2e: define ${envName} no formato provider/modelo (ex.: ${hint}). ` +
+      `Sem essa variável o teste não sabe que provider/modelo usar.`,
+  )
+}
 // T25: o modelo da sessão temporária do commit, configurável como a
-// definição `opencodeChat.commitModel` da extensão (mesmo default). O
-// plano dizia `gateway/trivial`, mas o trivial é Go e está sem quota.
-const COMMIT_MODEL = process.env.OPENCODE_E2E_COMMIT_MODEL || "gateway/muse-ember"
+// definição `opencodeChat.commitModel` da extensão. Sem variável, o cenário
+// commit usa OPENCODE_E2E_MODEL; sem nenhuma das duas falha com a mensagem
+// acima (P02). O plano dizia `gateway/trivial`, mas o trivial é Go e está
+// sem quota.
+const COMMIT_MODEL = (process.env.OPENCODE_E2E_COMMIT_MODEL || "").trim() || MODEL
 const COMMIT_STAGED_LINE = "Linha adicionada para a mensagem de commit do e2e."
 const AGENT = process.env.OPENCODE_E2E_AGENT || "build"
 const PROMPT = "Cria o ficheiro hello.txt com o texto ola"
@@ -1281,7 +1308,7 @@ async function runScenario(scenario) {
    * extensão — sessão temporária nova com o agente `plan` (sem ferramentas
    * que mexam em ficheiros), diff dentro do prompt
    * (`buildCommitPrompt`), modelo `COMMIT_MODEL`
-   * (`OPENCODE_E2E_COMMIT_MODEL`, default `gateway/muse-ember` como
+   * (`OPENCODE_E2E_COMMIT_MODEL`, senão `OPENCODE_E2E_MODEL`, como
    * `opencodeChat.commitModel`) — espera a resposta por polling ao
    * histórico (`session.status` idle + texto do assistente, como o
    * `waitForCommitText` do chatView), limpa-a com `cleanCommitMessage`,
@@ -1292,7 +1319,7 @@ async function runScenario(scenario) {
   async function runCommitSteps() {
     const results = {}
     const { providerID: commitProviderID, modelID: commitModelID } = parseModelID(
-      COMMIT_MODEL,
+      requiredModel(COMMIT_MODEL, "OPENCODE_E2E_COMMIT_MODEL (ou OPENCODE_E2E_MODEL)", "opencode-go/minimax-m4"),
       "opencode-go",
     )
     const gitOut = (args) =>
@@ -1397,9 +1424,10 @@ async function runScenario(scenario) {
 
   /**
    * Cenário effort (T41): sonda a `variant` de esforço no servidor real.
-   * Lê `config.providers`, escolhe um modelo com `variants` (`gateway/*`
-   * primeiro, `opencode-go/*` depois; `OPENCODE_E2E_EFFORT_MODEL` força
-   * um), envia um prompt mínimo com a variante válida e regista o que as
+   * Lê `config.providers`, escolhe um modelo com `variants` (o provider de
+   * `OPENCODE_E2E_MODEL` primeiro, senão o primeiro candidato;
+   * `OPENCODE_E2E_EFFORT_MODEL` força um), envia um prompt mínimo com a
+   * variante válida e regista o que as
    * mensagens guardadas dizem dela; depois, com uma variante inválida de
    * propósito, regista como o servidor reage. Regista ainda os esquemas
    * do `GET /doc`. Os erros dos passos ficam nos resultados (a verificação
@@ -1485,9 +1513,11 @@ async function runScenario(scenario) {
       candidate = candidates.find((c) => c.providerID === fp.providerID && c.modelID === fp.modelID)
       if (!candidate) log(`effort: modelo forçado ${forced} sem variantes em config.providers`)
     }
+    // Sem modelo forçado, qualquer provider serve: prefere-se o configurado
+    // em OPENCODE_E2E_MODEL (se tiver variantes), depois o primeiro candidato.
+    const preferredProvider = MODEL && MODEL.includes("/") ? MODEL.slice(0, MODEL.indexOf("/")) : ""
     candidate ??=
-      candidates.find((c) => c.providerID === "gateway") ??
-      candidates.find((c) => c.providerID === "opencode-go") ??
+      (preferredProvider ? candidates.find((c) => c.providerID === preferredProvider) : undefined) ??
       candidates[0]
     if (!candidate) {
       results.candidate = undefined
@@ -1746,7 +1776,10 @@ async function runScenario(scenario) {
     sessionID = created.data.id
     log(`sessão criada: ${sessionID}`)
 
-    const { providerID, modelID } = parseModelID(MODEL, "opencode-go")
+    const { providerID, modelID } = parseModelID(
+      requiredModel(MODEL, "OPENCODE_E2E_MODEL", "opencode-go/minimax-m4"),
+      "opencode-go",
+    )
     if (scenario.slash) {
       slashResults = await runSlashSteps(providerID, modelID)
     } else if (scenario.tools) {
@@ -2262,7 +2295,7 @@ async function runScenario(scenario) {
     } else {
       if (!effortResults.candidate) {
         problems.push(
-          `effort: nenhum modelo com variantes em config.providers (gateway/* nem opencode-go/*) — sem candidato para sondar${effortResults.providersError ? `; config.providers falhou: ${effortResults.providersError}` : ""}`,
+          `effort: nenhum modelo com variantes em config.providers — sem candidato para sondar${effortResults.providersError ? `; config.providers falhou: ${effortResults.providersError}` : ""}`,
         )
       }
       if (effortResults.validSendError) {

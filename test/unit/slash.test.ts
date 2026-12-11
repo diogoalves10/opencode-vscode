@@ -257,11 +257,11 @@ test("findModelOption: exato por modelID e por rótulo, depois inclusão", () =>
 })
 
 test("toServerMessageID: formato msg_ + 26 alfanuméricos, a partir do UUID sem traços", () => {
-  // O UUID que o servidor real rejeitou no /init (sem o msg_), via e2e.
+  // Um UUID (exemplo fictício) convertido para o formato do servidor.
   const id = toServerMessageID("00000000-0000-1000-0000-000000000001")
   assert.equal(id, "msg_00000000000010000000000000")
   assert.match(id, /^msg_[0-9a-zA-Z]{26}$/)
-  assert.equal(toServerMessageID("00000000000010000000000000"), id)
+  assert.equal(toServerMessageID("0000000000001000000000000001"), id)
   assert.notEqual(
     toServerMessageID("11111111-2222-3333-4444-555555555555"),
     toServerMessageID("99999999-8888-7777-6666-555555555555"),

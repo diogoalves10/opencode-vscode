@@ -18,7 +18,11 @@ const assert = require("node:assert/strict");
 const vscode = require("vscode");
 
 const PROMPT_TEXT = "Responde só: ok";
-const PROMPT_MODEL = "gateway/muse-ember";
+// Modelo do prompt real (P02): vem de OPENCODE_INT_MODEL, passado pelo
+// runner (test/integration/run.mjs) a partir da variável de ambiente do
+// processo pai. Sem ela, o passo do prompt falha com uma mensagem em
+// pt-PT a pedir a variável, em vez de usar um alias privado embutido.
+const PROMPT_MODEL = (process.env.OPENCODE_INT_MODEL || "").trim();
 const WORKSPACE_WAIT_MS = 30_000;
 
 function log(msg) {
@@ -170,9 +174,15 @@ async function run() {
     return `running=true, sessão ${result.sessionID}`;
   });
 
-  // 6) Prompt real com gateway/muse-ember pela extensão: o comando de
+  // 6) Prompt real com o modelo configurado pela extensão: o comando de
   //    teste devolve sessão, texto e parts do assistente do turno.
-  await step("prompt com gateway/muse-ember devolve texto do assistente", async () => {
+  await step("prompt com o modelo configurado devolve texto do assistente", async () => {
+    if (!PROMPT_MODEL) {
+      throw new Error(
+        "falta o modelo do teste de integração: define OPENCODE_INT_MODEL no formato provider/modelo " +
+          "(ex.: opencode-go/minimax-m4) antes de correr npm run test:integration",
+      );
+    }
     if (!serverStarted) {
       throw new Error("saltado: o passo do servidor falhou (sem servidor não há prompt)");
     }
@@ -225,6 +235,12 @@ async function run() {
   //    exercita a navegação (nextChange) e o "Manter" do topo, que tem
   //    de fazer as decorações desaparecer.
   await step("edit real do Ember produz decorações e CodeLens no editor (T38)", async () => {
+    if (!PROMPT_MODEL) {
+      throw new Error(
+        "falta o modelo do teste de integração: define OPENCODE_INT_MODEL no formato provider/modelo " +
+          "(ex.: opencode-go/minimax-m4) antes de correr npm run test:integration",
+      );
+    }
     if (!serverStarted) {
       throw new Error("saltado: o passo do servidor falhou (sem servidor não há prompt)");
     }
@@ -334,6 +350,12 @@ async function run() {
   //    os ids mostrados ao webview de cada uma (comando interno
   //    `_test.conversations`) não se cruzam.
   await step("separador e sidebar têm conversas isoladas (T42)", async () => {
+    if (!PROMPT_MODEL) {
+      throw new Error(
+        "falta o modelo do teste de integração: define OPENCODE_INT_MODEL no formato provider/modelo " +
+          "(ex.: opencode-go/minimax-m4) antes de correr npm run test:integration",
+      );
+    }
     if (!serverStarted) {
       throw new Error("saltado: o passo do servidor falhou (sem servidor não há prompt)");
     }

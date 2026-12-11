@@ -59,8 +59,8 @@ test("resolveGraphifyExe: texto da definição ganha; vazio cai para 'graphify' 
 
 test("graphifyMcpExe: ao lado do graphify.exe; no PATH fica 'graphify-mcp'", () => {
   assert.equal(
-    graphifyMcpExe("~\\.graphify\\venv\\Scripts\\graphify.exe"),
-    "~\\.graphify\\venv\\Scripts\\graphify-mcp.exe",
+    graphifyMcpExe("C:\\Users\\example\\.graphify\\venv\\Scripts\\graphify.exe"),
+    "C:\\Users\\example\\.graphify\\venv\\Scripts\\graphify-mcp.exe",
   )
   assert.equal(graphifyMcpExe("D:/venv/Scripts/graphify.EXE"), "D:/venv/Scripts\\graphify-mcp.exe")
   assert.equal(graphifyMcpExe("graphify"), "graphify-mcp")
@@ -106,14 +106,14 @@ test("graphMcpConfig: servidor local graphify com graph.json absoluto e PR tools
     workspace: "C:\\Meu Projeto",
     hasGraph: true,
     enabled: true,
-    graphifyPath: DEFAULT_GRAPHIFY_PATH,
+    graphifyPath: "C:\\Users\\example\\.graphify\\venv\\Scripts\\graphify.exe",
   })
   assert.deepEqual(cfg, {
     mcp: {
       graphify: {
         type: "local",
         command: [
-          "~\\.graphify\\venv\\Scripts\\graphify-mcp.exe",
+          "C:\\Users\\example\\.graphify\\venv\\Scripts\\graphify-mcp.exe",
           "C:/Meu Projeto/graphify-out/graph.json",
         ],
         enabled: true,

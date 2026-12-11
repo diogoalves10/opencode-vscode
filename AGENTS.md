@@ -42,7 +42,7 @@ The harness gates run `typecheck`, `build` and `test`. A task is done only when 
 7. **Dependencies.** Do not add runtime dependencies. Dev dependencies only when the task asks for them.
 8. **Scope.** Do only the requested task. If you find another bug, record it in the report and do not fix it.
 9. **Git.** No commit, push, `git checkout` or `git reset`. The orchestrator handles git.
-10. **Secrets.** Do not read or copy `.env`, `.gateway-key` or `~/.claude/settings.json`.
+10. **Secrets.** Do not read or copy `.env`, the proxy credential file, or `~/.claude/settings.json`.
 11. **Real-server scripts** (`test/e2e/`) run in a temporary folder outside any git repo (`os.tmpdir()`), guarded by `git rev-parse`. Never run them inside this repo: `session.revert`/`unrevert` restore whole-project snapshots.
 
 ## Report at the end of every task

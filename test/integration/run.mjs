@@ -37,11 +37,12 @@
  * `package.json` (incluindo o de commit e o inline chat), que o
  * `opencodeChat.codeAction` do T23 está registado mas fora da paleta
  * (`menus.commandPalette` com `when: "false"`), que o servidor arranca,
- * que "Responde só: ok" com `gateway/muse-ember` devolve texto do
- * assistente e que um edit real do Ember ao README.md da fixture
+ * que "Responde só: ok" com o modelo de `OPENCODE_INT_MODEL` devolve texto do
+ * assistente e que um edit real do modelo ao README.md da fixture
  * produz decorações e CodeLens no editor, lidas pelo comando interno
- * `opencodeChat._test.editorChanges` (T38). Por isso precisa do proxy
- * `model-proxy` a correr e do `opencode` no PATH, como o e2e.
+ * `opencodeChat._test.editorChanges` (T38). Por isso precisa de
+ * `OPENCODE_INT_MODEL`, do proxy local a correr (se o modelo o exigir) e
+ * do `opencode` no PATH, como o e2e.
  *
  * Não faz parte de `npm test` (descarrega um VS Code e gasta pedidos):
  * corre com `npm run test:integration`. Sai com 0 se passar e 1 se
@@ -51,7 +52,11 @@
  * OPENCODE_INT_TIMEOUT_MS (900000 — guarda global do runner; a descarga
  * do VS Code na primeira corrida é a parte lenta), OPENCODE_INT_KEEP,
  * OPENCODE_INT_VSCODE (versão do VS Code de teste, fixada em 1.150.0 por
- * omissão — T34).
+ * omissão — T34). OPENCODE_INT_MODEL (obrigatória, formato
+ * `provider/modelo`, ex.: `opencode-go/minimax-m4`): o modelo dos passos
+ * que enviam prompts reais; sem ela esses passos falham com uma mensagem
+ * em pt-PT a pedir a variável (P02). O runner passa-a à suite via
+ * `extensionTestsEnv`.
  */
 import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
@@ -212,6 +217,9 @@ try {
       OPENCODE_CHAT_TEST: "1",
       OPENCODE_INT_WORKSPACE: workspaceDir,
       OPENCODE_INT_PORT: String(port),
+      // P02: o modelo dos prompts reais vem do ambiente do pai; sem ele a
+      // suite falha esses passos com uma mensagem em pt-PT (ver suite.js).
+      OPENCODE_INT_MODEL: (process.env.OPENCODE_INT_MODEL || "").trim(),
     },
     launchArgs: [
       workspaceDir,

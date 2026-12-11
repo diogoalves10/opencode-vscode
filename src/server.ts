@@ -2,9 +2,11 @@ import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_pro
 import { randomBytes } from "node:crypto"
 import * as fs from "node:fs"
 import * as net from "node:net"
+import * as os from "node:os"
 import * as path from "node:path"
 import * as vscode from "vscode"
 import type { IOpencodeServer } from "./bridgeTypes"
+import { expandHome } from "./core/agentsView"
 import {
   cleanGraphEnabled,
   graphJsonPath,
@@ -83,7 +85,7 @@ export class OpencodeServer implements IOpencodeServer {
       workspace: cwd,
       hasGraph,
       enabled: cleanGraphEnabled(graphCfg.get("enabled")),
-      graphifyPath: graphCfg.get<string>("graphifyPath"),
+      graphifyPath: expandHome(graphCfg.get<string>("graphifyPath") ?? "", os.homedir()),
     })
     const existingConfig = parseExistingConfig(process.env.OPENCODE_CONFIG_CONTENT)
     const mergedConfig = mergeGraphConfig(existingConfig, fragment)

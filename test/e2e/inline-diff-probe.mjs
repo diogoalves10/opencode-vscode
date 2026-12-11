@@ -4,7 +4,7 @@
  * (guarda T06c/`assertNotInsideGitRepo`, copiada do server-smoke) com um
  * `git init`+commit próprio só nessa pasta — sem raiz git o projecto é
  * "global" e o snapshot/`session.diff` não existe (descoberto no cenário
- * diff do T20). Pede ao modelo (`gateway/muse-ember`, agente `build`) para
+ * diff do T20). Pede ao modelo de `OPENCODE_E2E_MODEL` (agente `build`) para
  * usar explicitamente a tool `write` (criar um ficheiro) e a tool `edit`
  * (mudar uma linha de um ficheiro existente), e regista a forma REAL das
  * parts dessas tools no histórico: `state.metadata` (chaves e JSON
@@ -13,8 +13,9 @@
  * que tools de edição a lista real do modelo oferece (`tool.ids`/
  * `tool.list`, T39). Não faz parte de `npm test`: custa pedidos ao modelo.
  *
- * Variáveis opcionais: OPENCODE_BIN, OPENCODE_E2E_PORT (4099),
- * OPENCODE_E2E_MODEL (gateway/muse-ember), OPENCODE_E2E_TIMEOUT_MS (240000).
+ * Variáveis: OPENCODE_E2E_MODEL (obrigatória, formato `provider/modelo` —
+ * sem ela a sonda falha de imediato com um erro em pt-PT, P02),
+ * OPENCODE_BIN, OPENCODE_E2E_PORT (4099), OPENCODE_E2E_TIMEOUT_MS (240000).
  * Sai com 0 se pelo menos uma part de tool de edição foi observada.
  */
 import { execFile, execFileSync, spawn } from "node:child_process"
@@ -28,7 +29,14 @@ import { createOpencodeClient } from "@opencode-ai/sdk"
 const HOST = "127.0.0.1"
 const PORT = Number(process.env.OPENCODE_E2E_PORT || 4099)
 const TIMEOUT_MS = Number(process.env.OPENCODE_E2E_TIMEOUT_MS || 240_000)
-const MODEL = process.env.OPENCODE_E2E_MODEL || "gateway/muse-ember"
+const MODEL = (process.env.OPENCODE_E2E_MODEL || "").trim()
+if (!MODEL) {
+  console.error(
+    "[probe] Falta o modelo da sonda: define OPENCODE_E2E_MODEL no formato provider/modelo " +
+      "(ex.: opencode-go/minimax-m4). Sem essa variável a sonda não sabe que provider/modelo usar.",
+  )
+  process.exit(1)
+}
 const BINARY = process.env.OPENCODE_BIN || "opencode"
 const workRoot = path.join(os.tmpdir(), "opencode-vscode-e2e")
 

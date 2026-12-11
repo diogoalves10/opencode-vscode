@@ -1,6 +1,6 @@
-# OpenCode Chat (privado)
+# OpenCode Chat
 
-Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os modelos do OpenCode Go. É de uso próprio e não está publicado no Marketplace.
+Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os modelos do OpenCode Go. Licença MIT; ver `LICENSE`.
 
 ## Requisitos
 
@@ -15,11 +15,11 @@ Chat na sidebar do VS Code para o OpenCode CLI **v1** (`opencode serve`), com os
 - As edições e os comandos `bash` seguem a configuração de permissões do OpenCode em `opencode.jsonc` (`permission`): por omissão o OpenCode permite tudo, por isso sem essa configuração não aparece pedido de aprovação; quando uma chave está em `ask`, o pedido aparece no chat e podes permitir uma vez, permitir sempre ou rejeitar (ver `/tools` e "Modos de permissão" abaixo).
 - **Subagentes** (tool `task`): os pedidos de permissão deles aparecem na conversa que os lançou, com a linha `Subagente: <título>`, e a resposta vai para a sessão do subagente. Os subagentes herdam as permissões da conversa: o modo atual aplica-se a eles, e um **Permitir sempre** dado na conversa (ou num subagente dela) aprova sem perguntar os pedidos dos subagentes com o mesmo tipo e padrões equivalentes (ex.: a mesma pasta fora do workspace).
 - O seletor de modelo usa o formato `provider/modelo`:
-  - `gateway/...`: passa pelo proxy `model-proxy`. Os aliases `executor`, `planner` e `fast` seguem o perfil ativo do proxy (`switch.ps1 ember|ember-sub|go|auto`). O predefinido é `gateway/executor`. Requer o proxy a correr.
+  - `gateway/...`: passa por um proxy local compatível com OpenAI que expõe aliases (ex.: `executor`, `planner`, `fast`) para os modelos configurados. O predefinido é `gateway/executor`. Requer o proxy a correr.
   - `opencode-go/...`: vai direto ao OpenCode Go, sem proxy.
   - A lista de modelos vem dos providers configurados no OpenCode; `opencodeChat.models` só filtra e ordena (modelos da lista que não existirem nos providers ficam de fora e são registados no canal de saída). Sem essa definição, aparecem todos os modelos dos providers.
   - A barra de estado mostra o estado do servidor e o modelo ativo; um clique foca o chat.
-- O provider `gateway` está definido em `~/.config/opencode/opencode.jsonc`. A key é lida de `model-proxy\.gateway-key`.
+- O provider `gateway` está definido em `~/.config/opencode/opencode.jsonc`. A key do proxy é lida do ficheiro de credenciais configurado nesse provider (fora do repositório).
 - O agente predefinido é o de `opencodeChat.defaultAgent` (`build` por omissão, que edita ficheiros); entrar no modo **Plan** põe o agente `plan` (só planeia) e sair dele volta ao `build` — ver "Modos de permissão" abaixo.
 
 ## Utilização
@@ -157,7 +157,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 ### Ver agentes (agent-traces)
 
 - O botão **Agentes** no cabeçalho da conversa (sidebar e separadores), ao lado de **Sessões**/**Nova**, e o comando **`OpenCode: Ver agentes`** abrem a página do agent-traces (projeto local em `opencodeChat.tracesPath`). A página abre no **Simple Browser** do VS Code, ao lado do editor, com esta conversa (sessão ativa) já selecionada (`?dir=<pasta>&session=<sessão>`).
-- Se o servidor do agent-traces já estiver a responder em `127.0.0.1` (`opencodeChat.tracesPort`, predefinido `4310`), ele é usado tal qual. Senão a extensão arranca-o escondido a partir de `opencodeChat.tracesPath` (predefinido `~\Desktop\dev\agent-traces`): `node src/server/main.ts --dir <pasta do workspace> --port <porta>`, compilando a UI (`npm run build`) só se faltar o `public/app.js`, e espera até 30 s pela saúde (`GET /api/projects`). Ao fechar o VS Code, só para o servidor que a própria extensão arrancou — o que já corria (ex.: `scripts/start.ps1` do agent-traces) fica de pé.
+- Se o servidor do agent-traces já estiver a responder em `127.0.0.1` (`opencodeChat.tracesPort`, predefinido `4310`), ele é usado tal qual. Senão a extensão arranca-o escondido a partir de `opencodeChat.tracesPath` (predefinido `C:\Users\example\agent-traces` — ajusta-o à pasta do teu checkout): `node src/server/main.ts --dir <pasta do workspace> --port <porta>`, compilando a UI (`npm run build`) só se faltar o `public/app.js`, e espera até 30 s pela saúde (`GET /api/projects`). Ao fechar o VS Code, só para o servidor que a própria extensão arrancou — o que já corria (ex.: `scripts/start.ps1` do agent-traces) fica de pé.
 - Na lista da **pílula de subagentes** da barra do compositor, cada subagente com sessão filha conhecida tem a acção secundária **Ver no trace**, que abre a mesma página com `session=<sessão filha>`; clicar na linha continua a focar o bloco da tool `task` na conversa.
 
 ### Limitação conhecida: root único
@@ -186,7 +186,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - `opencodeChat.commitModel` (`gateway/muse-ember`): modelo (provider/modelo) da sessão temporária que gera a mensagem de commit no SCM.
 - `opencodeChat.implicitContext` (`true`): sugere o ficheiro ativo (ou a seleção, que o substitui) como chip esbatido no chat; desliga esta sugestão.
 - `opencodeChat.tracesPort` (`4310`): porta do servidor agent-traces em `127.0.0.1`, aberto pelo botão **Agentes**.
-- `opencodeChat.tracesPath` (`~\Desktop\dev\agent-traces`): pasta do projeto agent-traces; o botão **Agentes** arranca dali o servidor (`node src/server/main.ts`) quando ele não está de pé.
+- `opencodeChat.tracesPath` (`C:\Users\example\agent-traces`): pasta do projeto agent-traces; o botão **Agentes** arranca dali o servidor (`node src/server/main.ts`) quando ele não está de pé. Ajusta-o à pasta do teu checkout.
 
 ## Desenvolvimento
 
@@ -195,7 +195,7 @@ npm install
 npm run typecheck
 npm run build
 npm test             # testes unitários (node:test)
-npm run test:e2e     # e2e com o OpenCode real (precisa do proxy model-proxy a correr)
+npm run test:e2e     # e2e com o OpenCode real (precisa de OPENCODE_E2E_MODEL e do proxy a correr)
 npm run package      # gera opencode-chat-<versão>.vsix (vsce já vem das devDependencies)
 code --install-extension .\opencode-chat-<versão>.vsix --force
 ```

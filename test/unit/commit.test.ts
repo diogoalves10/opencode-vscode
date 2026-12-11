@@ -44,8 +44,8 @@ test("selectGitRepositoryRoot: zero repositórios lançam o mesmo erro", () => {
 
 test("selectGitRepositoryRoot (win32): sem caixa e com barras trocadas, devolve a raiz como dada", () => {
   assert.equal(
-    selectGitRepositoryRoot(["D:\\fora", "C:\\Users\\U\\Proj"], "c:/users/u/proj/src", "win32"),
-    "C:\\Users\\U\\Proj",
+    selectGitRepositoryRoot(["D:\\fora", "C:\\work\\demo"], "c:/work/demo/src", "win32"),
+    "C:\\work\\demo",
   )
 })
 

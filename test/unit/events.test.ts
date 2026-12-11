@@ -518,7 +518,7 @@ test("safeJson: objeto circular cai para String(v)", () => {
 
 // ---------- classifyRetry / mensagens de limite ----------
 
-// Mensagem real do OpenCode Go (llm-gateway/logs/proxy.log), citada no plano da T03.
+// Mensagem real do OpenCode Go, citada no plano da T03.
 const GO_USAGE_LIMIT = "OpenCode Go usage limit reached (5-hour, resets in 1h 4m)"
 
 test("classifyRetry: quota pela mensagem real do Go com 'usage limit'", () => {

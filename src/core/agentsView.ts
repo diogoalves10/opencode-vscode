@@ -10,6 +10,14 @@
 export const DEFAULT_TRACES_PORT = 4310
 export const DEFAULT_TRACES_PATH = "~\\Desktop\\dev\\agent-traces"
 
+/**
+ * Expande um `~` inicial para a pasta pessoal (`home`). As predefinições das
+ * definições usam `~` para não terem um caminho de utilizador fixo.
+ */
+export function expandHome(path: string, home: string): string {
+  return /^~(?=[\\/]|$)/.test(path) ? home.replace(/[\\/]+$/, "") + path.slice(1) : path
+}
+
 /** Porta válida do agent-traces: inteiro entre 1 e 65535; o resto cai para a predefinida. */
 export function cleanTracesPort(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 65_535

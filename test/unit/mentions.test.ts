@@ -115,8 +115,8 @@ test("isEmptyMentionQuery: vazia resolve pelo workspace, com texto pelo servidor
 
 test("workspaceMentionResults (win32): absolutos viram relativos à pasta, sem caixa", () => {
   const out = workspaceMentionResults(
-    ["C:\\Users\\u\\Proj\\src\\a.ts", "c:/users/u/proj/README.md", "C:\\Users\\u\\other\\b.ts"],
-    ["C:\\Users\\u\\Proj"],
+    ["C:\\work\\demo\\src\\a.ts", "c:/work/demo/README.md", "C:\\work\\other\\b.ts"],
+    ["C:\\work\\demo"],
     undefined,
     "win32",
   )

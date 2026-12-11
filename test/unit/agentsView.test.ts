@@ -5,6 +5,7 @@ import {
   cleanTracesPath,
   cleanTracesPort,
   DEFAULT_TRACES_PATH,
+  expandHome,
   DEFAULT_TRACES_PORT,
   parseShowAgentsRequest,
   tracesHealthUrl,
@@ -33,6 +34,10 @@ test("cleanTracesPath: apara; vazio/inválido cai para o repo predefinido", () =
   assert.equal(cleanTracesPath(undefined), DEFAULT_TRACES_PATH)
   assert.equal(cleanTracesPath(42), DEFAULT_TRACES_PATH)
   assert.equal(DEFAULT_TRACES_PATH, "~\\Desktop\\dev\\agent-traces")
+  assert.equal(expandHome(DEFAULT_TRACES_PATH, "C:\\Users\\me"), "C:\\Users\\me\\Desktop\\dev\\agent-traces")
+  assert.equal(expandHome("~", "C:\\Users\\me\\"), "C:\\Users\\me")
+  assert.equal(expandHome("D:\\x\\~y", "C:\\Users\\me"), "D:\\x\\~y")
+  assert.equal(expandHome("~other\\x", "C:\\Users\\me"), "~other\\x")
 })
 
 // ---------- URL da página ----------

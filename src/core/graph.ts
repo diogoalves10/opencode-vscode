@@ -4,9 +4,9 @@
  * fragmento de config do MCP para o `opencode serve`, o commit de construção
  * do `GRAPH_REPORT.md`, a actualidade do grafo e os rótulos da pílula.
  *
- * O graphify está instalado fora da extensão (venv própria:
- * `~\.graphify\venv\Scripts\graphify.exe`, ver `docs/PLAN.md`
- * T45) e constrói `graphify-out/graph.json` localmente a partir de ASTs
+ * O graphify está instalado fora da extensão (venv própria, por exemplo
+ * `~\.graphify\venv\Scripts\graphify.exe`) e constrói
+ * `graphify-out/graph.json` localmente a partir de ASTs
  * (tree-sitter), sem LLM: `graphify extract <ws> --code-only` com
  * `GRAPHIFY_BACKEND=none`, `graphify cluster-only <ws>` para o relatório e
  * `graphify update <ws>` incremental. Os comandos escrevem avisos no stderr:

@@ -23,6 +23,7 @@
  */
 import { execFile } from "node:child_process"
 import * as fs from "node:fs"
+import * as os from "node:os"
 import * as path from "node:path"
 import * as vscode from "vscode"
 import {
@@ -43,6 +44,7 @@ import {
   shouldOfferGitignore,
   type GraphStatus,
 } from "./core/graph"
+import { expandHome } from "./core/agentsView"
 import type { UiGraphState } from "./protocol"
 
 /** Tempo máximo de uma extracção/cluster/update (projectos grandes demoram minutos). */
@@ -267,7 +269,7 @@ export class GraphBuilder implements vscode.Disposable {
   /** Executável configurado (`opencodeChat.graph.graphifyPath` limpo, ou o PATH). */
   private exe(): string {
     const cfg = vscode.workspace.getConfiguration("opencodeChat.graph")
-    return resolveGraphifyExe(cleanGraphifyPath(cfg.get<string>("graphifyPath")))
+    return resolveGraphifyExe(expandSetting(cleanGraphifyPath(cfg.get<string>("graphifyPath"))))
   }
 
   dispose(): void {
@@ -341,4 +343,9 @@ export class GraphBuilder implements vscode.Disposable {
 /** Pasta `graphify-out/` do workspace (para mensagens/logs). */
 export function graphOutDirFor(workspace: string): string {
   return graphOutDir(workspace)
+}
+
+/** `~` inicial da definição para a pasta pessoal; vazio continua vazio (PATH). */
+function expandSetting(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : expandHome(value, os.homedir())
 }

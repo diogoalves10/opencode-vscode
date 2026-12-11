@@ -4,7 +4,7 @@ Revisão: 2026-12-09. Prazo duro: **2026-12-15 23:59 PT** (fim do Muse Ember gr�
 
 ## Como é executado
 
-- **Workers:** cada tarefa é feita por um worker headless (`claude -p`) que passa pelo proxy `llm-gateway` com o modelo `muse-ember` (Meta Muse Ember 1.1). Os subagents dos workers também usam `muse-ember`. Nada vai ao OpenCode Go nem à Anthropic.
+- **Workers:** cada tarefa é feita por um worker headless (`claude -p`) que passa por um proxy local compatível com OpenAI com o modelo `muse-ember` (Meta Muse Ember 1.1). Os subagents dos workers também usam `muse-ember`. Nada vai ao OpenCode Go nem à Anthropic.
 - **Harness:** `harness/run-task.ps1 -Task <ID>`. Gera as definições do worker, corre-o com permissões limitadas, depois corre as gates (`typecheck`, `build`, `test`) fora do worker e guarda o log em `harness/runs/`.
 - **Orquestrador:** a sessão principal. Não escreve código das tarefas. Escolhe a tarefa seguinte, revê o diff e o relatório, e aceita (commit local) ou devolve ao worker com correções (`-Feedback`). Uma tarefa só é aceite com as gates verdes e o diff revisto.
 - **Regras do worker:** `AGENTS.md`.
@@ -35,7 +35,7 @@ Cada tarefa abaixo é pequena de propósito: um worker, poucos ficheiros, crité
   - `rate`: `429`, `rate limit`, `Too Many Requests` sem "usage limit" → não cancela; mostra "Limite por minuto, a repetir…" uma só vez.
 - A mensagem de quota usa o provider do modelo em uso (passado pelo `ChatViewProvider` à bridge). Exemplo: "Limite de quota atingido (gateway/muse-ember): … Pedido cancelado."
 - Os testes passam também pelo `tsc`: cria `tsconfig.test.json` (estende o `tsconfig.json`, inclui `test/**/*.ts`, `allowImportingTsExtensions`) e muda o script `typecheck` para `tsc --noEmit && tsc --noEmit -p tsconfig.test.json`.
-- **Aceite quando:** testes unitários cobrem os três casos com mensagens reais (a do Go está em `llm-gateway/logs/proxy.log`: `OpenCode Go usage limit reached (5-hour, resets in 1h 4m)`), e as gates passam.
+- **Aceite quando:** testes unitários cobrem os três casos com mensagens reais (a do Go, registada num log de proxy local: `OpenCode Go usage limit reached (5-hour, resets in 1h 4m)`), e as gates passam.
 
 ### T04 Permissões pendentes não se perdem
 - O SDK v1 não tem endpoint para listar permissões pendentes, por isso, quando o webview é recriado, um pedido de permissão em aberto desaparece e a sessão fica presa.
@@ -290,7 +290,7 @@ Do:
 ## Fase 6: ver os agentes (pedido do utilizador, 2026-12-10)
 
 ### T44 "Agentes" button: open the agent-traces page in a VS Code tab
-- Depends on `agent-traces` T07 (server, live mode, `scripts/start.ps1`, URL `?dir=&session=`). Repo: `~\Desktop\dev\agent-traces`, server on `127.0.0.1:4310`.
+- Depends on `agent-traces` T07 (server, live mode, `scripts/start.ps1`, URL `?dir=&session=`). Repo: `C:\Users\example\agent-traces`, server on `127.0.0.1:4310`.
 - New command `opencodeChat.showAgents` ("OpenCode: Ver agentes") and a button **Agentes** in the chat header (sidebar and editor tabs), next to Sessões/Nova.
 - Behaviour: check `GET http://127.0.0.1:<port>/api/projects` (setting `opencodeChat.tracesPort`, default 4310). If it does not answer, start the server hidden (setting `opencodeChat.tracesPath`, default the repo above: `node src/server/main.ts --dir <workspace> --port <port>`, after `npm run build` only if `public/app.js` is missing), wait up to 30 s, and stop it when the extension deactivates (only if the extension started it).
 - Open `http://127.0.0.1:<port>/?dir=<workspace>&session=<active session>` in the VS Code **Simple Browser** (`simpleBrowser.show`), beside the chat. Always 127.0.0.1; resolve with `vscode.env.asExternalUri` for remote setups.
@@ -300,7 +300,7 @@ Do:
 - Acceptance: gates; orchestrator checks the button opens the page with the active session selected.
 
 ### T45 Project graph (graphify): code map for the agent in large projects
-- Context (verified by the orchestrator on 2026-12-10): graphify **0.9.129** (PyPI `graphifyy`, repo `Graphify-Labs/graphify`, Apache-2.0) is installed in its own venv: `~\.graphify\venv\Scripts\graphify.exe` and `graphify-mcp.exe`. `graphify extract . --code-only` (with env `GRAPHIFY_BACKEND=none`) builds `graphify-out/graph.json` from tree-sitter ASTs, locally, no LLM, ~6 s for 28 files; `graphify cluster-only .` writes `graphify-out/GRAPH_REPORT.md`; `graphify update .` re-extracts only changed files. Native commands write warnings to stderr: judge by exit code only. `graphify-mcp.exe <path>/graph.json` is a stdio MCP server with 13 tools (~9k chars of schema): `query_graph, affected, get_node, get_section, get_neighbors, get_community, god_nodes, graph_stats, shortest_path, import_cycles, list_prs, get_pr_impact, triage_prs`.
+- Context (verified by the orchestrator on 2026-12-10): graphify **0.9.129** (PyPI `graphifyy`, repo `Graphify-Labs/graphify`, Apache-2.0) is installed in its own venv: `C:\Users\example\.graphify\venv\Scripts\graphify.exe` and `graphify-mcp.exe`. `graphify extract . --code-only` (with env `GRAPHIFY_BACKEND=none`) builds `graphify-out/graph.json` from tree-sitter ASTs, locally, no LLM, ~6 s for 28 files; `graphify cluster-only .` writes `graphify-out/GRAPH_REPORT.md`; `graphify update .` re-extracts only changed files. Native commands write warnings to stderr: judge by exit code only. `graphify-mcp.exe <path>/graph.json` is a stdio MCP server with 13 tools (~9k chars of schema): `query_graph, affected, get_node, get_section, get_neighbors, get_community, god_nodes, graph_stats, shortest_path, import_cycles, list_prs, get_pr_impact, triage_prs`.
 - Settings: `opencodeChat.graph.enabled` (default true), `opencodeChat.graph.graphifyPath` (default the venv path above; empty = look up `graphify` on PATH).
 - When the extension starts `opencode serve` for a workspace that has `graphify-out/graph.json`, add a local MCP server `graphify` to the config it already passes (`OPENCODE_CONFIG_CONTENT` or equivalent; check how the extension builds it today): command `[graphify-mcp, <abs path to graph.json>]`, enabled. Disable the PR tools (`list_prs`, `get_pr_impact`, `triage_prs`) through OpenCode's `tools` config. Check the exact MCP and tool-name format against OpenCode **1.19.6** (source in node_modules or `opencode` docs bundled with the CLI); do not guess. No graph: no MCP (projects without a graph pay nothing).
 - Command `opencodeChat.buildGraph` ("OpenCode: Gerar grafo do projeto"): runs `graphify extract <ws> --code-only` then `graphify cluster-only <ws>` with `GRAPHIFY_BACKEND=none`, in a progress notification, then restarts the server so the MCP is picked up. If `graphify-out/` is not in `.gitignore`, offer (pt-PT prompt) to add it.
@@ -311,12 +311,12 @@ Do:
 
 ### P02 Prepare the public version (privacy audit + fixes + rewrite map)
 This repo will be published on GitHub under MIT.
-- **Audit** every tracked file (`git ls-files`) and **every commit** (`git log -p --all`) for personal or machine-specific data: user names, e-mails, absolute paths (`C:\Users\...`), session/message/part/call ids taken from real runs, real prompts or outputs in tests and fixtures, private repo names (`model-proxy`, `llm-gateway`), proxy alias names, key-like strings (report the location only, never print a value).
+- **Audit** every tracked file (`git ls-files`) and **every commit** (`git log -p --all`) for personal or machine-specific data: user names, e-mails, absolute paths (`C:\Users\...`), session/message/part/call ids taken from real runs, real prompts or outputs in tests and fixtures, private repo names (the former local proxy repo names), proxy alias names, key-like strings (report the location only, never print a value).
 - **Fix the working tree:** replace real ids 1:1 with fake ids of the same shape, consistently in fixtures and every test that uses them; user paths become `C:\work\demo` / `C:\Users\example\...`; private setup in README/docs becomes generic ("a local OpenAI-compatible proxy"); e2e and integration tests read provider/model from env vars with a clear pt-PT error when missing. `harness/` stays as is (it will be dropped from history). Tests keep the same assertions.
 - **CHANGELOG.md**: keep the existing file; make sure the top entry has no personal data.
 - **Rewrite map:** write `harness/runs/P02-replace.txt` in `git filter-repo --replace-text` format (`literal:OLD==>NEW`, `regex:...==>...`) covering every personal string in **any** commit, with the same fake values used in the tree. List in the report any other path that must be dropped from history besides `harness/`.
 - Do not commit. Report in `harness/runs/P02.md` grouped: fixed / must still be done by the history rewrite / fine.
-- **Accepted when:** gates pass; `git grep -n -i "<user>"` over tracked files outside `harness/` returns nothing.
+- **Accepted when:** gates pass; a case-insensitive grep for the owner's first name over tracked files outside `harness/` returns nothing.
 
 ## Ordem e dependências
 

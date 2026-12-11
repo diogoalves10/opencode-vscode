@@ -136,8 +136,8 @@ test("isInsideFolders (posix): comparação é case-sensitive", () => {
 })
 
 test("isInsideFolders (win32): dentro, com maiúsculas diferentes", () => {
-  assert.equal(isInsideFolders("C:\\Users\\u\\Proj\\src\\a.ts", ["C:\\Users\\u\\proj"], "win32"), true)
-  assert.equal(isInsideFolders("c:\\users\\u\\proj\\a.ts", ["C:\\Users\\U\\Proj"], "win32"), true)
+  assert.equal(isInsideFolders("C:\\work\\demo\\src\\a.ts", ["C:\\work\\demo"], "win32"), true)
+  assert.equal(isInsideFolders("c:\\work\\demo\\a.ts", ["C:\\WORK\\DEMO"], "win32"), true)
 })
 
 test("isInsideFolders (win32): fora, outro disco e ..", () => {
