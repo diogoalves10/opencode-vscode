@@ -14,6 +14,7 @@ import {
   mergeGraphConfig,
 } from "./core/graph"
 import { withSubagentQuestionDeny } from "./core/questions"
+import { projectSubagentAgentNames } from "./core/agents"
 
 const HOST = "127.0.0.1"
 const POLL_MS = 300
@@ -89,8 +90,17 @@ export class OpencodeServer implements IOpencodeServer {
       graphifyPath: expandHome(graphCfg.get<string>("graphifyPath") ?? "", os.homedir()),
     })
     const existingConfig = parseExistingConfig(process.env.OPENCODE_CONFIG_CONTENT)
-    // Subagentes sem a tool `question` (como no Claude Code): ver `withSubagentQuestionDeny`.
-    const mergedConfig = withSubagentQuestionDeny(mergeGraphConfig(existingConfig, fragment))
+    // Subagentes sem a tool `question` (como no Claude Code): ver
+    // `withSubagentQuestionDeny`. Desde o T52, os agentes do projeto com
+    // `mode: subagent` nos `.opencode/agent/*.md` juntam-se à lista
+    // estática (parse puro do frontmatter em `core/agents.ts`) — a lista
+    // completa só se conhece depois do arranque, mas a config de arranque
+    // tem de levar todos já.
+    const projectSubagents = projectSubagentAgentNames(readProjectAgentFiles(cwd))
+    const mergedConfig = withSubagentQuestionDeny(
+      mergeGraphConfig(existingConfig, fragment),
+      projectSubagents,
+    )
     const configContent = JSON.stringify(mergedConfig)
     if (fragment) {
       this.output.appendLine(
@@ -239,6 +249,35 @@ function portInUse(port: number): Promise<boolean> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * Ficheiros `.opencode/agent/*.md` do projeto já lidos `{nome, conteudo}`,
+ * para a lista de subagentes da config de arranque (T52). Sem pasta de
+ * agentes (ou com erros de leitura) vale lista vazia: a lista estática do
+ * núcleo continua a valer, e quem chama nunca falha por causa disto.
+ */
+function readProjectAgentFiles(cwd: string): { name: string; content: string }[] {
+  const dir = path.join(cwd, ".opencode", "agent")
+  let entries: string[]
+  try {
+    entries = fs.readdirSync(dir)
+  } catch {
+    return []
+  }
+  const out: { name: string; content: string }[] = []
+  for (const entry of entries) {
+    if (!/\.md$/i.test(entry)) continue
+    try {
+      out.push({
+        name: entry.replace(/\.md$/i, ""),
+        content: fs.readFileSync(path.join(dir, entry), "utf8"),
+      })
+    } catch {
+      // ficheiro ilegível: fica de fora, a lista estática continua a valer
+    }
+  }
+  return out
 }
 
 /**

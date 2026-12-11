@@ -7,6 +7,7 @@ import type { FileChange } from "./core/diff"
 import type {
   AgentName,
   ModelOption,
+  UiAgentsList,
   PermissionMode,
   PermissionRequest,
   QuestionRequest,
@@ -177,6 +178,15 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * reserva quando a lista falha ou vem vazia.
    */
   listTools(providerID: string, modelID: string, agent: AgentName, mode: PermissionMode): Promise<UiToolsList>
+  /**
+   * Agentes configurados do servidor para a pílula do agente e o `/agents`
+   * (T52): `app.agents()` do SDK v1 (`GET /agent`), já convertidos por
+   * `toUiAgentsList` (`src/core/agents.ts`). A forma real do 1.19.6 traz a
+   * `permission` como lista de regras resolvidas — o núcleo trata as duas
+   * formas. Opcional na interface para os fakes de teste antigos continuarem
+   * válidos; o cliente real implementa-o sempre.
+   */
+  listAgents?(): Promise<UiAgentsList>
   /**
    * Skills carregadas pelo servidor para o `/skills`: `GET /skill` do
    * OpenCode 1.19.6 (rota real, fora do SDK v1, pedida com `fetch` e a

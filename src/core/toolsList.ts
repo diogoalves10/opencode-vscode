@@ -75,7 +75,10 @@ function toolKey(tool: unknown): string {
 }
 
 function asAgent(v: unknown): AgentName {
-  return v === "plan" ? "plan" : "build"
+  // T52: qualquer nome de agente primário é válido (texto aparado e não
+  // vazio, tal como `normalizeAgentName` em `core/agents.ts`); vazio ou de
+  // outro tipo conta como o predefinido `build`.
+  return typeof v === "string" && v.trim() !== "" ? v.trim() : "build"
 }
 
 function asMode(v: unknown): PermissionMode {
@@ -238,7 +241,19 @@ function permissionValueOf(record: Record<string, unknown> | undefined, key: Too
  * ao `config.permission` global; sem valor válido em nenhum dos dois, vale
  * a omissão do OpenCode 1.19.6 confirmada no servidor real — `allow`, excepto
  * a `edit` no contexto `plan`, que é `deny` (ver a nota no cabeçalho).
+ *
+ * Exportada para o resumo por agente do `/agents` (T52, `core/agents.ts`):
+ * o valor resolvido de uma chave para um agente concreto, com a mesma
+ * cascata agente -> global -> omissão.
  */
+export function effectivePermissionValue(
+  key: ToolPermissionKey,
+  agent: AgentName,
+  isPlan: boolean,
+  config: unknown,
+): EffectivePermission {
+  return effectivePermission(key, agent, isPlan, config)
+}
 function effectivePermission(
   key: ToolPermissionKey,
   agent: AgentName,
@@ -262,7 +277,11 @@ function effectivePermission(
  * quando o modo auto-aprova a chave `edit` em `acceptEdits` (`autoReply`
  * de T14: `bash`/`webfetch` nunca), senão `ask`. Agente/modo desconhecidos
  * contam como `build`/`ask`; o contexto `plan` é o agente `plan` ou o modo
- * `plan` (a vista já traduz o modo `plan` para o agente `plan`).
+ * `plan` (a vista já traduz o modo `plan` para o agente `plan`). Desde o
+ * T52 qualquer agente primário passou a ser válido (`AgentName` é texto
+ * livre): a config `config.agent.<agente>.permission` desse agente ganha
+ * ao global tal como a do `build`, e o contexto `plan` continua a ser só o
+ * agente `plan` ou o modo `plan`.
  */
 export function toolPermissionEffect(
   tool: unknown,

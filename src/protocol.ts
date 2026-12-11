@@ -4,7 +4,21 @@
  * O webview é JS puro, por isso os nomes dos campos têm de bater exatamente.
  */
 
-export type AgentName = "build" | "plan"
+/**
+ * Nome de um agente do OpenCode (T52): os incorporados `build`/`plan` e
+ * qualquer agente primário definido pelo utilizador (ficheiro em
+ * `.opencode/agent/*.md` ou `agent` da config, devolvido por
+ * `client.app.agents()`). Válido como texto livre aparado e não vazio: quem
+ * valida contra a lista conhecida é a extensão (`normalizeAgentName` em
+ * `src/core/agents.ts`); o webview só guarda e envia strings dos agentes
+ * que a extensão lhe deu (além de `build`/`plan` nos atalhos).
+ */
+export type AgentName = string
+
+/** Agente incorporado que edita (predefinido). */
+export const BUILD_AGENT: AgentName = "build"
+/** Agente incorporado só de leitura; o modo Plan é um atalho para ele. */
+export const PLAN_AGENT: AgentName = "plan"
 
 export interface ModelOption {
   label: string
@@ -264,6 +278,41 @@ export interface UiToolsList {
   tools: UiToolInfo[]
 }
 
+/**
+ * Resumo de um agente do servidor para a pílula do agente (T52) e para o
+ * bloco `/agents`: nome, modo (`primary`/`subagent`/`all`; ausente conta
+ * como `all` na conversão do núcleo) e descrição de uma linha. No bloco
+ * `/agents` junta-se o modelo próprio (`"provider/modelo"` ou ausente =
+ * "modelo da conversa"), o resumo de permissões em pt-PT (`permissionSummary`,
+ * de `src/core/agents.ts` a reutilizar a lógica de `toolsList.ts`) e a
+ * origem (`builtIn`); na pílula só interessam nome e descrição.
+ */
+export interface UiAgentInfo {
+  name: string
+  mode: "primary" | "subagent" | "all"
+  /** Descrição numa linha, limitada; vazia quando o agente não tem. */
+  description: string
+  /** `"provider/modelo"` do agente quando ele o define; ausente = modelo da conversa. */
+  modelID?: string
+  /** Resumo de permissões de uma linha (pt-PT), para o bloco `/agents`. */
+  permissionSummary?: string
+  /** `true` quando é um agente incorporado do OpenCode. */
+  builtIn?: boolean
+}
+
+/**
+ * Agentes configurados no servidor (T52) para a pílula do agente e o
+ * `/agents`: fotografia do momento, fora do histórico. `primary` são os
+ * que a pílula oferece (modo `primary`/`all`, por esta ordem do núcleo:
+ * `build`, `plan`, depois alfabético); `agents` é a lista completa por
+ * resolver (para o `/agents`), também ordenada com os dois incorporados
+ * à frente.
+ */
+export interface UiAgentsList {
+  agents: UiAgentInfo[]
+  primary: UiAgentInfo[]
+}
+
 /** Origem de uma skill: dentro do projeto, global (pasta pessoal) ou incorporada no OpenCode. */
 export type UiSkillOrigin = "project" | "global" | "builtin"
 
@@ -405,6 +454,22 @@ export type FromWebview =
    * `effortChanged`; o webview não guarda a escolha no estado da vista.
    */
   | { type: "setEffort"; modelID: string; variant?: string }
+  /**
+   * Escolha do agente na pílula do agente (T52): `agent` é o nome escolhido
+   * (um primário da lista `agentsChanged`). A extensão valida contra os
+   * agentes conhecidos, guarda por conversa em `workspaceState` e confirma
+   * com `agentChanged`; escolher outro agente sai do modo Plan. Sem `agent`
+   * (pílula clicada antes de a lista chegar), a extensão responde com a
+   * lista atual em `agentsChanged` sem trocar nada.
+   */
+  | { type: "setAgent"; agent?: string }
+  /**
+   * Acção "Criar agente…" do bloco `/agents` (T52): a extensão pede o nome
+   * num InputBox, abre (cria se faltar) `.opencode/agent/<nome>.md` com o
+   * modelo de frontmatter e, ao guardar, oferece reiniciar o servidor para
+   * o agente ser apanhado. Sem caminho nenhum no webview.
+   */
+  | { type: "createAgent" }
   | { type: "send"; text: string; modelID: string; agent: AgentName }
   /**
    * Comando shell do modo `!` (T48): `command` já sem o `!` inicial,
@@ -775,6 +840,21 @@ export type ToWebview =
   | { type: "toolsList"; list: UiToolsList }
   /** Resultado local do `/skills`: as skills carregadas, num bloco colapsável como o do `/tools`. */
   | { type: "skillsList"; list: UiSkillsList }
+  /**
+   * Agentes primários disponíveis e agente ativo da conversa (T52): vai no
+   * `init`/chegada da lista, ao escolher na pílula e no `/agents` (que
+   * confirma pelo bloco `agentsList` a seguir). `agent` é sempre um
+   * primário válido (o guardado, ou o predefinido quando o guardado já não
+   * existe na lista); o webview guarda a lista para pintar a pílula e o
+   * menu, e usa `agent` como o agente a enviar.
+   */
+  | { type: "agentsChanged"; agents: UiAgentInfo[]; agent: AgentName }
+  /**
+   * Resultado local do `/agents` (T52): a lista completa de agentes, para o
+   * bloco colapsável no fim do chat. Substitui nada: cada invocação
+   * acrescenta um bloco novo, como o `/tools`.
+   */
+  | { type: "agentsList"; list: UiAgentsList }
   /**
    * Lista completa de mensagens em fila (T18); substitui a anterior, vazia
    * esconde a secção. `paused` (revisão T18) vem a `true` quando um erro de

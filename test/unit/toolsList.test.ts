@@ -423,7 +423,11 @@ test("buildToolsList: a pseudo-tool invalid sai da lista, da reserva e da contag
 test("buildToolsList: modelo/agente/modo estranhos são tolerados", () => {
   const list = buildToolsList({ modelID: 42, agent: "estranho", mode: "estranho", tools: SAMPLE_TOOLS })
   assert.equal(list.modelID, "")
-  assert.equal(list.agent, "build")
+  // Desde o T52 qualquer agente primário é válido (texto livre): "estranho"
+  // passa tal e qual; só vazio/não-texto cai para build.
+  assert.equal(list.agent, "estranho")
+  assert.equal(buildToolsList({ agent: "", tools: SAMPLE_TOOLS }).agent, "build")
+  assert.equal(buildToolsList({ agent: 42, tools: SAMPLE_TOOLS }).agent, "build")
   assert.equal(list.mode, "ask")
   assert.equal(toolsListHeader(list), "Tools · 3")
 })

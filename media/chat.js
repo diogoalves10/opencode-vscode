@@ -14,6 +14,7 @@
     { name: "plan", description: "Mudar para o agente plan", source: "builtin" },
     { name: "build", description: "Mudar para o agente build", source: "builtin" },
     { name: "tools", description: "Listar as ferramentas do modelo", source: "builtin" },
+    { name: "agents", description: "Listar os agentes configurados", source: "builtin" },
     { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
     { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
     { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
@@ -116,6 +117,13 @@
     effortOpen: false,
     // Menu da pílula do modo de permissão aberto.
     modeOpen: false,
+    // Agentes (T52): os primários vêm da extensão (`agentsChanged`); aqui
+    // só se pinta a pílula do agente e o seu menu. O nome activo guarda-se
+    // no estado da vista como hoje (a extensão é quem o persiste por
+    // conversa e o repõe com `agentsChanged`); sem lista conhecida, a
+    // pílula cai para build/plan. `agentPickerOpen`: o menu está aberto.
+    primaryAgents: [],
+    agentPickerOpen: false,
     // Grafo do projeto (T45): a fotografia vem da extensão (`graphChanged`,
     // substitui a anterior); aqui só se pinta a pílula e se pede a geração
     // com um clique. Não entra no estado guardado da vista.
@@ -1394,6 +1402,10 @@
   modePop.id = "composer-mode-pop"
   modePop.setAttribute("role", "dialog")
   modePop.setAttribute("aria-label", "Modo de permissão")
+  const agentPop = h("div", "composer-effort composer-agentpop hidden")
+  agentPop.id = "composer-agent-pop"
+  agentPop.setAttribute("role", "dialog")
+  agentPop.setAttribute("aria-label", "Agente")
   const composerBar = h("div", "composer-bar")
   composerBar.setAttribute("role", "toolbar")
   composerBar.setAttribute("aria-label", "Barra do compositor")
@@ -1475,19 +1487,61 @@
   // o menu abre por cima e encostado à direita (a pílula está no fim).
   const modeWrap = h("span", "composer-mode-wrap")
   modeWrap.append(modePill, modePop)
+  // Pílula do agente (T52), logo antes do modo (que empurra para a direita
+  // com o margin-left auto): mostra o agente primário activo; o clique
+  // abre o menu dos primários (a extensão valida e confirma).
+  const agentNameEl = h("span", "composer-agent-name", "build")
+  const agentPill = h("button", "composer-pill composer-agent-pill")
+  agentPill.type = "button"
+  agentPill.title = "Agente: build. Escolher agente"
+  agentPill.setAttribute("aria-label", "Agente: build. Escolher agente")
+  agentPill.setAttribute("aria-expanded", "false")
+  agentPill.setAttribute("aria-controls", "composer-agent-pop")
+  agentPill.append(h("span", "composer-pill-prefix", "Agente:"), agentNameEl)
+  agentPill.addEventListener("click", () => toggleAgentPop())
+  const agentWrap = h("span", "composer-agent-wrap")
+  agentWrap.append(agentPill, agentPop)
   // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, modeWrap, sendBtn)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, agentWrap, modeWrap, sendBtn)
   footer.append(shellChip, input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
+  function agentCleanName(v) {
+    return typeof v === "string" && v.trim() !== "" ? v.trim() : ""
+  }
   function setAgent(a) {
     // Sem botões Build/Plan no cabeçalho (revisão visual T35): o agente só
-    // se guarda para enviar e repor a vista. Segue o modo em applyMode e as
-    // mudanças da extensão (`init`, `agentChanged` dos slash /plan e /build).
-    S.agent = a
+    // se guarda para enviar e repor a vista — e a pílula do agente (T52)
+    // mostra-o. Segue o modo em applyMode e as mudanças da extensão
+    // (`init`, `agentChanged` dos slash /plan e /build, `agentsChanged` da
+    // pílula). Qualquer nome primário vale; vazio conta como `build`.
+    S.agent = agentCleanName(a) || "build"
     saveState()
+    agentNameEl.textContent = S.agent
+    agentPill.title = "Agente: " + S.agent + ". Escolher agente"
+    agentPill.setAttribute("aria-label", "Agente: " + S.agent + ". Escolher agente")
+  }
+  // Lista de primários conhecidos (T52): a que a extensão mandou; sem ela
+  // (servidor a arrancar/leitura falhada) a pílula oferece só build/plan.
+  function primaryAgentOptions() {
+    if (Array.isArray(S.primaryAgents) && S.primaryAgents.length) return S.primaryAgents
+    return [
+      { name: "build", mode: "primary", description: "" },
+      { name: "plan", mode: "primary", description: "" },
+    ]
+  }
+  function applyAgentsList(agents, agent) {
+    S.primaryAgents = (Array.isArray(agents) ? agents : []).filter(
+      (a) => a && typeof a.name === "string" && agentCleanName(a.name),
+    )
+    const clean = agentCleanName(agent)
+    if (clean) setAgent(clean)
+    else if (S.primaryAgents.length && !S.primaryAgents.some((a) => a.name === S.agent)) {
+      setAgent(S.primaryAgents[0].name)
+    }
+    renderComposerBar()
   }
   // Modelos a partir de `init`/`models` (T26): o modelo guardado no estado
   // da vista mantém-se quando existe na lista nova (como hoje), senão vale o
@@ -1502,15 +1556,20 @@
     renderComposerBar()
   }
   // Aplica um modo (seletor, Shift+Tab, `modeChanged`, `init`): entrar em plan
-  // põe o agente plan e sair de plan volta ao build (a mesma regra de
-  // `agentAfterModeChange` em src/core/permissions.ts). Com `announce`, diz o
-  // modo à extensão, que é quem auto-responde às permissões `edit`.
+  // põe o agente plan e sair de plan volta ao agente activo guardado (T52;
+  // `build` sem nenhuma escolha) — a mesma regra de `agentAfterModeChange`
+  // em src/core/permissions.ts, guardando o nome fora do Plan. Com
+  // `announce`, diz o modo à extensão, que é quem auto-responde às
+  // permissões `edit`.
   function applyMode(mode, announce) {
     const previous = S.mode
     const next = isPermissionMode(mode) ? mode : "ask"
+    if (next === "plan" && previous !== "plan") {
+      S.agentBeforePlan = agentCleanName(S.agent) || "build"
+    }
     S.mode = next
     if (next === "plan") setAgent("plan")
-    else if (previous === "plan") setAgent("build")
+    else if (previous === "plan") setAgent(S.agentBeforePlan || "build")
     saveState()
     if (announce) post({ type: "setMode", mode: next })
     renderComposerBar()
@@ -1589,6 +1648,13 @@
     effortPill.title = "Esforço: " + (effortVariant || "Padrão") + ". Escolher esforço"
     effortPill.setAttribute("aria-label", "Esforço: " + (effortVariant || "Padrão") + ". Escolher esforço")
     effortPill.setAttribute("aria-expanded", String(!!S.effortOpen))
+    // Pílula do agente (T52): o nome activo (o do modo plan incluido);
+    // o menu repinta-se quando aberto.
+    agentNameEl.textContent = S.agent || "build"
+    agentPill.title = "Agente: " + (S.agent || "build") + ". Escolher agente"
+    agentPill.setAttribute("aria-label", "Agente: " + (S.agent || "build") + ". Escolher agente")
+    agentPill.setAttribute("aria-expanded", String(!!S.agentPickerOpen))
+    if (S.agentPickerOpen) renderAgentPop()
     const modeLabel = permissionModeLabel(S.mode)
     modeIconEl.textContent = PERMISSION_MODE_ICONS[isPermissionMode(S.mode) ? S.mode : "ask"]
     modeLabelEl.textContent = modeLabel
@@ -1918,6 +1984,119 @@
     if (target && modeWrap.contains(target)) return
     closeModePop(false)
   })
+
+  // ---------- menu do agente (T52) ----------
+  // Mesmo comportamento dos outros menus da barra: um item por agente
+  // primário (nome + descrição), o actual com a marca; escolher avisa a
+  // extensão (`setAgent`, que valida, guarda por conversa e sai do Plan) e
+  // devolve o foco à pílula. Esc e clique fora fecham; setas movem, Enter
+  // escolhe. Sem lista conhecida a extensão responde com a actual.
+  function closeAgentPop(refocusPill) {
+    if (!S.agentPickerOpen) return
+    S.agentPickerOpen = false
+    renderAgentPop()
+    if (refocusPill) focusFirst(agentPill)
+  }
+  function toggleAgentPop() {
+    S.agentPickerOpen = !S.agentPickerOpen
+    renderAgentPop()
+    if (S.agentPickerOpen && !S.primaryAgents.length) {
+      post({ type: "setAgent" })
+    }
+    if (S.agentPickerOpen) {
+      focusFirst(agentPop.querySelector(".composer-effort-item.selected") || agentPop.querySelector(".composer-effort-item"))
+    }
+  }
+  function renderAgentPop() {
+    agentPill.setAttribute("aria-expanded", String(!!S.agentPickerOpen))
+    if (!S.agentPickerOpen) {
+      agentPop.classList.add("hidden")
+      return
+    }
+    if (agentPop.contains(document.activeElement)) return
+    agentPop.textContent = ""
+    const options = primaryAgentOptions()
+    const current = S.agent || "build"
+    for (const opt of options) {
+      const name = typeof opt.name === "string" ? opt.name : ""
+      if (!name) continue
+      const isCurrent = name === current
+      const desc = typeof opt.description === "string" ? opt.description : ""
+      const item = h("button", "composer-effort-item" + (isCurrent ? " selected" : ""))
+      item.type = "button"
+      item.setAttribute("aria-label", name + (desc ? ". " + desc : "") + (isCurrent ? ", actual" : ""))
+      item.append(h("span", "composer-effort-item-label", name))
+      if (desc) item.append(h("span", "composer-agent-desc", desc))
+      if (isCurrent) item.append(h("span", "composer-effort-item-check", "✓"))
+      item.addEventListener("click", () => chooseAgent(name))
+      agentPop.append(item)
+    }
+    if (options.length === 0) {
+      agentPop.append(h("div", "composer-agents-empty", "Sem agentes primários conhecidos."))
+    }
+    agentPop.classList.remove("hidden")
+  }
+  function chooseAgent(name) {
+    const clean = agentCleanName(name)
+    S.agentPickerOpen = false
+    renderAgentPop()
+    if (!clean) return
+    // Optimista: a extensão confirma com `agentsChanged`/`agentChanged`
+    // (e sai do Plan quando o escolhido não é o plan).
+    setAgent(clean)
+    post({ type: "setAgent", agent: clean })
+    renderComposerBar()
+    focusFirst(agentPill)
+  }
+  function focusAgentItem(which) {
+    const items = [...agentPop.querySelectorAll(".composer-effort-item")]
+    if (!items.length) return
+    const index = items.indexOf(document.activeElement)
+    const selected = items.find((item) => item.classList.contains("selected")) || items[0]
+    const next =
+      index < 0
+        ? selected
+        : which === "next"
+          ? items[(index + 1) % items.length]
+          : items[(index - 1 + items.length) % items.length]
+    focusFirst(next)
+  }
+  agentPop.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeAgentPop(true)
+      return
+    }
+    if (e.key === "Enter") {
+      const active = document.activeElement
+      if (active && active !== agentPop && agentPop.contains(active) && active.click) {
+        e.preventDefault()
+        active.click()
+      }
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusAgentItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  agentPill.addEventListener("keydown", (e) => {
+    if (!S.agentPickerOpen) return
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeAgentPop(false)
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusAgentItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  document.addEventListener("click", (e) => {
+    if (!S.agentPickerOpen) return
+    const target = e.target
+    if (target && agentWrap.contains(target)) return
+    closeAgentPop(false)
+  })
+
   // Botão `+` (T35): insere `@` junto ao cursor e abre o mesmo menu de
   // menções de escrever `@` — a query vazia lista ficheiros do workspace.
   function openAttachMenu() {
@@ -4525,6 +4704,91 @@
     })
   }
 
+  // ---------- agentes configurados (/agents, T52) ----------
+  // A lista vem já convertida da extensão (src/core/agents.ts); o mesmo
+  // bloco colapsável do /tools, tudo por textContent. Cada linha mostra o
+  // nome, o modo, o modelo próprio (ou "modelo da conversa"), a descrição
+  // (no detalhe expandido, com o resumo de permissões) e a origem. A
+  // acção "Criar agente…" pede à extensão que abra (crie) o ficheiro.
+  function agentModeLabel(mode) {
+    return { primary: "primário", subagent: "subagente", all: "primário e subagente" }[mode] || "primário e subagente"
+  }
+  function renderAgentsList(agentsData) {
+    if (!agentsData || typeof agentsData !== "object") return
+    const agents = (Array.isArray(agentsData.agents) ? agentsData.agents : []).filter(
+      (a) => a && typeof a.name === "string" && a.name,
+    )
+    const headerText = "Agentes · " + agents.length
+    withScroll(() => {
+      const box = h("div", "tools-list-block")
+      const body = h("div", "tools-body")
+      const head = h("button", "tool-line tools-head")
+      head.type = "button"
+      const headLabel = (open) => headerText + ". " + (open ? "Esconder agentes" : "Mostrar agentes")
+      head.setAttribute("aria-expanded", "true")
+      head.setAttribute("aria-label", headLabel(true))
+      const dot = h("span", "tools-dot")
+      dot.setAttribute("aria-hidden", "true")
+      head.append(dot, h("span", "tool-verb", headerText))
+      head.addEventListener("click", () => {
+        const hidden = body.classList.toggle("hidden")
+        head.setAttribute("aria-expanded", String(!hidden))
+        head.setAttribute("aria-label", headLabel(!hidden))
+      })
+      box.append(head)
+      for (const a of agents) {
+        const mode = ["primary", "subagent", "all"].includes(a.mode) ? a.mode : "all"
+        const modeLabel = agentModeLabel(mode)
+        const description = typeof a.description === "string" && a.description ? a.description : "Sem descrição."
+        const modelID = typeof a.modelID === "string" && a.modelID ? a.modelID : "modelo da conversa"
+        const origin = a.builtIn === true ? "incorporado" : "personalizado"
+        const item = h("div", "tools-item")
+        const row = h("button", "tool-line tools-row")
+        row.type = "button"
+        const rowLabel = (open) =>
+          a.name + ". " + modeLabel + ". " + modelID + ". " + (open ? "Esconder detalhes" : "Mostrar detalhes")
+        row.setAttribute("aria-expanded", "false")
+        row.setAttribute("aria-label", rowLabel(false))
+        row.title = a.name
+        row.append(h("span", "tool-verb tools-name", a.name))
+        row.append(h("span", "tool-arg", description))
+        row.append(h("span", "tool-extra skills-origin", modeLabel))
+        const detail = h("div", "tool-expanded tools-detail hidden")
+        detail.append(h("div", "label", "Modo"))
+        detail.append(h("div", "tools-params", modeLabel))
+        detail.append(h("div", "label", "Modelo"))
+        detail.append(h("div", "tools-params", modelID))
+        detail.append(h("div", "label", "Descrição"))
+        detail.append(h("pre", "tools-description", description))
+        const summary = typeof a.permissionSummary === "string" && a.permissionSummary ? a.permissionSummary : ""
+        if (summary) {
+          detail.append(h("div", "label", "Permissões"))
+          detail.append(h("div", "tools-params", summary))
+        }
+        detail.append(h("div", "label", "Origem"))
+        detail.append(h("div", "tools-params", origin))
+        row.addEventListener("click", () => {
+          const hidden = detail.classList.toggle("hidden")
+          row.setAttribute("aria-expanded", String(!hidden))
+          row.setAttribute("aria-label", rowLabel(!hidden))
+        })
+        item.append(row, detail)
+        body.append(item)
+      }
+      if (agents.length === 0) body.append(h("div", "tool-child-empty", "Nenhum agente configurado."))
+      const createBtn = h("button", "composer-agents-trace", "Criar agente…")
+      createBtn.type = "button"
+      createBtn.title = "Criar um agente novo em .opencode/agent/"
+      createBtn.setAttribute("aria-label", "Criar agente")
+      createBtn.addEventListener("click", () => post({ type: "createAgent" }))
+      const actions = h("div", "agents-actions")
+      actions.append(createBtn)
+      body.append(actions)
+      box.append(body)
+      list.append(box)
+    })
+  }
+
   // ---------- copiar código e abrir ligações ----------
   list.addEventListener("click", (ev) => {
     const closest = ev.target.closest ? (sel) => ev.target.closest(sel) : () => null
@@ -4575,7 +4839,11 @@
     switch (m.type) {
       case "init": {
         applyModels(m.models, m.defaultModelID)
-        setAgent(S.agent === "build" || S.agent === "plan" ? S.agent : m.defaultAgent)
+        // Agente da vista (T52): um nome primário guardado vale (qualquer
+        // um, não só build/plan); sem ele, o predefinido da extensão. A
+        // lista de primários e o activo da conversa chegam a seguir em
+        // `agentsChanged`, que tem a última palavra.
+        setAgent(agentCleanName(S.agent) || m.defaultAgent)
         // O modo vem da extensão (é ela quem auto-responde e o guarda só em
         // memória: "ask" em cada arranque, o actual se a vista for recriada
         // durante a mesma execução). Sem modo válido aí, fica o desta vista.
@@ -4631,6 +4899,10 @@
         effortPop.classList.add("hidden")
         S.modeOpen = false
         modePop.classList.add("hidden")
+        // O menu do agente fecha com a sessão (T52); a lista de primários
+        // fica — é do servidor, não da sessão.
+        S.agentPickerOpen = false
+        agentPop.classList.add("hidden")
         renderComposerBar()
         S.toolExpanded.clear()
         S.toolFirstSeen.clear()
@@ -4654,6 +4926,12 @@
           S.slashIndex = 0
           renderSlashMenu()
         }
+        break
+      case "agentsChanged":
+        applyAgentsList(m.agents, m.agent)
+        break
+      case "agentsList":
+        renderAgentsList(m.list)
         break
       case "agentChanged":
         setAgent(m.agent)

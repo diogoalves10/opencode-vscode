@@ -29,9 +29,11 @@ import {
   toUiSubagentTools,
 } from "./core/subagents"
 import { toUiTodos } from "./core/todos"
+import { toUiAgentsList } from "./core/agents"
 import { buildToolsList } from "./core/toolsList"
 import type {
   AgentName,
+  UiAgentsList,
   PermissionMode,
   PermissionRequest,
   QuestionRequest,
@@ -155,6 +157,20 @@ export class OpencodeBridge implements IOpencodeBridge {
     const summary = toSessionSummary(res.data)
     if (!summary) throw new Error(`Sessão não encontrada: ${sessionID}`)
     return summary
+  }
+
+  async listAgents(): Promise<UiAgentsList> {
+    // `app.agents` do SDK v1 (`GET /agent`): agentes configurados/resolvidos
+    // do servidor (incorporados + projeto). Pode falhar sem derrubar a
+    // conversa: quem chama cai para a lista vazia e para `build`/`plan`
+    // no núcleo; a falha fica no canal de saída. O resumo de permissões
+    // de cada agente sai da própria lista resolvida do servidor (forma
+    // real confirmada pela sonda T52); sem ela, a cascata do núcleo.
+    const res = await this.client.app.agents({ query: this.query })
+    if (res.error || !res.data) {
+      throw new Error(`Não foi possível listar os agentes: ${errText(res.error)}`)
+    }
+    return toUiAgentsList(res.data)
   }
 
   async listSkills(): Promise<UiSkillsList> {

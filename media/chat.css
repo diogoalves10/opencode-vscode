@@ -562,6 +562,16 @@ pre.err { color: var(--vscode-errorForeground); }
 .composer-effort-wrap { position: relative; flex: none; flex-shrink: 0; display: inline-flex; }
 .composer-effort-pill { flex: none; flex-shrink: 0; max-width: none; }
 .composer-mode-wrap { position: relative; flex: none; flex-shrink: 0; min-width: 0; margin-left: auto; display: inline-flex; }
+/* pílula do agente (T52), logo antes da do modo: o nome nunca trunca a
+   palavra inteira (é curto por definição, como o do esforço) */
+.composer-agent-wrap { position: relative; flex: none; flex-shrink: 0; display: inline-flex; }
+.composer-agent-pill { flex: none; flex-shrink: 0; max-width: none; }
+.composer-agent-name { flex: none; white-space: nowrap; }
+.composer-agentpop { left: auto; right: 0; }
+.composer-agent-desc {
+  flex: none; margin-left: auto; color: var(--vscode-descriptionForeground);
+  font-size: 0.85em; max-width: 16em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .composer-mode-pill { flex: none; flex-shrink: 0; min-width: 0; max-width: 100%; }
 /* menu do modo: o mesmo popover do esforço, encostado à direita */
 .composer-mode-pop { left: auto; right: 0; }
@@ -629,6 +639,8 @@ pre.err { color: var(--vscode-errorForeground); }
   flex: none; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 0.85em;
 }
 .composer-agents-empty { color: var(--vscode-descriptionForeground); padding: 3px 6px; }
+/* acções do bloco /agents (T52): "Criar agente…" */
+.agents-actions { display: flex; gap: 4px; padding: 4px 6px 0; }
 /* bloco do subagente focado a partir da lista da pílula */
 .composer-focus-flash { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 .input {

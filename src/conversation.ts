@@ -123,6 +123,14 @@ import {
 } from "./core/queue"
 import { parseShellInput, shellBubbleText } from "./core/shell"
 import {
+  agentFileTemplate,
+  cleanAgentFileName,
+  defaultAgentName,
+  isKnownPrimaryAgent,
+  normalizeAgentName,
+  resolveActiveAgent,
+} from "./core/agents"
+import {
   cleanMaxSessions,
   cleanRenameTitle,
   forkTitle,
@@ -143,6 +151,8 @@ import type {
   PermissionRequest,
   QuestionRequest,
   ToWebview,
+  UiAgentInfo,
+  UiAgentsList,
   UiBookmark,
   UiFileChange,
   UiPart,
@@ -199,6 +209,24 @@ export interface ConversationOptions {
  * não em `configuration`.
  */
 const EFFORT_BY_MODEL_KEY = "opencodeChat.effortByModel"
+
+/**
+ * Chave em `workspaceState` do mapa de agentes guardados por conversa
+ * (T52: controlador -> nome do agente primário): a escolha é da conversa,
+ * como a sessão activa da sidebar, por isso vive no estado do workspace
+ * em vez de na configuração. Sem entrada, vale o `opencodeChat.defaultAgent`.
+ */
+const AGENT_BY_CONVERSATION_KEY = "opencodeChat.agentByConversation"
+
+/** Agente guardado de uma conversa; texto aparado não vazio, ou `undefined`. */
+function savedAgentForConversation(
+  map: unknown,
+  conversationID: string,
+): AgentName | undefined {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return undefined
+  const value = (map as Record<string, unknown>)[conversationID]
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined
+}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
@@ -368,6 +396,15 @@ export class ConversationController implements vscode.Disposable {
    * esquecido entre sessões aprovaria edições sem ninguém presente.
    */
   private permissionMode: PermissionMode = "ask"
+  /**
+   * Agentes configurados do servidor para esta conversa (T52): a lista da
+   * pílula do agente (`primary`) e a completa do `/agents`, lidas uma vez
+   * por ligação pela runtime. Sem leitura ainda (servidor a arrancar ou
+   * leitura falhada), a pílula cai para `build`/`plan` e o agente activo
+   * resolve-se pelo guardado/predefinido como antes.
+   */
+  private agentsList: UiAgentsList | undefined
+  private agentsPromise: Promise<UiAgentsList> | undefined
   /** IDs com auto-resposta em curso ou à espera do `permission.replied`: nunca se responde duas vezes. */
   private readonly autoReplied = new Set<string>()
   /**
@@ -520,6 +557,141 @@ export class ConversationController implements vscode.Disposable {
     this.runtime.bookmarks = next
   }
 
+  // ----- T52: agentes configurados -----
+
+  /** Agente predefinido da definição (`opencodeChat.defaultAgent`, texto livre desde o T52). */
+  private defaultAgentValue(): AgentName {
+    return defaultAgentName(vscode.workspace.getConfiguration("opencodeChat").get("defaultAgent"))
+  }
+
+  /**
+   * Agente activo desta conversa (T52): o guardado por conversa em
+   * `workspaceState` quando ainda é um primário conhecido, senão a cascata
+   * de `resolveActiveAgent` (predefinido -> `build` -> primeiro primário).
+   * O modo `plan` continua a mandar no envio (`effectiveAgentForSend`):
+   * este valor é o agente escolhido fora do Plan.
+   */
+  private activeAgent(): AgentName {
+    const saved = savedAgentForConversation(
+      this.context.workspaceState.get(AGENT_BY_CONVERSATION_KEY),
+      this.id,
+    )
+    return resolveActiveAgent({
+      saved,
+      defaultAgent: this.defaultAgentValue(),
+      primary: this.agentsList?.primary ?? [],
+    })
+  }
+
+  /** Guarda o agente escolhido desta conversa e confirma-o ao webview. */
+  private persistAgent(agent: AgentName): void {
+    const current = this.context.workspaceState.get<Record<string, unknown>>(AGENT_BY_CONVERSATION_KEY)
+    const next: Record<string, unknown> =
+      current && typeof current === "object" && !Array.isArray(current) ? { ...current } : {}
+    next[this.id] = agent
+    void this.context.workspaceState.update(AGENT_BY_CONVERSATION_KEY, next)
+  }
+
+  /**
+   * Lista de agentes para esta conversa (T52): lê `app.agents()` uma vez
+   * por ligação (a promessa partilha-se entre pedidos seguidos); uma falha
+   * limpa a cache, para a chamada seguinte poder repetir, e repõe a
+   * fotografia anterior conhecida. Sem bridge, devolve o que houver.
+   */
+  private async loadAgentsList(): Promise<UiAgentsList> {
+    const bridge = this.bridge
+    if (!bridge?.listAgents) return this.agentsList ?? { agents: [], primary: [] }
+    if (this.agentsList) return this.agentsList
+    if (!this.agentsPromise) {
+      this.agentsPromise = bridge
+        .listAgents()
+        .then((list) => {
+          if (this.bridge === bridge) this.agentsList = list
+          return list
+        })
+        .catch((err: unknown) => {
+          this.output.appendLine(`[chat] listar agentes falhou: ${errorMessage(err)}`)
+          return this.agentsList ?? { agents: [], primary: [] }
+        })
+        .finally(() => {
+          this.agentsPromise = undefined
+        })
+    }
+    return this.agentsPromise
+  }
+
+  /** Lista de agentes desta conversa, para a runtime avisar todas ao ligar. */
+  async postAgentsList(): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge) return
+    try {
+      const list = await this.loadAgentsList()
+      if (this.bridge !== bridge || this.agentsList !== list) return
+      // `agentsChanged` só aparece quando há lista conhecida; sem ela a
+      // pílula fica com build/plan (a vista trata a lista vazia como tal).
+      if (!this.agentsList) return
+      this.post({ type: "agentsChanged", agents: list.primary, agent: this.activeAgent() })
+    } catch (err) {
+      this.output.appendLine(`[chat] listar agentes falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** A lista de agentes chegou/recarregou: repõe a pílula quando a vista já está pronta. */
+  onAgentsLoaded(): void {
+    if (!this.agentsList) return
+    this.post({
+      type: "agentsChanged",
+      agents: this.agentsList.primary,
+      agent: this.activeAgent(),
+    })
+  }
+
+  /**
+   * Agente efectivo de um envio (T52): o modo `plan` conta sempre como
+   * agente `plan` (é um atalho para ele); fora dele manda o da conversa —
+   * o que o webview enviou quando é um primário conhecido, senão o activo
+   * resolvido. Usado pelo `send` e pelo `/tools`, onde o `agent` do input
+   * ainda pode ser um nome antigo guardado na vista.
+   */
+  private effectiveAgentForSend(requested: unknown): AgentName {
+    if (this.permissionMode === "plan") return "plan"
+    const clean = normalizeAgentName(requested)
+    if (clean && isKnownPrimaryAgent(clean, this.agentsList?.primary ?? [])) return clean
+    return this.activeAgent()
+  }
+
+  /**
+   * Escolha do agente na pílula (T52): valida contra os primários
+   * conhecidos (carrega a lista primeiro quando faz falta), guarda por
+   * conversa e confirma com `agentChanged`; escolher outro agente sai do
+   * modo Plan (que volta a `ask`, como sair do Plan pelo Shift+Tab). Sem
+   * nome (pílula clicada antes de a lista chegar), só repõe a lista actual.
+   */
+  private async setAgentFromWebview(agent: unknown): Promise<void> {
+    const clean = normalizeAgentName(agent)
+    if (!clean) {
+      await this.postAgentsList()
+      return
+    }
+    if (this.bridge && !this.agentsList) {
+      try {
+        await this.loadAgentsList()
+      } catch {
+        // sem lista: a validação cai para o nome utilizável
+      }
+    }
+    if (!isKnownPrimaryAgent(clean, this.agentsList?.primary ?? [])) {
+      this.post({ type: "error", message: `Agente não encontrado: ${clean}` })
+      return
+    }
+    if (this.permissionMode === "plan" && clean !== "plan") {
+      this.setPermissionMode("ask")
+    }
+    this.persistAgent(clean)
+    this.post({ type: "agentsChanged", agents: this.agentsList?.primary ?? [], agent: clean })
+    this.post({ type: "agentChanged", agent: clean })
+  }
+
   constructor(runtime: ChatRuntime, id: string, options: ConversationOptions) {
     this.runtime = runtime
     this.id = id
@@ -549,6 +721,11 @@ export class ConversationController implements vscode.Disposable {
         if (ev.affectsConfiguration("opencodeChat.models")) {
           this.onModelsConfigurationChanged()
         }
+      }),
+      // Guardar um ficheiro de agente do projeto (T52): recarrega a lista
+      // e oferece reiniciar o servidor (ver `onAgentFileSaved`).
+      vscode.workspace.onDidSaveTextDocument((doc) => {
+        if (doc.uri.scheme === "file") void this.onAgentFileSaved(doc.uri)
       }),
     ]
     // Barra de estado inicial (T26): desligado, com o primeiro modelo da lista
@@ -1363,6 +1540,11 @@ export class ConversationController implements vscode.Disposable {
     }
   }
 
+  /** Lista de agentes configurados (T52): a fotografia actual, para o comando/hosts. */
+  get agentsListSnapshot(): UiAgentsList | undefined {
+    return this.agentsList
+  }
+
   /**
    * Comando `opencodeChat.buildGraph` / clique na pílula do grafo (T45):
    * sem grafo gera (extract + cluster-only) e reinicia o servidor; com
@@ -1583,6 +1765,13 @@ export class ConversationController implements vscode.Disposable {
         // Escolha no menu da pílula do esforço (T41): valida, guarda por
         // modelo e confirma com `effortChanged`.
         return this.setEffortFromWebview(msg.modelID, msg.variant)
+      case "setAgent":
+        // Escolha na pílula do agente (T52): valida contra os primários,
+        // guarda por conversa e confirma com `agentsChanged`/`agentChanged`.
+        return this.setAgentFromWebview(msg.agent)
+      case "createAgent":
+        // "Criar agente…" do bloco `/agents` (T52).
+        return this.createAgent()
       case "send":
         this.setActiveModel(msg.modelID)
         return this.send(msg.text, msg.modelID, msg.agent)
@@ -1707,6 +1896,16 @@ export class ConversationController implements vscode.Disposable {
       this.post(this.initMessage())
       // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
       this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+      // Agentes da pílula (T52): repõe a lista conhecida (ou lê-a já se a
+      // vista abriu durante a ligação, como o catálogo acima).
+      if (!this.agentsList) {
+        try {
+          await this.loadAgentsList()
+        } catch {
+          // sem lista: a pílula cai para build/plan
+        }
+      }
+      this.onAgentsLoaded()
       this.flushQueue()
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
@@ -1745,6 +1944,16 @@ export class ConversationController implements vscode.Disposable {
     this.post(this.initMessage())
     // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
     this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+    // Agentes da pílula (T52): a ligação acabou de nascer — lê a lista já
+    // (o `connect` também a pede para todas as conversas).
+    if (this.bridge && !this.agentsList) {
+      try {
+        await this.loadAgentsList()
+      } catch {
+        // sem lista: a pílula cai para build/plan
+      }
+    }
+    this.onAgentsLoaded()
     this.flushQueue()
     // Pílula do grafo (T45): fotografia do disco, também sem ligação ainda.
     void this.postGraph()
@@ -1951,7 +2160,11 @@ export class ConversationController implements vscode.Disposable {
       type: "init",
       models: list,
       defaultModelID: list[0].modelID,
-      defaultAgent: vscode.workspace.getConfiguration("opencodeChat").get<AgentName>("defaultAgent") ?? "build",
+      // Agente predefinido da definição (texto livre T52, aparado por
+      // `defaultAgentName`): a webview repõe o guardado válido dela e cai
+      // para este quando não há nenhum — o activo da conversa chega a
+      // seguir em `agentsChanged`.
+      defaultAgent: this.defaultAgentValue(),
       mode: this.permissionMode,
     }
   }
@@ -2973,6 +3186,10 @@ export class ConversationController implements vscode.Disposable {
   onBridgeLost(): void {
     this.setSessionID(undefined)
     this.busy = false
+    // A lista de agentes era da ligação antiga (T52): cai com ela; a nova
+    // leitura chega com a ligação seguinte (`postAgentsList` no `connect`).
+    this.agentsList = undefined
+    this.agentsPromise = undefined
     this.setServerActivity("off")
   }
 
@@ -3161,7 +3378,8 @@ export class ConversationController implements vscode.Disposable {
    * Muda o modo de permissão (seletor/`Shift+Tab` do webview, ou `/plan` e
    * `/build`): fica só em memória (cada arranque da extensão volta a `ask`),
    * confirma ao webview com `modeChanged` e mantém o agente em sincronia —
-   * `plan` põe o agente `plan`, sair de `plan` volta ao `build`. Entrar em
+   * `plan` põe o agente `plan`, sair de `plan` volta ao agente activo da
+   * conversa (T52; `build` quando nenhum foi escolhido). Entrar em
    * `acceptEdits` NÃO aprova os pedidos `edit` que já estão pendentes: essas
    * continuam à frente do utilizador para ele responder; a auto-aprovação só
    * vale para os pedidos que chegarem a partir daqui.
@@ -3174,7 +3392,7 @@ export class ConversationController implements vscode.Disposable {
     if (mode === "plan" && previous !== "plan") {
       this.post({ type: "agentChanged", agent: "plan" })
     } else if (previous === "plan" && mode !== "plan") {
-      this.post({ type: "agentChanged", agent: "build" })
+      this.post({ type: "agentChanged", agent: this.activeAgent() })
     }
   }
 
@@ -3194,12 +3412,16 @@ export class ConversationController implements vscode.Disposable {
       // em fila (T18), leva a variante captada aqui, não a do modelo activo
       // quando ela for entregue.
       const sendVariant = this.variantForModel(modelID)
+      // Agente efectivo (T52): o do input quando é um primário conhecido;
+      // um nome antigo guardado na vista (agente apagado depois) cai para
+      // o activo da conversa, e o modo `plan` continua a mandar.
+      const effectiveAgent = this.effectiveAgentForSend(agent)
       const entry: QueuedSend = {
         id: randomUUID(),
         sessionID: sid,
         text,
         modelID,
-        agent,
+        agent: effectiveAgent,
         ...(sendVariant ? { variant: sendVariant } : {}),
         chips: items.map((i) => i.chip),
         parts,
@@ -3421,9 +3643,15 @@ export class ConversationController implements vscode.Disposable {
         this.setPermissionMode("plan")
         return
       case "build":
-        // Sair do modo plan volta ao modo `ask`; fora dele, `/build` só troca o agente.
+        // Sair do modo plan volta ao modo `ask`; fora dele, `/build` escolhe
+        // o agente `build` (guarda-o por conversa, T52) — sair do Plan já
+        // repõe o agente activo guardado.
         if (this.permissionMode === "plan") this.setPermissionMode("ask")
-        else this.post({ type: "agentChanged", agent: "build" })
+        else {
+          this.persistAgent("build")
+          this.post({ type: "agentChanged", agent: "build" })
+          this.postAgentsList()
+        }
         return
       case "model":
         return this.pickModel(parsed.args)
@@ -3431,6 +3659,9 @@ export class ConversationController implements vscode.Disposable {
         // `/tools` (T39): local, como `/model` — lista as ferramentas do
         // modelo activo no chat e nunca é enviado ao servidor como prompt.
         return this.showTools(modelID, agent)
+      case "agents":
+        // `/agents` (T52): local — bloco com todos os agentes configurados.
+        return this.showAgentsListBlock(modelID, agent)
       case "skills":
         // `/skills`: local, como `/tools` — lista as skills carregadas no chat.
         return this.showSkills()
@@ -3547,8 +3778,10 @@ export class ConversationController implements vscode.Disposable {
       const chosen =
         typeof modelID === "string" && modelID.trim() ? modelID : this.activeModelID
       const parsed = this.parseModel(chosen?.trim() || this.modelOptions()[0].modelID)
+      // T52: o agente efectivo é o escolhido (qualquer primário), com o modo
+      // `plan` a contar sempre como agente `plan` — como no envio.
       const effectiveAgent: AgentName =
-        agent === "plan" || this.permissionMode === "plan" ? "plan" : "build"
+        this.permissionMode === "plan" ? "plan" : this.effectiveAgentForSend(agent)
       const list = await bridge.listTools(
         parsed.providerID,
         parsed.modelID,
@@ -3567,6 +3800,101 @@ export class ConversationController implements vscode.Disposable {
    * carregou (projeto, globais e incorporadas). Só leitura e local, como o
    * `/tools`: funciona com o agente ocupado e não envia nada ao modelo.
    */
+  /**
+   * `/agents` (T52): lista, num bloco colapsável no chat, todos os agentes
+   * que o servidor tem configurados (`app.agents`), com nome, modo, modelo
+   * próprio, descrição e resumo de permissões, mais a acção "Criar
+   * agente…". Só leitura e local, como o `/tools`: funciona com o agente
+   * ocupado e não envia nada ao modelo. A pílula repõe-se com a mesma
+   * lista (`agentsChanged`) para o agente activo ficar em sincronia.
+   */
+  private async showAgentsListBlock(_modelID: string, _agent: AgentName): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      const list = await this.loadAgentsList()
+      if (this.bridge !== bridge) return
+      this.post({ type: "agentsList", list })
+      this.onAgentsLoaded()
+    } catch (err) {
+      this.reportError(err, "listar agentes falhou")
+    }
+  }
+
+  /**
+   * "Criar agente…" (T52, acção do bloco `/agents`): pede o nome num
+   * InputBox e abre (cria se faltar) `.opencode/agent/<nome>.md` com o
+   * modelo de frontmatter (`agentFileTemplate` em `core/agents.ts`), com o
+   * modelo activo no `model` quando o tem. Ao guardar um ficheiro de
+   * agente do projeto, oferece reiniciar o servidor (o servidor só apanha
+   * ficheiros novos no arranque) e recarrega a lista de agentes.
+   */
+  private async createAgent(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) {
+      this.post({ type: "error", message: "Abre uma pasta primeiro para criar um agente." })
+      return
+    }
+    const name = await vscode.window.showInputBox({
+      prompt: "Nome do agente",
+      placeHolder: "ex.: revisor",
+      validateInput: (value) => {
+        if (value.trim() === "") return "Escreve um nome para o agente."
+        return cleanAgentFileName(value) ? undefined : "O nome não pode ter barras nem quebras de linha."
+      },
+    })
+    const clean = cleanAgentFileName(name ?? "")
+    if (!clean) return
+    const uri = vscode.Uri.joinPath(folder.uri, ".opencode", "agent", `${clean}.md`)
+    try {
+      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(folder.uri, ".opencode", "agent"))
+    } catch {
+      // a pasta pode já existir
+    }
+    let exists = true
+    try {
+      await vscode.workspace.fs.stat(uri)
+    } catch {
+      exists = false
+    }
+    if (!exists) {
+      const modelID = this.activeModelID ?? this.modelOptions()[0].modelID
+      await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(agentFileTemplate(clean, modelID)))
+    }
+    const doc = await vscode.workspace.openTextDocument(uri)
+    await vscode.window.showTextDocument(doc, { preview: false })
+    this.output.appendLine(`[chat] ficheiro de agente aberto: ${uri.fsPath}`)
+  }
+
+  /**
+   * Um documento `.opencode/agent/*.md` foi guardado (T52): o servidor só
+   * apanha ficheiros novos no arranque, por isso oferece reiniciar — e
+   * recarrega a lista para a pílula quando a ligação já os conhece.
+   */
+  async onAgentFileSaved(uri: vscode.Uri): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) return
+    const rel = uri.fsPath.slice(folder.uri.fsPath.length).replace(/\\/g, "/").toLowerCase()
+    if (!rel.includes("/.opencode/agent/") || !rel.endsWith(".md")) {
+      return
+    }
+    this.agentsList = undefined
+    this.agentsPromise = undefined
+    void this.postAgentsList()
+    const pick = await vscode.window.showInformationMessage(
+      "Agente guardado. Reiniciar o servidor para o novo agente aparecer?",
+      "Reiniciar servidor",
+      "Agora não",
+    )
+    if (pick === "Reiniciar servidor") {
+      await this.runtime.restart()
+    }
+  }
+
   private async showSkills(): Promise<void> {
     try {
       await this.ensureConnected()
@@ -3959,7 +4287,7 @@ export class ConversationController implements vscode.Disposable {
         await bridge.runCommand(sid, {
           command: found.name,
           arguments: args,
-          agent,
+          agent: this.effectiveAgentForSend(agent),
           model: `${parsed.providerID}/${parsed.modelID}`,
           ...(commandVariant ? { variant: commandVariant } : {}),
         })
@@ -5570,7 +5898,11 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       // já no arranque, para o primeiro `init` trazer a lista real.
       await this.loadProviderCatalog()
       if (gen !== this.generation || this.bridge !== created || this.disposed) return
-      for (const c of this.controllers.values()) void c.postSlashCommands()
+      for (const c of this.controllers.values()) {
+        void c.postSlashCommands()
+        // Agentes da pílula (T52): a mesma leitura por ligação, em fundo.
+        void c.postAgentsList()
+      }
       await this.assignInitialSession(forController)
     } catch (err) {
       if (gen !== this.generation) {

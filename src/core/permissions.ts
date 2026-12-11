@@ -157,5 +157,7 @@ export function agentAfterModeChange(
 ): AgentName {
   if (nextMode === "plan") return "plan"
   if (previousMode === "plan") return "build"
-  return currentAgent === "plan" ? "plan" : "build"
+  // Qualquer agente primário escolhido na pílula (T52) mantém-se: entrar ou
+  // sair de `acceptEdits` não volta ao `build` por omissão.
+  return typeof currentAgent === "string" && currentAgent.trim() !== "" ? currentAgent : "build"
 }

@@ -292,12 +292,8 @@
         },
         "opencodeChat.defaultAgent": {
           "type": "string",
-          "enum": [
-            "build",
-            "plan"
-          ],
           "default": "build",
-          "description": "Agente predefinido: build (edita) ou plan (só planeia)."
+          "description": "Agente predefinido (texto livre): build (edita) ou plan (só planeia) são os incorporados; qualquer agente primário definido no servidor (ex.: um ficheiro em .opencode/agent/*.md) também serve. A escolha na pílula do agente guarda-se por conversa e sobrepõe-se a esta."
         },
         "opencodeChat.commitModel": {
           "type": "string",

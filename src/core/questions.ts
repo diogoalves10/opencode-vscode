@@ -33,11 +33,21 @@ function plainRecord(value: unknown): Record<string, unknown> | undefined {
  * `agent.<subagente>.permission.question = "deny"` para cada subagente de
  * `NO_QUESTION_SUBAGENTS`, mantendo o resto da config de cada agente. Uma
  * `permission` em texto (`"allow"`) vira `{"*": "allow", question: "deny"}`.
+ *
+ * Desde o T52, `extraSubagents` tem também os nomes dos agentes do projeto
+ * definidos como `mode: subagent` nos ficheiros `.opencode/agent/*.md`
+ * (lidos do disco no arranque do servidor, parseados por
+ * `projectSubagentAgentNames` em `core/agents.ts`): qualquer subagente,
+ * incorporado ou personalizado, fica sem a tool `question`.
  */
-export function withSubagentQuestionDeny(existing: Record<string, unknown> | undefined): Record<string, unknown> {
+export function withSubagentQuestionDeny(
+  existing: Record<string, unknown> | undefined,
+  extraSubagents?: readonly string[],
+): Record<string, unknown> {
   const base: Record<string, unknown> = existing ? { ...existing } : {}
   const agents: Record<string, unknown> = { ...(plainRecord(base.agent) ?? {}) }
-  for (const name of NO_QUESTION_SUBAGENTS) {
+  const names = [...NO_QUESTION_SUBAGENTS, ...(extraSubagents ?? [])]
+  for (const name of names) {
     const agent: Record<string, unknown> = { ...(plainRecord(agents[name]) ?? {}) }
     const current = agent.permission
     const permission: Record<string, unknown> =
