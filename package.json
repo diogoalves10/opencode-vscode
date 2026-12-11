@@ -111,6 +111,26 @@
         "command": "opencodeChat.moveConversationToEditor",
         "title": "OpenCode: Mover conversa para um separador",
         "icon": "$(open-preview)"
+      },
+      {
+        "command": "opencodeChat.previousPrompt",
+        "title": "OpenCode: Mensagem anterior",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "opencodeChat.nextPrompt",
+        "title": "OpenCode: Mensagem seguinte",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "opencodeChat.previousCodeBlock",
+        "title": "OpenCode: Bloco de código anterior",
+        "icon": "$(code)"
+      },
+      {
+        "command": "opencodeChat.nextCodeBlock",
+        "title": "OpenCode: Bloco de código seguinte",
+        "icon": "$(code)"
       }
     ],
     "menus": {
@@ -179,6 +199,26 @@
         "command": "opencodeChat.inlineChat",
         "key": "ctrl+i",
         "when": "editorTextFocus && !inlineChatVisible"
+      },
+      {
+        "command": "opencodeChat.previousPrompt",
+        "key": "ctrl+alt+up",
+        "when": "webviewFocus"
+      },
+      {
+        "command": "opencodeChat.nextPrompt",
+        "key": "ctrl+alt+down",
+        "when": "webviewFocus"
+      },
+      {
+        "command": "opencodeChat.previousCodeBlock",
+        "key": "ctrl+alt+shift+up",
+        "when": "webviewFocus"
+      },
+      {
+        "command": "opencodeChat.nextCodeBlock",
+        "key": "ctrl+alt+shift+down",
+        "when": "webviewFocus"
       }
     ],
     "configuration": {

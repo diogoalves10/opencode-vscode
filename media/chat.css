@@ -85,6 +85,39 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
   border-radius: 4px; padding: 6px 8px; white-space: pre-wrap;
 }
 
+/* procura na conversa (T49) */
+.find-bar {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  padding: 6px 8px; border-top: 1px solid var(--vscode-panel-border);
+  background: var(--vscode-editor-background);
+}
+.find-input {
+  flex: 1 1 140px; min-width: 0;
+  background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 2px; padding: 3px 6px;
+}
+.find-counter { flex: none; color: var(--vscode-descriptionForeground); font-size: 0.85em; font-variant-numeric: tabular-nums; }
+.find-hint { flex: 1 1 100%; color: var(--vscode-inputValidation-warning-foreground, var(--vscode-foreground)); font-size: 0.85em; }
+.find-toggle, .find-nav {
+  flex: none; background: transparent; color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-panel-border); border-radius: 2px;
+  padding: 2px 6px; cursor: pointer; font-size: 0.9em;
+}
+.find-toggle[aria-pressed="true"], .find-toggle.on {
+  background: var(--vscode-badge-background, var(--vscode-toolbar-hoverBackground));
+}
+.find-toggle:disabled, .find-nav:disabled { opacity: 0.5; cursor: default; }
+mark.find-hit {
+  background: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 200, 38, 0.35));
+  color: inherit; border-radius: 2px; padding: 0 1px;
+}
+mark.find-hit.current {
+  background: var(--vscode-editor-findMatchBackground, rgba(234, 200, 38, 0.7));
+  outline: 1px solid var(--vscode-focusBorder);
+}
+.find-flash { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+
 /* markdown */
 .part.text p { margin: 0 0 6px; }
 .part.text h3, .part.text h4, .part.text h5 { margin: 8px 0 4px; font-size: 1.05em; }

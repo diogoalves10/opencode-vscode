@@ -700,4 +700,15 @@ export type ToWebview =
    * gerar/actualizar; com `building: true` a pílula mostra "A gerar…".
    */
   | { type: "graphChanged"; graph: UiGraphState; building?: boolean }
+  /**
+   * Pedido de navegação do transcript emitido pelos comandos/keybindings
+   * da extensão (T49), já resolvido para a conversa visível pela
+   * `ChatRuntime`: `find` abre a barra de procura da webview, `findNext`/
+   * `findPrevious` avançam/recuam nos matches, e `promptPrevious`/
+   * `promptNext`/`codePrevious`/`codeNext` saltam entre mensagens do
+   * utilizador e blocos de código. O matching/highlighting vive todo no
+   * webview (`media/chat.js`, cópia de `src/core/find.ts`); aqui só viaja o
+   * comando. Nunca é um `FromWebview`: a webview não manda isto à extensão.
+   */
+  | { type: "navigate"; action: "find" | "findNext" | "findPrevious" | "promptPrevious" | "promptNext" | "codePrevious" | "codeNext" }
   | { type: "error"; message: string }

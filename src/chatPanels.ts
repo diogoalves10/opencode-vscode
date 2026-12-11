@@ -213,11 +213,20 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
       focus: () => panel.reveal(panel.viewColumn, false),
       isVisible: () => panel.visible,
       openSessionInEditor: (sessionID, title) => this.openSessionInEditor(sessionID, title),
+      onFocused: () => this.runtime.noteFocusedController(id),
     })
     this.panels.set(id, { panel, controller })
     panel.title = panelTitle(controller.sessionTitle, state.sessionID)
     panel.webview.html = controller.renderHtml(panel.webview, mediaRoot)
     controller.attachWebview(panel.webview)
+    panel.onDidChangeViewState(() => {
+      if (panel.active) controller.noteFocused()
+    })
+    // Foco dentro da webview do separador (T49): o utilizador a escrever/
+    // a procurar aqui é quem manda na navegação, não o separador ao lado.
+    panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
+      if (msg && msg.type === "ready") controller.noteFocused()
+    })
     panel.onDidDispose(() => {
       this.panels.delete(id)
       controller.dispose()

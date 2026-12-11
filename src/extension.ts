@@ -121,6 +121,21 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.moveConversationToEditor", () =>
       panels.moveSidebarConversationToEditor(),
     ),
+    // Navegação no transcript (T49): prompts e blocos de código, com volta
+    // ao início/fim. A conversa certa é a visível/focada (runtime), e o
+    // salto/highlight acontece no webview (`navigate` no protocolo).
+    vscode.commands.registerCommand("opencodeChat.previousPrompt", () =>
+      runtime.navigateVisible("promptPrevious"),
+    ),
+    vscode.commands.registerCommand("opencodeChat.nextPrompt", () =>
+      runtime.navigateVisible("promptNext"),
+    ),
+    vscode.commands.registerCommand("opencodeChat.previousCodeBlock", () =>
+      runtime.navigateVisible("codePrevious"),
+    ),
+    vscode.commands.registerCommand("opencodeChat.nextCodeBlock", () =>
+      runtime.navigateVisible("codeNext"),
+    ),
     vscode.commands.registerCommand("opencodeChat.generateCommitMessage", () =>
       generateCommitMessageCommand(provider),
     ),

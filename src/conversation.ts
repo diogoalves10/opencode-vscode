@@ -154,7 +154,18 @@ export interface ConversationOptions {
    * é isto que decide o aviso de uma pergunta do agente.
    */
   isVisible?: () => boolean
+  /**
+   * O anfitrião ganhou foco (T49): a runtime regista esta conversa como a
+   * visível, para os comandos de navegação do transcript (find/prompt/
+   * code-block) irem para o sítio certo com vários separadores abertos.
+   */
+  onFocused?: () => void
 }
+
+/**
+ * Opções de um controlador novo, dadas pelo anfitrião (sidebar ou separador).
+ * (Ver a interface `ConversationOptions` abaixo.)
+ */
 
 /**
  * Chave em `workspaceState` do mapa de esforços guardados por modelo
@@ -235,6 +246,8 @@ export class ConversationController implements vscode.Disposable {
   private readonly hostVisible: ConversationOptions["isVisible"]
   /** Abre uma sessão já ramificada num separador (T47), dado pelo anfitrião. */
   private readonly openSessionInEditorHost: ConversationOptions["openSessionInEditor"]
+  /** Anfitrião ganhou foco (T49): a runtime regista a conversa visível. */
+  private readonly hostFocused: ConversationOptions["onFocused"]
   /**
    * Sessão a retomar quando a ligação (re)nasce: a inicial de um separador
    * restaurado/movido e, depois, a última sessão deste controlador — é o
@@ -473,6 +486,7 @@ export class ConversationController implements vscode.Disposable {
     this.focusHost = options.focus
     this.hostVisible = options.isVisible
     this.openSessionInEditorHost = options.openSessionInEditor
+    this.hostFocused = options.onFocused
     this.desiredSessionID = options.initialSessionID
     this.context = runtime.context
     this.output = runtime.output
@@ -510,6 +524,12 @@ export class ConversationController implements vscode.Disposable {
   /** Foca o anfitrião desta conversa (a sidebar ou o separador dela). */
   async focusConversation(): Promise<void> {
     await this.focusHost?.()
+    this.hostFocused?.()
+  }
+
+  /** Regista que o anfitrião desta conversa ganhou foco (T49). */
+  noteFocused(): void {
+    this.hostFocused?.()
   }
 
   /**
@@ -538,6 +558,17 @@ export class ConversationController implements vscode.Disposable {
   /** Posta no webview desta conversa a partir de fora (anúncios da runtime). */
   sendToWebview(msg: ToWebview): void {
     this.post(msg)
+  }
+
+  /**
+   * Navegação no transcript (T49): encaminha o pedido de um comando/keybinding
+   * da extensão para o webview desta conversa, que resolve matches, destaque
+   * e saltos localmente (`media/chat.js`). Conversa desligada ou sem vista
+   * não posta nada — o `post` guarda em fila até à vista ficar pronta.
+   */
+  navigate(action: Extract<ToWebview, { type: "navigate" }>["action"]): void {
+    if (this.disposed) return
+    this.post({ type: "navigate", action })
   }
 
   /** Ids mostrados ao webview desta conversa, por ordem (só testes T42). */
@@ -4812,6 +4843,46 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   /** Uma conversa mudou actividade/modelo: só a principal pinta a barra. */
   emitStatusBarFor(controller: ConversationController): void {
     if (controller === this.primaryController()) this.refreshStatusBar()
+  }
+
+  /**
+   * Última conversa focada (T49): os anfitriões avisam ao ganhar foco
+   * (`WebviewPanel.active`/`onDidChangeViewState`, `WebviewView.visible`)
+   * para a navegação do transcript saber onde está o utilizador sem
+   * duplicar a conversa da sidebar em vários `primaryController()`s.
+   */
+  private lastFocusedControllerID: string | undefined
+
+  /** Marca uma conversa como a que o utilizador focou por último (T49). */
+  noteFocusedController(id: string): void {
+    if (this.controllers.has(id)) this.lastFocusedControllerID = id
+  }
+
+  /** É esta conversa a última focada? (T49, para o painel dizer se está active) */
+  isLastFocused(id: string): boolean {
+    return this.lastFocusedControllerID === id
+  }
+
+  /**
+   * Conversa visível (T49): a que o utilizador está a ver agora — a última
+   * focada quando ainda existe e não está desligada; sem registo, a
+   * principal (sidebar). É para ela que vão os comandos de navegação do
+   * transcript, para nunca saltar no sítio errado com vários separadores.
+   */
+  activeController(): ConversationController | undefined {
+    const last = this.lastFocusedControllerID
+      ? this.controllers.get(this.lastFocusedControllerID)
+      : undefined
+    return last && !last.isDisposed ? last : this.primaryController()
+  }
+
+  /**
+   * Encaminha um pedido de navegação (T49) à conversa visível: abre a barra
+   * de procura, salta para o match anterior/seguinte ou entre prompts e
+   * blocos de código. Sem conversa, não faz nada.
+   */
+  navigateVisible(action: Extract<ToWebview, { type: "navigate" }>["action"]): void {
+    this.activeController()?.navigate(action)
   }
 
   /** Uma conversa trocou de sessão/título: avisa o anfitrião (título do painel). */

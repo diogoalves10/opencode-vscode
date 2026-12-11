@@ -40,11 +40,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       isVisible: () => this.view?.visible ?? false,
       openSessionInEditor: (sessionID, title) =>
         this.runtime.openSessionInEditor?.(sessionID, title) ?? Promise.resolve(),
+      onFocused: () => runtime.noteFocusedController("sidebar"),
     })
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view
+    view.onDidChangeVisibility(() => {
+      if (view.visible) this.controller.noteFocused()
+    })
     view.onDidDispose(() => {
       if (this.view === view) this.view = undefined
     })

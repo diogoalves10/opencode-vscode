@@ -117,6 +117,11 @@
     // composer vazio entra no modo (chip "Shell", input mono); Backspace
     // com o input vazio ou Esc saem. Não entra no estado guardado.
     shellMode: false,
+    // Procura na conversa (T49): barra acima do input, opções dos botões e
+    // estado vivo dos matches. Não entra no estado guardado da vista — a
+    // barra reabre fechada a cada sessão da vista; os destaques vivem só
+    // nos nós de texto do transcript e somem ao fechar/re-renderizar.
+    find: { open: false, query: "", caseSensitive: false, wholeWord: false, regex: false, current: -1, marks: [] },
     dirty: new Set(),
     raf: 0,
   }
@@ -1094,6 +1099,93 @@
     container.innerHTML = out.join("") // conteúdo já escapado
   }
 
+  // ---------- procura na conversa (T49) ----------
+  // Cópia reduzida de `src/core/find.ts` (o webview é JS puro sem imports):
+  // `findMatchesJs` devolve intervalos `[start, end)` por texto; o resto
+  // (varrer os nós de texto do transcript, partir nós com `<mark>`,
+  // expandir colapsados, saltar entre prompts/blocos) vive aqui por cima.
+  // Manter as duas cópias consistentes, como as outras duplas do núcleo.
+  function findWordChar(ch) {
+    return /[\p{L}\p{N}_]/u.test(ch)
+  }
+  function findIsWholeWord(text, start, end) {
+    if (start > 0 && findWordChar(text[start - 1])) return false
+    if (end < text.length && findWordChar(text[end])) return false
+    return true
+  }
+  function findMatchesJs(texts, query, opts) {
+    const o = opts || {}
+    const caseSensitive = o.caseSensitive === true
+    const wholeWord = o.wholeWord === true
+    const regex = o.regex === true
+    if (typeof query !== "string") return { matches: [] }
+    if (!regex && query.trim() === "") return { matches: [] }
+    if (regex && query === "") return { matches: [] }
+    const matches = []
+    if (regex) {
+      let re
+      try {
+        re = new RegExp(query, caseSensitive ? "g" : "gi")
+      } catch (e) {
+        return { matches: [], hint: "Expressão regular inválida." }
+      }
+      texts.forEach((raw, index) => {
+        if (typeof raw !== "string" || raw === "") return
+        re.lastIndex = 0
+        let m
+        while ((m = re.exec(raw)) !== null) {
+          const start = m.index
+          const end = start + m[0].length
+          if (end > start && (!wholeWord || findIsWholeWord(raw, start, end))) {
+            matches.push({ index, start, end })
+          }
+          if (m[0].length === 0) re.lastIndex++
+        }
+      })
+      return { matches }
+    }
+    const needle = caseSensitive ? query : query.toLowerCase()
+    texts.forEach((raw, index) => {
+      if (typeof raw !== "string" || raw === "") return
+      const hay = caseSensitive ? raw : raw.toLowerCase()
+      let from = 0
+      while (from < hay.length) {
+        const at = hay.indexOf(needle, from)
+        if (at < 0) break
+        if (!wholeWord || findIsWholeWord(raw, at, at + needle.length)) {
+          matches.push({ index, start: at, end: at + needle.length })
+        }
+        from = at + needle.length
+      }
+    })
+    return { matches }
+  }
+  function findNextIndexJs(current, total) {
+    if (!Number.isFinite(total) || total <= 0) return -1
+    const cur = Number.isFinite(current) ? Math.floor(current) : -1
+    return cur < 0 ? 0 : (cur + 1) % total
+  }
+  function findPrevIndexJs(current, total) {
+    if (!Number.isFinite(total) || total <= 0) return -1
+    const cur = Number.isFinite(current) ? Math.floor(current) : -1
+    return cur <= 0 ? total - 1 : cur - 1
+  }
+  function findCounterJs(current, total) {
+    const t = Number.isFinite(total) && total > 0 ? Math.floor(total) : 0
+    if (t === 0) return "0 de 0"
+    const c = Number.isFinite(current) ? Math.floor(current) + 1 : 1
+    return Math.min(Math.max(c, 1), t) + " de " + t
+  }
+  // Saltos entre prompts/blocos (T49): mesma regra de `stepPromptIndex` /
+  // `stepCodeBlockIndex` em src/core/find.ts (volta ao início/fim).
+  function stepAnchorJs(current, total, dir) {
+    if (!Number.isFinite(total) || total <= 0) return -1
+    const t = Math.floor(total)
+    const cur = Number.isFinite(current) ? Math.floor(current) : -1
+    if (dir > 0) return cur < 0 ? 0 : (cur + 1) % t
+    return cur <= 0 ? t - 1 : cur - 1
+  }
+
   // ---------- DOM base ----------
   const app = document.getElementById("app")
   app.textContent = ""
@@ -1139,6 +1231,85 @@
 
   const list = h("div", "messages")
   list.setAttribute("role", "log")
+  list.setAttribute("aria-label", "Conversa")
+  // Barra de procura na conversa (T49), por cima do input: pesquisa, contador
+  // "3 de 12", toggles de caixa/palavra inteira/regex e anterior/seguinte.
+  // Tudo texto via textContent; os destaques são <mark> construídos por DOM.
+  const findWrap = h("div", "find-bar hidden")
+  const findInput = h("input", "find-input")
+  findInput.type = "search"
+  findInput.placeholder = "Procurar na conversa…"
+  findInput.title = "Procurar na conversa (Ctrl+F)"
+  findInput.setAttribute("aria-label", "Procurar na conversa")
+  const findCounter = h("span", "find-counter", "0 de 0")
+  findCounter.setAttribute("aria-live", "polite")
+  const findHint = h("span", "find-hint hidden")
+  const findCaseBtn = h("button", "find-toggle", "Aa")
+  findCaseBtn.type = "button"
+  findCaseBtn.title = "Sensível a maiúsculas/minúsculas"
+  findCaseBtn.setAttribute("aria-label", "Sensível a maiúsculas/minúsculas")
+  findCaseBtn.setAttribute("aria-pressed", "false")
+  const findWordBtn = h("button", "find-toggle", "ab")
+  findWordBtn.type = "button"
+  findWordBtn.title = "Palavra inteira"
+  findWordBtn.setAttribute("aria-label", "Palavra inteira")
+  findWordBtn.setAttribute("aria-pressed", "false")
+  const findRegexBtn = h("button", "find-toggle", ".*")
+  findRegexBtn.type = "button"
+  findRegexBtn.title = "Expressão regular"
+  findRegexBtn.setAttribute("aria-label", "Expressão regular")
+  findRegexBtn.setAttribute("aria-pressed", "false")
+  const findPrevBtn = h("button", "find-nav", "↑")
+  findPrevBtn.type = "button"
+  findPrevBtn.title = "Correspondência anterior (Shift+Enter)"
+  findPrevBtn.setAttribute("aria-label", "Correspondência anterior")
+  const findNextBtn = h("button", "find-nav", "↓")
+  findNextBtn.type = "button"
+  findNextBtn.title = "Correspondência seguinte (Enter)"
+  findNextBtn.setAttribute("aria-label", "Correspondência seguinte")
+  const findCloseBtn = h("button", "find-nav", "×")
+  findCloseBtn.type = "button"
+  findCloseBtn.title = "Fechar (Esc)"
+  findCloseBtn.setAttribute("aria-label", "Fechar procura")
+  findPrevBtn.addEventListener("click", () => findGo(-1))
+  findNextBtn.addEventListener("click", () => findGo(1))
+  findCloseBtn.addEventListener("click", () => closeFind())
+  findCaseBtn.addEventListener("click", () => {
+    S.find.caseSensitive = !S.find.caseSensitive
+    findCaseBtn.setAttribute("aria-pressed", String(S.find.caseSensitive))
+    findCaseBtn.classList.toggle("on", S.find.caseSensitive)
+    runFind()
+  })
+  findWordBtn.addEventListener("click", () => {
+    S.find.wholeWord = !S.find.wholeWord
+    findWordBtn.setAttribute("aria-pressed", String(S.find.wholeWord))
+    findWordBtn.classList.toggle("on", S.find.wholeWord)
+    runFind()
+  })
+  findRegexBtn.addEventListener("click", () => {
+    S.find.regex = !S.find.regex
+    findRegexBtn.setAttribute("aria-pressed", String(S.find.regex))
+    findRegexBtn.classList.toggle("on", S.find.regex)
+    runFind()
+  })
+  findInput.addEventListener("input", () => {
+    S.find.query = findInput.value
+    runFind()
+  })
+  findInput.addEventListener("keydown", (e) => {
+    if (e.isComposing) return
+    if (e.key === "Enter") {
+      e.preventDefault()
+      findGo(e.shiftKey ? -1 : 1)
+    } else if (e.key === "F3") {
+      e.preventDefault()
+      findGo(e.shiftKey ? -1 : 1)
+    } else if (e.key === "Escape") {
+      e.preventDefault()
+      closeFind()
+    }
+  })
+  findWrap.append(findInput, findCounter, findHint, findCaseBtn, findWordBtn, findRegexBtn, findPrevBtn, findNextBtn, findCloseBtn)
   // Barra do checkpoint revertido (T17): aparece depois de um revert/undo e
   // o "Refazer" pede `redoRevert` (a extensão confirma antes do unrevert).
   const redoWrap = h("div", "redo-bar hidden")
@@ -1285,7 +1456,7 @@
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
   composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, modeWrap, sendBtn)
   footer.append(shellChip, input, agentsPop, composerBar)
-  app.append(header, usageWrap, list, redoWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function setAgent(a) {
@@ -2261,6 +2432,344 @@
     if (stick) scrollEnd()
   }
 
+  // ---------- procura na conversa: motor (T49) ----------
+  // Varre os nós de texto do transcript (`list`), encontra os intervalos
+  // com `findMatchesJs` e parte cada nó com `<mark>` por APIs do DOM
+  // (nunca `innerHTML`). Um match dentro de um detalhe recolhido expande-o:
+  // `<details>` de reasoning abre, uma tool recolhida expande-se pelo seu
+  // clique no botão da linha, e um bloco /tools|skills|diff com linhas
+  // ocultas mostra-as. Limpar desfaz todos os `<mark>` e junta os textos.
+  function findRoot() {
+    return list
+  }
+  function findIsInFindBar(node) {
+    let el = node && node.nodeType === 1 ? node : node && node.parentElement
+    while (el && el !== document.body) {
+      if (el === findWrap) return true
+      el = el.parentElement
+    }
+    return false
+  }
+  function findTextNodes(root) {
+    const out = []
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue) return NodeFilter.FILTER_REJECT
+        if (node.parentElement && node.parentElement.closest && node.parentElement.closest("mark.find-hit")) return NodeFilter.FILTER_REJECT
+        if (findIsInFindBar(node)) return NodeFilter.FILTER_REJECT
+        return NodeFilter.FILTER_ACCEPT
+      },
+    })
+    let n
+    while ((n = walker.nextNode())) out.push(n)
+    return out
+  }
+  function findExpandAncestors(el) {
+    if (!el || el === document.body) return
+    let cur = el.parentElement
+    while (cur && cur !== document.body) {
+      if (cur.tagName === "DETAILS" && !cur.open) {
+        cur.open = true
+      }
+      if (cur.classList && cur.classList.contains("part") && cur.classList.contains("tool")) {
+        const entry = partEntryForEl(cur)
+        if (entry && !S.toolExpanded.has(entry.part.id)) {
+          S.toolExpanded.add(entry.part.id)
+          renderPart(entry)
+          relayoutReadingGroups(entry.part.messageID)
+        }
+      }
+      if (cur.classList && cur.classList.contains("hidden")) {
+        // Linhas ocultas de blocos colapsáveis (/tools, /skills, diffs):
+        // mostrar o corpo basta — o botão correspondente já anuncia aberto
+        // no próximo render; aqui limpa-se só o `hidden` deste nó.
+        cur.classList.remove("hidden")
+        const head = cur.parentElement && cur.parentElement.querySelector
+          ? cur.parentElement.querySelector("button[aria-expanded]")
+          : null
+        if (head) head.setAttribute("aria-expanded", "true")
+      }
+      if (cur.classList && cur.classList.contains("inline-diff")) {
+        for (const b of cur.querySelectorAll(".inline-diff-more")) b.classList.add("hidden")
+      }
+      cur = cur.parentElement
+    }
+  }
+  function partEntryForEl(el) {
+    for (const e of S.parts.values()) {
+      if (e && e.el === el) return e
+    }
+    return null
+  }
+  function findWrapNode(textNode, start, end) {
+    const text = textNode.nodeValue
+    const before = text.slice(0, start)
+    const hit = text.slice(start, end)
+    const after = text.slice(end)
+    const parent = textNode.parentNode
+    const mark = document.createElement("mark")
+    mark.className = "find-hit"
+    mark.textContent = hit
+    if (before) parent.insertBefore(document.createTextNode(before), textNode)
+    parent.insertBefore(mark, textNode)
+    if (after) parent.insertBefore(document.createTextNode(after), textNode)
+    parent.removeChild(textNode)
+    return mark
+  }
+  function clearFindHighlights() {
+    const f = S.find
+    f.marks = []
+    f.current = -1
+    const root = findRoot()
+    if (!root) return
+    const marks = [...root.querySelectorAll("mark.find-hit")]
+    for (const m of marks) {
+      const parent = m.parentNode
+      if (!parent) continue
+      parent.replaceChild(document.createTextNode(m.textContent || ""), m)
+      parent.normalize()
+    }
+  }
+  function findUpdateCounter() {
+    const total = S.find.marks.length
+    findCounter.textContent = findCounterJs(S.find.current, total)
+    findPrevBtn.disabled = total === 0
+    findNextBtn.disabled = total === 0
+  }
+  function findSetHint(text) {
+    if (text) {
+      findHint.textContent = text
+      findHint.classList.remove("hidden")
+    } else {
+      findHint.textContent = ""
+      findHint.classList.add("hidden")
+    }
+  }
+  function findActivate(index, focusInput) {
+    const f = S.find
+    const marks = f.marks
+    for (let i = 0; i < marks.length; i++) marks[i].classList.toggle("current", i === index)
+    f.current = index
+    findUpdateCounter()
+    const mark = marks[index]
+    if (mark) {
+      mark.scrollIntoView({ block: "center" })
+      if (focusInput) findInput.focus()
+    }
+  }
+  function findGo(dir) {
+    const total = S.find.marks.length
+    if (total === 0) {
+      runFind()
+      return
+    }
+    const idx = dir > 0 ? findNextIndexJs(S.find.current, total) : findPrevIndexJs(S.find.current, total)
+    findActivate(idx, false)
+    findInput.focus()
+  }
+  function runFind() {
+    const f = S.find
+    clearFindHighlights()
+    findSetHint(null)
+    if (!findWrap.classList.contains("hidden") === false) return
+    const root = findRoot()
+    if (!root) return
+    const nodes = findTextNodes(root)
+    const texts = nodes.map((n) => n.nodeValue || "")
+    const res = findMatchesJs(texts, f.query, {
+      caseSensitive: f.caseSensitive,
+      wholeWord: f.wholeWord,
+      regex: f.regex,
+    })
+    if (res.hint) findSetHint(res.hint)
+    if (!res.matches.length) {
+      findUpdateCounter()
+      return
+    }
+    // De trás para a frente: partir um nó não invalida os intervalos dos
+    // nós anteriores nem os offsets dos anteriores no mesmo nó.
+    const marks = []
+    const byIndex = res.matches.slice().sort((a, b) => b.index - a.index || b.start - a.start)
+    for (const m of byIndex) {
+      const node = nodes[m.index]
+      if (!node || !node.parentNode) continue
+      const mark = findWrapNode(node, m.start, m.end)
+      marks.unshift(mark)
+    }
+    f.marks = marks
+    // Expandir colapsados pode remontar partes (tools): os marks já criados
+    // nos nós de texto sobrevivem à remontagem quando o nó é reutilizado;
+    // os que caírem são repostos por uma segunda passagem sobre o texto
+    // expandido — só enquanto ainda não há marks visíveis a perder.
+    for (const mark of marks) findExpandAncestors(mark)
+    const stillConnected = marks.filter((m) => m.isConnected)
+    if (stillConnected.length < marks.length) {
+      clearFindHighlights()
+      const again = findTextNodes(root)
+      const res2 = findMatchesJs(
+        again.map((n) => n.nodeValue || ""),
+        f.query,
+        { caseSensitive: f.caseSensitive, wholeWord: f.wholeWord, regex: f.regex },
+      )
+      const byIndex2 = res2.matches.slice().sort((a, b) => b.index - a.index || b.start - a.start)
+      const marks2 = []
+      for (const m of byIndex2) {
+        const node = again[m.index]
+        if (!node || !node.parentNode) continue
+        marks2.unshift(findWrapNode(node, m.start, m.end))
+      }
+      f.marks = marks2
+      for (const mark of marks2) findExpandAncestors(mark)
+      f.marks = marks2.filter((m) => m.isConnected)
+    } else {
+      f.marks = stillConnected
+    }
+    f.current = -1
+    if (f.marks.length) findActivate(0, false)
+    else findUpdateCounter()
+  }
+  function openFind() {
+    clearFindHighlights()
+    findWrap.classList.remove("hidden")
+    S.find.open = true
+    const sel = window.getSelection ? String(window.getSelection()) : ""
+    if (sel && sel.trim() && document.activeElement !== findInput) {
+      findInput.value = sel
+      S.find.query = sel
+    }
+    findInput.focus()
+    if (findInput.value) {
+      try {
+        findInput.setSelectionRange(0, findInput.value.length)
+      } catch (e) {
+        // Sem seleção disponível: o cursor fica onde o input o puser.
+      }
+    }
+    runFind()
+  }
+  function closeFind() {
+    clearFindHighlights()
+    findSetHint(null)
+    findWrap.classList.add("hidden")
+    S.find.open = false
+    input.focus()
+  }
+  function findNavigate(action) {
+    if (action === "find") {
+      if (S.find.open) {
+        findInput.focus()
+        if (findInput.value) {
+          try {
+            findInput.setSelectionRange(0, findInput.value.length)
+          } catch (e) {
+            // Sem seleção: nada a fazer.
+          }
+        }
+      } else {
+        openFind()
+      }
+      return
+    }
+    if (action === "findNext" || action === "findPrevious") {
+      if (!S.find.open) openFind()
+      findGo(action === "findNext" ? 1 : -1)
+      return
+    }
+    if (action === "promptPrevious" || action === "promptNext") {
+      jumpPrompt(action === "promptNext" ? 1 : -1)
+      return
+    }
+    if (action === "codePrevious" || action === "codeNext") {
+      jumpCodeBlock(action === "codeNext" ? 1 : -1)
+    }
+  }
+  function findAnchorOf(el) {
+    // Posição do elemento no transcript, para saltar a partir daqui.
+    const all = [...findRoot().querySelectorAll(".msg, .codeblock")]
+    return Math.max(0, all.indexOf(el.closest(".msg, .codeblock") || el))
+  }
+  function findScrollTo(el) {
+    if (!el) return
+    el.scrollIntoView({ block: "center" })
+    el.classList.add("find-flash")
+    setTimeout(() => el.classList.remove("find-flash"), 900)
+  }
+  function jumpPrompt(dir) {
+    const prompts = [...findRoot().querySelectorAll(".msg.user")]
+    if (!prompts.length) return
+    // Referência: a bolha focada/visível mais próxima do topo da lista.
+    let ref = -1
+    const ae = document.activeElement
+    if (ae && ae !== document.body && list.contains(ae)) {
+      const box = ae.closest(".msg.user")
+      if (box) ref = prompts.indexOf(box)
+    }
+    if (ref < 0) {
+      // Sem foco dentro de uma bolha: a última cujo topo já passou pelo
+      // meio da viewport da lista.
+      const mid = list.scrollTop + list.clientHeight / 2
+      for (let i = 0; i < prompts.length; i++) {
+        if (prompts[i].offsetTop <= mid) ref = i
+      }
+    }
+    const idx = stepAnchorJs(ref, prompts.length, dir)
+    if (idx >= 0) findScrollTo(prompts[idx])
+  }
+  function jumpCodeBlock(dir) {
+    const blocks = [...findRoot().querySelectorAll(".codeblock")]
+    if (!blocks.length) return
+    let ref = -1
+    const ae = document.activeElement
+    if (ae && ae !== document.body && list.contains(ae)) {
+      const box = ae.closest(".codeblock")
+      if (box) ref = blocks.indexOf(box)
+    }
+    if (ref < 0) {
+      const mid = list.scrollTop + list.clientHeight / 2
+      for (let i = 0; i < blocks.length; i++) {
+        if (blocks[i].offsetTop <= mid) ref = i
+      }
+    }
+    const idx = stepAnchorJs(ref, blocks.length, dir)
+    if (idx >= 0) findScrollTo(blocks[idx])
+  }
+  // Teclas globais da webview (T49): Ctrl/Cmd+F abre a barra — o atalho da
+  // extensão (`opencodeChat.view.focus` + navigate find) cobre a sidebar
+  // quando o foco está fora; estando dentro, este ouve primeiro.
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing) return
+    const mod = e.ctrlKey || e.metaKey
+    if (mod && !e.altKey && (e.key === "f" || e.key === "F")) {
+      e.preventDefault()
+      if (S.find.open) {
+        findInput.focus()
+        if (findInput.value) {
+          try {
+            findInput.setSelectionRange(0, findInput.value.length)
+          } catch (err) {
+            // Sem seleção: nada.
+          }
+        }
+      } else {
+        openFind()
+      }
+      return
+    }
+    if (e.key === "F3") {
+      e.preventDefault()
+      if (!S.find.open) openFind()
+      findGo(e.shiftKey ? -1 : 1)
+      return
+    }
+    if (e.key === "Escape" && S.find.open && document.activeElement !== findInput) {
+      const inFind = findWrap.contains(document.activeElement)
+      if (!inFind) {
+        e.preventDefault()
+        closeFind()
+      }
+    }
+  })
+
   // ---------- chips ----------
   function renderChips(chips, target) {
     target.textContent = ""
@@ -3159,6 +3668,9 @@
       // Leituras seguidas da mesma mensagem agrupam-se numa linha só (T36).
       for (const messageID of toolMessages) relayoutReadingGroups(messageID)
     })
+    // Procura (T49): um re-render apaga os destaques do trecho remontado;
+    // se a barra continua aberta, repõe-os sobre o texto novo.
+    if (S.find.open && S.find.query) runFind()
     // As tools task mudaram de estado: a pílula de subagentes segue (T35).
     renderComposerBar()
   }
@@ -3715,6 +4227,7 @@
         // serializado voltar a ligar a esta mesma sessão após um reload.
         S.sessionID = m.sessionID || ""
         saveState()
+        clearFindHighlights()
         list.textContent = ""
         S.parts.clear()
         S.blocks.clear()
@@ -3940,6 +4453,9 @@
         renderMentionMenu()
         break
       }
+      case "navigate":
+        findNavigate(m.action)
+        break
       case "error":
         notice("error-notice", m.message)
         break
