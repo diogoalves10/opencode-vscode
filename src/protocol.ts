@@ -501,7 +501,16 @@ export type FromWebview =
    * o agente ser apanhado. Sem caminho nenhum no webview.
    */
   | { type: "createAgent" }
-  | { type: "send"; text: string; modelID: string; agent: AgentName }
+  /**
+   * Envio do compositor (T18/T55): `delivery` diz como a mensagem entra com
+   * o agente ocupado — ausente/`queue` põe-na em fila (Enter, "Pôr na fila"),
+   * `steer` entrega-a já a meio da volta ("Orientar", Ctrl+Enter; o servidor
+   * 1.19.6 aceita o `prompt_async` a meio da volta e responde quando a tool
+   * actual acaba) e `stopAndSend` aborta a volta actual e envia já
+   * ("Parar e enviar", Ctrl+Shift+Enter). Sem agente ocupado, todas valem
+   * como envio directo (a extensão resolve com `resolveSendDelivery`).
+   */
+  | { type: "send"; text: string; modelID: string; agent: AgentName; delivery?: "queue" | "steer" | "stopAndSend" }
   /**
    * Comando shell do modo `!` (T48): `command` já sem o `!` inicial,
    * normalizado pelo webview (`parseShellInput` em `src/core/shell.ts`).
@@ -515,6 +524,23 @@ export type FromWebview =
   | { type: "shell"; command: string; modelID: string; agent: AgentName }
   /** Remover uma mensagem da fila (T18): a extensão tira-a e confirma com `queueChanged`. */
   | { type: "removeQueued"; id: string }
+  /**
+   * Reordenar a fila (T55, drag-and-drop): a extensão move o item `id` para
+   * `toIndex` (0-based) e confirma com `queueChanged`.
+   */
+  | { type: "reorderQueued"; id: string; toIndex: number }
+  /**
+   * "Enviar agora" de um item em fila (T55): a extensão tira-o da fila e
+   * entrega-o já como steer (a meio da volta, quando ocupado) ou directo
+   * (quando idle); confirma com `queueChanged`.
+   */
+  | { type: "sendQueuedNow"; id: string }
+  /**
+   * "Editar" de um item em fila (T55): a extensão tira-o da fila e devolve
+   * o texto e os chips ao compositor (`queuedEdit`), para o utilizador os
+   * editar e reenviar; confirma com `queueChanged`.
+   */
+  | { type: "editQueued"; id: string }
   /**
    * Botão "Retomar fila" da fila pausada (revisão T18): a extensão levanta a
    * pausa de um erro de quota/`session.error` e volta a drenar ao `idle`;
@@ -900,6 +926,13 @@ export type ToWebview =
    * com o número de mensagens e os botões "Retomar fila"/"Limpar".
    */
   | { type: "queueChanged"; items: QueuedMessage[]; paused: boolean }
+  /**
+   * Texto e chips de um item em fila devolvidos ao compositor pelo
+   * "Editar" da fila (T55): o webview repõe-os no input (o texto substitui o
+   * rascunho actual; os chips voltam como chips normais). O modelo/agente do
+   * item original ficam na extensão — é o compositor actual que reenvia.
+   */
+  | { type: "queuedEdit"; text: string; chips: ContextChip[] }
   /** Tokens da última resposta contra o limite do modelo e custo acumulado da sessão (T15); substitui o anterior. */
   | { type: "contextUsage"; usage: ContextUsage }
   | { type: "chips"; chips: ContextChip[] }

@@ -160,6 +160,11 @@
     images: 0,
     imagesReading: 0,
     sendAfterImages: false,
+    // Entrega escolhida para o envio à espera de imagens lidas (T55): a
+    // mesma de `send(delivery)`, guardada para o `send()` que corre quando a
+    // leitura acaba. `sendMenuOpen`: o menu do botão dividido está aberto.
+    sendAfterImagesDelivery: undefined,
+    sendMenuOpen: false,
     dirty: new Set(),
     raf: 0,
   }
@@ -1413,6 +1418,20 @@
   sendBtn.type = "button"
   sendBtn.title = "Enviar"
   sendBtn.setAttribute("aria-label", "Enviar")
+  // Botão dividido enquanto o agente está ocupado (T55, estilo Copilot): um
+  // botão "▾" compacto ao lado do Enviar/Parar abre o menu com "Pôr na fila"
+  // (predefinido, o comportamento actual), "Orientar" (steer) e "Parar e
+  // enviar". Escondido quando livre (ver updateSend).
+  const sendMenuBtn = h("button", "send-menu-btn hidden", "▾")
+  sendMenuBtn.type = "button"
+  sendMenuBtn.title = "Opções de envio"
+  sendMenuBtn.setAttribute("aria-label", "Opções de envio")
+  sendMenuBtn.setAttribute("aria-expanded", "false")
+  sendMenuBtn.setAttribute("aria-controls", "composer-send-pop")
+  const sendPop = h("div", "composer-effort composer-sendpop hidden")
+  sendPop.id = "composer-send-pop"
+  sendPop.setAttribute("role", "dialog")
+  sendPop.setAttribute("aria-label", "Opções de envio")
   // Barra do compositor (T35), por baixo da caixa de texto, da esquerda para
   // a direita: anexar, comandos, tempo da sessão, subagentes, modelo,
   // esforço (T41, logo a seguir ao modelo), modo e — à direita —
@@ -1543,8 +1562,11 @@
   // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
   // Modo e Enviar quebram juntos: o Enviar nunca fica sozinho numa linha.
+  // O menu do botão dividido (T55) vive no mesmo invólucro posicionado do
+  // modo: o popover ancora nele e encosta à direita; o botão "▾" só aparece
+  // com o agente ocupado (updateSend) e nunca sai da vista.
   const sendWrap = h("span", "composer-send-wrap")
-  sendWrap.append(modeWrap, sendBtn)
+  sendWrap.append(modeWrap, sendMenuBtn, sendBtn, sendPop)
   composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, agentWrap, sendWrap)
   footer.append(shellChip, input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
@@ -2233,19 +2255,134 @@
   }
   function updateSend() {
     if (S.busy) {
+      // Botão dividido (T55): com texto no input o botão principal continua
+      // a ser "Parar" (o comportamento actual), mas o "▾" ao lado abre as
+      // opções de envio; sem texto, o "▾" não abre nada útil e some.
       sendBtn.textContent = "■"
-      sendBtn.title = "Parar"
+      sendBtn.title = S.busy && input.value.trim() ? "Parar" : "Parar"
       sendBtn.setAttribute("aria-label", "Parar")
       sendBtn.classList.add("stop")
       sendBtn.disabled = false
+      sendMenuBtn.classList.toggle("hidden", !(input.value.trim() || S.images))
+      if (!S.busy) closeSendPop(false)
     } else {
       sendBtn.textContent = "↑"
       sendBtn.title = "Enviar"
       sendBtn.setAttribute("aria-label", "Enviar")
       sendBtn.classList.remove("stop")
       sendBtn.disabled = !input.value.trim() && !S.images
+      sendMenuBtn.classList.add("hidden")
+      closeSendPop(false)
     }
   }
+  // ---------- menu do botão dividido de envio (T55) ----------
+  // Mesmo aspecto/comportamento dos menus do esforço/modo: itens com texto
+  // em pt-PT e o atalho na mesma linha; Esc/clique fora fecham; setas movem.
+  const SEND_OPTIONS = [
+    { id: "queue", label: "Pôr na fila", hint: "Enter" },
+    { id: "steer", label: "Orientar", hint: "Ctrl+Enter" },
+    { id: "stopAndSend", label: "Parar e enviar", hint: "Ctrl+Shift+Enter" },
+  ]
+  function focusFirstEl(el) {
+    if (el && el.focus) {
+      try {
+        el.focus()
+      } catch (e) {
+        // Sem foco é aceitável; o menu continua aberto e clicável.
+      }
+    }
+  }
+  function renderSendPop() {
+    sendMenuBtn.setAttribute("aria-expanded", String(!!S.sendMenuOpen))
+    if (!S.sendMenuOpen) {
+      sendPop.classList.add("hidden")
+      return
+    }
+    if (sendPop.contains(document.activeElement)) return
+    sendPop.textContent = ""
+    for (const opt of SEND_OPTIONS) {
+      const item = h("button", "composer-effort-item")
+      item.type = "button"
+      item.setAttribute("aria-label", opt.label + " (" + opt.hint + ")")
+      item.append(
+        h("span", "composer-effort-item-label", opt.label),
+        h("span", "composer-agent-desc", opt.hint),
+      )
+      item.addEventListener("click", () => {
+        closeSendPop(false)
+        chooseSendDelivery(opt.id)
+      })
+      sendPop.append(item)
+    }
+    sendPop.classList.remove("hidden")
+  }
+  function toggleSendPop() {
+    S.sendMenuOpen = !S.sendMenuOpen
+    renderSendPop()
+    if (S.sendMenuOpen) {
+      focusFirstEl(sendPop.querySelector(".composer-effort-item"))
+    }
+  }
+  function closeSendPop(refocus) {
+    if (!S.sendMenuOpen) return
+    S.sendMenuOpen = false
+    renderSendPop()
+    if (refocus) focusFirstEl(sendMenuBtn)
+  }
+  function focusSendItem(which) {
+    const items = [...sendPop.querySelectorAll(".composer-effort-item")]
+    if (!items.length) return
+    const index = items.indexOf(document.activeElement)
+    const next =
+      index < 0
+        ? items[0]
+        : which === "next"
+          ? items[(index + 1) % items.length]
+          : items[(index - 1 + items.length) % items.length]
+    focusFirstEl(next)
+  }
+  function chooseSendDelivery(delivery) {
+    // "Parar e enviar" sem texto não tem nada a enviar: fecha e nada faz.
+    if (delivery === "stopAndSend" && !input.value.trim() && !S.images) return
+    if (delivery === "steer" && !input.value.trim() && !S.images) return
+    send(delivery)
+  }
+  sendMenuBtn.addEventListener("click", () => toggleSendPop())
+  sendPop.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeSendPop(true)
+      return
+    }
+    if (e.key === "Enter") {
+      const active = document.activeElement
+      if (active && active !== sendPop && sendPop.contains(active) && active.click) {
+        e.preventDefault()
+        active.click()
+      }
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusSendItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  sendMenuBtn.addEventListener("keydown", (e) => {
+    if (!S.sendMenuOpen) return
+    if (e.key === "Escape") {
+      e.preventDefault()
+      closeSendPop(false)
+      return
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return
+    e.preventDefault()
+    focusSendItem(e.key === "ArrowDown" ? "next" : "prev")
+  })
+  document.addEventListener("click", (e) => {
+    if (!S.sendMenuOpen) return
+    const target = e.target
+    if (target && sendWrap.contains(target)) return
+    closeSendPop(false)
+  })
   function sendSlash(name, args) {
     post({ type: "slash", name, args: args || "", modelID: S.model, agent: S.agent || "build" })
     // O comando enviado apaga também o rascunho guardado pelo botão `/` (T35).
@@ -2258,11 +2395,13 @@
     updateSend()
     renderSlashMenu()
   }
-  function send() {
+  function send(delivery) {
     // Modo shell (T48) ou texto normal começado por `!`: comando para o
     // servidor (`shell`), nunca um prompt. No modo dedicado o rascunho
     // fica no input ao enviar — como no Claude Code, sai-se do modo com
     // Esc ou com um envio; vazio/longo demais fica em `error-notice`.
+    // A entrega (T55) só vale para prompts normais: em modo shell ignora-se
+    // (o comando entra sempre pela fila quando ocupado, como hoje).
     if (S.shellMode || isShellTextJs(input.value)) {
       const parsed = parseShellInputJs(input.value)
       if (parsed.kind === "empty") {
@@ -2282,6 +2421,7 @@
     // Imagem colada ainda a ser lida (T51): envia quando ela chegar à extensão.
     if (S.imagesReading) {
       S.sendAfterImages = true
+      S.sendAfterImagesDelivery = delivery
       return
     }
     const text = input.value.trim()
@@ -2309,7 +2449,9 @@
       updateSend()
       return
     }
-    post({ type: "send", text, modelID: S.model, agent: S.agent || "build" })
+    const sendMsg = { type: "send", text, modelID: S.model, agent: S.agent || "build" }
+    if (delivery === "steer" || delivery === "stopAndSend") sendMsg.delivery = delivery
+    post(sendMsg)
     S.slashButtonDraft = null
     input.value = ""
     resetMention()
@@ -2642,7 +2784,12 @@
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault()
-      send()
+      // Entrega com o agente ocupado (T55): Enter põe em fila, Ctrl+Enter
+      // orienta (steer) e Ctrl+Shift+Enter pára e envia. Livre, as três
+      // valem como envio directo (a extensão resolve).
+      if (e.ctrlKey && e.shiftKey) send("stopAndSend")
+      else if (e.ctrlKey) send("steer")
+      else send()
     }
   })
 
@@ -3110,7 +3257,9 @@
         updateSend()
         if (S.imagesReading === 0 && S.sendAfterImages) {
           S.sendAfterImages = false
-          send()
+          const d = S.sendAfterImagesDelivery
+          S.sendAfterImagesDelivery = undefined
+          send(d)
         }
       }
       reader.readAsDataURL(file)
@@ -3306,13 +3455,19 @@
     changesWrap.classList.remove("hidden")
   }
 
-  // ---------- fila de mensagens (T18) ----------
+  // ---------- fila de mensagens (T18/T55) ----------
   // A lista vem da extensão (`queueChanged`, substitui a anterior) e é ela
   // quem a guarda; aqui só se pinta, com um botão de remover por mensagem
   // (`removeQueued`). Os chips de cada item são a fotografia do envio.
   // Com a fila pausada por um erro (revisão T18) o cabeçalho diz "Fila
   // pausada" com o número de mensagens e oferece "Retomar fila"
   // (`resumeQueue`) e "Limpar" (`clearQueue`); enviar à mão retoma sem botão.
+  // T55: cada item tem "Enviar agora" (steer, `sendQueuedNow`) e "Editar"
+  // (devolve texto/chips ao compositor, `editQueued` → `queuedEdit`); a
+  // alça (⋮⋮) arrasta o item para outra posição (`reorderQueued`). O arrasto
+  // é por rato/ponto de toque: a ordem também se muda com teclado? Não —
+  // Enviar agora/Editar são os caminhos acessíveis equivalentes.
+  let queueDragID = null
   function renderQueue() {
     const items = (Array.isArray(S.queue) ? S.queue : []).filter(
       (it) => it && typeof it.id === "string" && typeof it.text === "string",
@@ -3343,8 +3498,55 @@
       head.append(actions)
     }
     queueWrap.append(head)
-    for (const item of items) {
+    items.forEach((item, index) => {
       const row = h("div", "queue-item")
+      row.draggable = true
+      row.dataset.queueId = item.id
+      row.addEventListener("dragstart", (e) => {
+        queueDragID = item.id
+        try {
+          e.dataTransfer.setData("text/plain", item.id)
+          e.dataTransfer.effectAllowed = "move"
+        } catch (err) {
+          // Sem dataTransfer (arrasto sintético): o id vai na variável.
+        }
+        row.classList.add("queue-dragging")
+      })
+      row.addEventListener("dragend", () => {
+        queueDragID = null
+        row.classList.remove("queue-dragging")
+        for (const el of queueWrap.querySelectorAll(".queue-item")) el.classList.remove("queue-drop-before", "queue-drop-after")
+      })
+      row.addEventListener("dragover", (e) => {
+        if (!queueDragID || queueDragID === item.id) return
+        e.preventDefault()
+        try {
+          e.dataTransfer.dropEffect = "move"
+        } catch (err) {
+          // Sem dataTransfer: só o destaque visual vale.
+        }
+        const rect = row.getBoundingClientRect()
+        const after = e.clientY > rect.top + rect.height / 2
+        row.classList.toggle("queue-drop-after", after)
+        row.classList.toggle("queue-drop-before", !after)
+      })
+      row.addEventListener("dragleave", () => {
+        row.classList.remove("queue-drop-before", "queue-drop-after")
+      })
+      row.addEventListener("drop", (e) => {
+        e.preventDefault()
+        const dragID = queueDragID
+        queueDragID = null
+        row.classList.remove("queue-drop-before", "queue-drop-after", "queue-dragging")
+        if (!dragID || dragID === item.id) return
+        const rect = row.getBoundingClientRect()
+        const after = e.clientY > rect.top + rect.height / 2
+        const toIndex = after ? index + 1 : index
+        post({ type: "reorderQueued", id: dragID, toIndex })
+      })
+      const handle = h("span", "queue-handle", "⋮⋮")
+      handle.title = "Arrasta para reordenar"
+      handle.setAttribute("aria-hidden", "true")
       const body = h("div", "queue-body")
       body.append(h("span", "queue-text", item.text))
       if (item.chips && item.chips.length) {
@@ -3352,14 +3554,26 @@
         renderChips(item.chips, chips)
         body.append(chips)
       }
+      const actions = h("span", "queue-item-actions")
+      const nowBtn = h("button", "btn secondary queue-action", "Enviar agora")
+      nowBtn.type = "button"
+      nowBtn.title = "Enviar já esta mensagem (orienta o agente a meio da volta)"
+      nowBtn.setAttribute("aria-label", "Enviar agora: " + item.text)
+      nowBtn.addEventListener("click", () => post({ type: "sendQueuedNow", id: item.id }))
+      const editBtn = h("button", "btn secondary queue-action", "Editar")
+      editBtn.type = "button"
+      editBtn.title = "Tirar da fila e pôr o texto no input para editar"
+      editBtn.setAttribute("aria-label", "Editar mensagem em fila: " + item.text)
+      editBtn.addEventListener("click", () => post({ type: "editQueued", id: item.id }))
       const x = h("button", "queue-remove", "×")
       x.type = "button"
       x.title = "Remover da fila"
       x.setAttribute("aria-label", "Remover da fila: " + item.text)
       x.addEventListener("click", () => post({ type: "removeQueued", id: item.id }))
-      row.append(body, x)
+      actions.append(nowBtn, editBtn, x)
+      row.append(handle, body, actions)
       queueWrap.append(row)
-    }
+    })
     queueWrap.classList.remove("hidden")
   }
 
@@ -5147,6 +5361,30 @@
         S.queue = Array.isArray(m.items) ? m.items : []
         S.queuePaused = m.paused === true
         renderQueue()
+        break
+      case "queuedEdit":
+        // "Editar" de um item em fila (T55): o texto volta ao input e os
+        // chips voltam como chips normais (a extensão já os repôs no seu
+        // mapa; aqui só se pinta o texto — os chips chegam no `chips` a
+        // seguir). O rascunho actual do input é substituído.
+        input.value = typeof m.text === "string" ? m.text : ""
+        if (input.value.startsWith("! ")) {
+          // Item de shell (T48): volta em modo shell com o comando limpo.
+          applyShellMode(true)
+          input.value = input.value.slice(2)
+        } else if (S.shellMode) {
+          applyShellMode(false)
+        }
+        autosize()
+        updateSend()
+        renderSlashMenu()
+        updateMentionMenu()
+        try {
+          input.focus()
+          input.setSelectionRange(input.value.length, input.value.length)
+        } catch (err) {
+          // Sem seleção disponível: o cursor fica onde o textarea o puser.
+        }
         break
       case "contextUsage":
         renderUsage(m.usage)

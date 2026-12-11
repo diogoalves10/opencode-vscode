@@ -493,6 +493,21 @@ pre.err { color: var(--vscode-errorForeground); }
   color: var(--vscode-descriptionForeground); padding: 0 4px; line-height: 1.2;
 }
 .queue-remove:hover { color: var(--vscode-foreground); }
+/* fila: reordenar por arrasto + acções por item (T55); a alça é decorativa
+   (o arrasto é por rato) — Enviar agora/Editar são os equivalentes */
+.queue-item-actions { flex: none; display: flex; gap: 4px; align-items: center; }
+.queue-handle { flex: none; cursor: grab; color: var(--vscode-descriptionForeground); padding: 0 2px; user-select: none; }
+.queue-item.queue-dragging { opacity: 0.5; }
+.queue-item.queue-drop-before { box-shadow: 0 -2px 0 var(--vscode-focusBorder); }
+.queue-item.queue-drop-after { box-shadow: 0 2px 0 var(--vscode-focusBorder); }
+/* botão dividido de envio (T55): o "▾" ao lado do Enviar, só ocupado */
+.composer-send-wrap { position: relative; }
+.send-menu-btn {
+  flex: none; flex-shrink: 0; background: transparent; border: 1px solid var(--vscode-panel-border);
+  border-radius: 2px; padding: 1px 4px; cursor: pointer; line-height: 1.4; color: var(--vscode-foreground);
+}
+.send-menu-btn:hover { background: var(--vscode-toolbar-hoverBackground, var(--vscode-badge-background)); }
+.composer-sendpop { left: auto; right: 0; }
 
 /* barra do working set (T37, substitui o painel "Alterações" do T20; acima do input) */
 .changes {

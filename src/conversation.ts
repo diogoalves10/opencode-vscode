@@ -117,9 +117,11 @@ import {
 } from "./core/permissions"
 import {
   MessageQueue,
+  resolveSendDelivery,
   shouldPauseQueueOnError,
   shouldQueueMessage,
   type QueuedSend,
+  type SendDelivery,
 } from "./core/queue"
 import {
   argvError,
@@ -247,6 +249,15 @@ function savedAgentForConversation(
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+/**
+ * É o erro `session.error` de um abort (T55): o servidor 1.19.6 emite
+ * `MessageAbortedError` ("Aborted") quando uma volta é parada, seguido de um
+ * `idle`. Ver o comentário em `onEvent` sobre a pausa da fila neste caso.
+ */
+function isAbortError(ev: BridgeEvent): boolean {
+  return ev.kind === "error" && ev.message.includes("MessageAbortedError")
 }
 
 /**
@@ -2169,13 +2180,24 @@ export class ConversationController implements vscode.Disposable {
         return this.createAgent()
       case "send":
         this.setActiveModel(msg.modelID)
-        return this.send(msg.text, msg.modelID, msg.agent)
+        return this.send(msg.text, msg.modelID, msg.agent, msg.delivery)
       case "shell":
         this.setActiveModel(msg.modelID)
         return this.sendShell(msg.command, msg.modelID, msg.agent)
       case "removeQueued":
         if (this.messageQueue.remove(msg.id)) this.postQueue()
         return
+      case "reorderQueued":
+        // Reordenar a fila (T55, drag-and-drop): o núcleo limita o índice.
+        if (this.messageQueue.move(msg.id, msg.toIndex)) this.postQueue()
+        return
+      case "sendQueuedNow":
+        // "Enviar agora" (T55): entrega já como steer; com a fila a correr
+        // como dreno, é o `sendQueuedNow` quem entrega directamente.
+        return this.sendQueuedNow(msg.id)
+      case "editQueued":
+        // "Editar" (T55): o texto e os chips voltam ao compositor.
+        return this.editQueued(msg.id)
       case "resumeQueue":
         // "Retomar fila" (revisão T18): levanta a pausa do erro de quota/
         // `session.error` e drena já a mais antiga, se a sessão estiver idle.
@@ -3802,7 +3824,12 @@ export class ConversationController implements vscode.Disposable {
 
   // ---------- Ações ----------
 
-  private async send(text: string, modelID: string, agent: AgentName): Promise<void> {
+  private async send(
+    text: string,
+    modelID: string,
+    agent: AgentName,
+    delivery?: SendDelivery,
+  ): Promise<void> {
     try {
       await this.ensureConnected()
       const bridge = this.bridge
@@ -3835,6 +3862,33 @@ export class ConversationController implements vscode.Disposable {
       // entra no fim dela, como sempre — e o dreno abaixo é quem arranca,
       // com a mais antiga primeiro; com a fila vazia vai directa.
       if (this.messageQueue.paused) this.messageQueue.resume()
+      // Entrega com o agente ocupado (T55): `steer` entrega já a meio da
+      // volta (a sonda confirmou que o servidor aceita o `prompt_async` a
+      // meio da volta e o responde quando a tool actual acaba) e
+      // `stopAndSend` aborta a volta actual — sem limpar a fila, porque o
+      // abort aqui é do utilizador que quer enviar já, não um "parar tudo" —
+      // e envia logo a seguir (a sonda confirmou que o prompt é aceite logo
+      // após o abort e que a mensagem parcial fica no histórico). Com a
+      // fila à frente, `steer` cai para `queue` (ninguém salta ninguém) e só
+      // `stopAndSend` continua a valer; idle, tudo é envio directo abaixo.
+      const resolvedDelivery = resolveSendDelivery(delivery, this.busy, this.messageQueue.size)
+      if (resolvedDelivery === "stopAndSend") {
+        try {
+          await bridge.abort(sid)
+        } catch (err) {
+          this.output.appendLine(`[chat] abort antes de "Parar e enviar" falhou: ${errorMessage(err)}`)
+        }
+      } else if (resolvedDelivery === "steer") {
+        // Entrega directa a meio da volta: sem tocar na fila (está vazia,
+        // por construção do `resolveSendDelivery`). Os chips são consumidos
+        // já, como no envio em fila.
+        await this.deliverPrompt(bridge, sid, entry)
+        for (const i of items) this.chips.delete(i.chip.id)
+        this.postChips()
+        this.refreshImplicitContext()
+        this.post({ type: "redoAvailable", available: false })
+        return
+      }
       // Com o agente ocupado (ou com fila à frente, T18) a mensagem entra na
       // fila tal como está escrita — texto, modelo, agente e a fotografia
       // dos chips deste momento — e só ganha bolha quando for enviada ao
@@ -3987,6 +4041,60 @@ export class ConversationController implements vscode.Disposable {
       this.busy = false
       throw err
     }
+  }
+
+  /**
+   * "Enviar agora" de um item em fila (T55): tira o item da fila e entrega-o
+   * já — como steer quando a conversa está ocupada (o servidor aceita o
+   * `prompt_async` a meio da volta; sonda T55) ou directo quando idle.
+   * Levanta a pausa de erro como qualquer envio à mão. Sem item (já enviado
+   * ou removido) não faz nada.
+   */
+  private async sendQueuedNow(id: string): Promise<void> {
+    const entry = this.messageQueue.take(id)
+    if (!entry) return
+    this.postQueue()
+    if (this.messageQueue.paused) this.messageQueue.resume()
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      await this.deliverPrompt(bridge, sid, entry)
+      this.post({ type: "redoAvailable", available: false })
+    } catch (err) {
+      this.output.appendLine(`[chat] envio imediato da fila falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+      this.post({ type: "status", state: "error", message: errorMessage(err) })
+    }
+  }
+
+  /**
+   * "Editar" de um item em fila (T55): tira o item da fila e devolve o texto
+   * e os chips ao compositor (`queuedEdit`). Os chips já foram consumidos do
+   * input ao entrar em fila (T18), por isso voltam a entrar como chips
+   * normais (mesmos ids, mesmas parts) — o envio seguinte ao editar usa-os.
+   * Itens de shell (`!…`) voltam como texto `! comando` no input.
+   */
+  private editQueued(id: string): void {
+    const entry = this.messageQueue.take(id)
+    if (!entry) return
+    this.postQueue()
+    // As parts da fotografia seguem a ordem dos chips (ficheiro/imagem →
+    // part `file`, selecção → part `text`): casa-se por ordem e tipo, para
+    // o chip voltar com a part exacta com que foi enfileirado.
+    const fileParts = entry.parts.filter((p) => p.type === "file")
+    const textParts = entry.parts.filter((p) => p.type === "text")
+    let fileIdx = 0
+    let textIdx = 0
+    for (const chip of entry.chips) {
+      const part =
+        chip.kind === "selection" ? textParts[textIdx++] : fileParts[fileIdx++]
+      if (!part) continue
+      this.chips.set(chip.id, { chip: { ...chip }, part })
+    }
+    this.postChips()
+    this.post({ type: "queuedEdit", text: entry.text, chips: entry.chips.map((c) => ({ ...c })) })
   }
 
   /**
@@ -5788,9 +5896,20 @@ export class ConversationController implements vscode.Disposable {
     // mensagem seguinte para o mesmo modelo esgotado. A decisão é pura
     // (`shouldPauseQueueOnError`); aqui só se aplica. O webview fica a saber
     // com o `queueChanged` que vem a seguir ao erro mostrado.
+    // O abort do "Parar e enviar" (T55) também faz o servidor emitir um
+    // `session.error` com `MessageAbortedError` e um `idle` a seguir: nesse
+    // `idle` a fila não pode drenar a mensagem seguinte por cima do envio
+    // novo que o próprio "Parar e enviar" acabou de entregar (a volta dele
+    // é a que está a correr). Por isso o erro de abort pausa a fila tal como
+    // o de quota, e o retomar é o dreno normal quando a volta nova acaba
+    // (`resume` no próximo `send` à mão, ou o `idle` dela com a pausa
+    // levantada pelo `sendQueuedNow`/dreno). Na prática: pausar aqui impede
+    // o dreno duplicado; a fila retoma no `idle` a sério da volta nova
+    // porque o `send` do "Parar e enviar" já levantou a pausa ao enviar.
     const pausesQueue =
       ev.kind === "error" &&
-      shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError })
+      (shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError }) ||
+        isAbortError(ev))
     if (pausesQueue) {
       this.messageQueue.pause()
       // A volta que este erro cancelou não abre diff nenhum no fim (T22):
@@ -5903,6 +6022,10 @@ export class ConversationController implements vscode.Disposable {
         return
       }
       case "error":
+        // Um abort pedido pelo utilizador ("Parar", Esc, ou o "Parar e
+        // enviar" de T55) não é um erro para mostrar: a volta parou porque
+        // foi mandada parar. A pausa da fila já foi aplicada em `onEvent`.
+        if (isAbortError(ev)) return
         return this.post({ type: "error", message: ev.message })
     }
   }

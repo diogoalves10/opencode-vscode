@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
+  clampQueueIndex,
   MessageQueue,
   recoverLastMessage,
+  resolveSendDelivery,
   shouldPauseQueueOnError,
   shouldQueueMessage,
   toQueuedMessage,
@@ -297,4 +299,93 @@ test("recoverLastMessage: sem última mensagem (ou vazia) não há o que recuper
   assert.equal(recoverLastMessage("", undefined), undefined)
   assert.equal(recoverLastMessage("", ""), undefined)
   assert.equal(recoverLastMessage("", "   "), undefined)
+})
+
+// ---------- T55: entrega steer/stopAndSend, reordenar, enviar já, editar ----------
+
+test("resolveSendDelivery: idle devolve sempre queue (envio directo a seguir)", () => {
+  assert.equal(resolveSendDelivery(undefined, false, 0), "queue")
+  assert.equal(resolveSendDelivery("queue", false, 0), "queue")
+  assert.equal(resolveSendDelivery("steer", false, 0), "queue")
+  assert.equal(resolveSendDelivery("stopAndSend", false, 0), "queue")
+  assert.equal(resolveSendDelivery("steer", false, 2), "queue")
+})
+
+test("resolveSendDelivery: ocupado sem fila — queue fica, steer e stopAndSend passam", () => {
+  assert.equal(resolveSendDelivery(undefined, true, 0), "queue")
+  assert.equal(resolveSendDelivery("queue", true, 0), "queue")
+  assert.equal(resolveSendDelivery("steer", true, 0), "steer")
+  assert.equal(resolveSendDelivery("stopAndSend", true, 0), "stopAndSend")
+  assert.equal(resolveSendDelivery("stopAndSend", true, 3), "stopAndSend")
+})
+
+test("resolveSendDelivery: steer com fila à frente cai para queue (ninguém salta)", () => {
+  assert.equal(resolveSendDelivery("steer", true, 1), "queue")
+  assert.equal(resolveSendDelivery("steer", true, 5), "queue")
+})
+
+test("resolveSendDelivery: valores inválidos contam como queue", () => {
+  assert.equal(resolveSendDelivery("directo" as never, true, 0), "queue")
+  assert.equal(resolveSendDelivery(null as never, true, 0), "queue")
+})
+
+test("clampQueueIndex: limita ao tamanho e trata inválidos", () => {
+  assert.equal(clampQueueIndex(0, 3), 0)
+  assert.equal(clampQueueIndex(2, 3), 2)
+  assert.equal(clampQueueIndex(99, 3), 2)
+  assert.equal(clampQueueIndex(-5, 3), 0)
+  assert.equal(clampQueueIndex(1.9, 3), 1)
+  assert.equal(clampQueueIndex(Number.NaN, 3), 0)
+  assert.equal(clampQueueIndex(0, 0), 0)
+})
+
+test("MessageQueue.move: reordena para a posição pedida (drag-and-drop, T55)", () => {
+  const queue = new MessageQueue()
+  queue.setSession("s1")
+  for (const id of ["q1", "q2", "q3", "q4"]) queue.enqueue(entry(id))
+  assert.equal(queue.move("q4", 0), true)
+  assert.deepEqual(queue.list().map((i) => i.id), ["q4", "q1", "q2", "q3"])
+  assert.equal(queue.move("q4", 2), true)
+  assert.deepEqual(queue.list().map((i) => i.id), ["q1", "q2", "q4", "q3"])
+  // Para além do fim: fica no fim.
+  assert.equal(queue.move("q1", 99), true)
+  assert.deepEqual(queue.list().map((i) => i.id), ["q2", "q4", "q3", "q1"])
+})
+
+test("MessageQueue.move: mesma posição, desconhecido ou fila vazia não mudam nada", () => {
+  const queue = new MessageQueue()
+  queue.setSession("s1")
+  queue.enqueue(entry("q1"))
+  queue.enqueue(entry("q2"))
+  assert.equal(queue.move("q1", 0), false)
+  assert.equal(queue.move("inexistente", 1), false)
+  assert.deepEqual(queue.list().map((i) => i.id), ["q1", "q2"])
+  const empty = new MessageQueue()
+  assert.equal(empty.move("q1", 0), false)
+})
+
+test("MessageQueue.take: tira e devolve o item (Enviar agora / Editar, T55)", () => {
+  const queue = new MessageQueue()
+  queue.setSession("s1")
+  queue.enqueue(entry("q1"))
+  queue.enqueue(entry("q2"))
+  queue.enqueue(entry("q3"))
+  const taken = queue.take("q2")
+  assert.equal(taken?.id, "q2")
+  assert.deepEqual(queue.list().map((i) => i.id), ["q1", "q3"])
+  assert.equal(queue.take("inexistente"), undefined)
+  assert.equal(queue.size, 2)
+})
+
+test("MessageQueue.get/indexOf: consulta sem tirar (decisão antes de entregar)", () => {
+  const queue = new MessageQueue()
+  queue.setSession("s1")
+  queue.enqueue(entry("q1"))
+  queue.enqueue(entry("q2"))
+  assert.equal(queue.get("q2")?.id, "q2")
+  assert.equal(queue.get("inexistente"), undefined)
+  assert.equal(queue.indexOf("q1"), 0)
+  assert.equal(queue.indexOf("q2"), 1)
+  assert.equal(queue.indexOf("inexistente"), -1)
+  assert.equal(queue.size, 2)
 })

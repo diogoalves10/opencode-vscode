@@ -80,6 +80,48 @@ export function shouldQueueMessage(busy: boolean, queued: number): boolean {
   return busy || queued > 0
 }
 
+/**
+ * Como uma mensagem enviada com o agente ocupado deve entrar (T55, G6):
+ * - `queue`: fica em fila, como hoje (Enter / "Pôr na fila");
+ * - `steer`: vai já para o servidor a meio da volta ("Orientar", Ctrl+Enter):
+ *   a sonda T55 confirmou que o `prompt_async` a meio de uma volta é aceite
+ *   e guardado de imediato, sendo respondido assim que a tool actual acaba;
+ * - `stopAndSend`: aborta a volta actual e envia já ("Parar e enviar",
+ *   Ctrl+Shift+Enter); a sonda confirmou que o prompt é aceite logo após o
+ *   abort e que a mensagem parcial do assistente fica no histórico.
+ */
+export type SendDelivery = "queue" | "steer" | "stopAndSend"
+
+/**
+ * Resolve a entrega pretendida com o estado da conversa (T55): sem agente
+ * ocupado não há volta a orientar nem a parar — tudo devolve `queue`, que o
+ * chamador trata como envio directo quando a fila está vazia (o caminho
+ * actual de `send`). Com a conversa ocupada, `queue` mantém o comportamento
+ * actual; `steer` só vale com a fila vazia (com fila à frente continua
+ * `queue`, para não saltar ninguém a meio de uma fila pausada por erro) e
+ * `stopAndSend` vale sempre que está ocupado.
+ */
+export function resolveSendDelivery(
+  requested: SendDelivery | undefined,
+  busy: boolean,
+  queued: number,
+): SendDelivery {
+  const want = requested === "steer" || requested === "stopAndSend" ? requested : "queue"
+  if (!busy) return "queue"
+  if (want === "queue") return "queue"
+  if (want === "steer") return queued > 0 ? "queue" : "steer"
+  return "stopAndSend"
+}
+
+/** Mover um item da fila para a frente (drag-and-drop, T55): o novo índice, com limites. */
+export function clampQueueIndex(toIndex: number, size: number): number {
+  if (!Number.isFinite(toIndex) || size <= 0) return 0
+  const n = Math.trunc(toIndex)
+  if (n < 0) return 0
+  if (n > size - 1) return size - 1
+  return n
+}
+
 /** Classificação de um erro da bridge para efeitos da fila (a mesma de `RetryKind`). */
 export type QueueErrorKind = "quota" | "rate" | "other"
 
@@ -196,6 +238,42 @@ export class MessageQueue {
     if (idx < 0) return false
     this.items.splice(idx, 1)
     return true
+  }
+
+  /** Item em fila pelo id, sem o tirar (o "Enviar agora" / "Editar" decidem depois). */
+  get(id: string): QueuedSend | undefined {
+    return this.items.find((e) => e.id === id)
+  }
+
+  /** Índice de um item em fila, ou -1 quando não está. */
+  indexOf(id: string): number {
+    return this.items.findIndex((e) => e.id === id)
+  }
+
+  /**
+   * Reordena a fila (drag-and-drop, T55): move o item `id` para `toIndex`
+   * (0-based, limitado ao tamanho). Devolve `true` quando a ordem mudou;
+   * id desconhecido, índice inválido ou já na posição devolvem `false`.
+   */
+  move(id: string, toIndex: number): boolean {
+    const from = this.items.findIndex((e) => e.id === id)
+    if (from < 0) return false
+    const to = clampQueueIndex(toIndex, this.items.length)
+    if (to === from) return false
+    const [item] = this.items.splice(from, 1)
+    this.items.splice(to, 0, item)
+    return true
+  }
+
+  /**
+   * Tira o item `id` da fila e devolve-o, para ser enviado já ("Enviar
+   * agora", T55): quem chama decide a entrega (steer/stopAndSend/directa)
+   * conforme o estado da conversa. Id desconhecido devolve `undefined`.
+   */
+  take(id: string): QueuedSend | undefined {
+    const idx = this.items.findIndex((e) => e.id === id)
+    if (idx < 0) return undefined
+    return this.items.splice(idx, 1)[0]
   }
 
   /**
