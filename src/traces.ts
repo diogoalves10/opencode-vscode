@@ -13,7 +13,7 @@
  * (ex.: `scripts/start.ps1`) nunca é tocado.
  *
  * A montagem do URL e a limpeza das definições vivem em `core/agentsView.ts`;
- * aqui ficam só o processo, o HTTP e o `simpleBrowser.show`.
+ * aqui ficam só o processo, o HTTP e o `simpleBrowser.api.open`.
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import * as fs from "node:fs"
@@ -267,8 +267,12 @@ export class TracesServer implements vscode.Disposable {
     const uri = vscode.Uri.parse(url)
     const external = await vscode.env.asExternalUri(uri)
     const preserveFocus = vscode.window.activeTextEditor !== undefined
+    // `simpleBrowser.api.open` (não `simpleBrowser.show`): no VS Code com o
+    // Browser integrado, `show` passa o argumento tal e qual a
+    // `workbench.action.browser.open`, que não aceita um Uri e abre um
+    // separador vazio; `api.open` converte o Uri com `toString(true)`.
     await vscode.commands.executeCommand(
-      "simpleBrowser.show",
+      "simpleBrowser.api.open",
       external,
       preserveFocus ? { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true } : { viewColumn: vscode.ViewColumn.Beside },
     )
