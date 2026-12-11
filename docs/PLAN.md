@@ -369,6 +369,40 @@ Waves (each wave is planned in detail before it is dispatched):
 - Pure Markdown/JSON serialisation and bookmark list operations in `src/core/export.ts` with tests (code fences inside text, tool rows, empty turns, unicode titles in file names, Windows-invalid file name chars).
 - Acceptance: gates; unit tests.
 
+### T51 Image attachments: paste, drop, attach (G4)
+- Webview (`media/chat.js`): paste of image data in the composer, drag-and-drop of image files onto the chat, and a "+" button "Anexar imagem" (the extension opens `showOpenDialog` filtered to png/jpg/jpeg/gif/webp). Each image becomes a chip with a small thumbnail (`<img>` with a `data:` URL built by the webview from the blob, CSP must allow `img-src data:`) and a remove button. Max 5 images per prompt, max 5 MB each (pt-PT error otherwise).
+- Protocol: images travel webview to extension as base64 inside the `send` message (new optional `images: {mime, filename, dataBase64}[]`), and the attach button flow sends them back to the webview as chips. The extension converts each to a `PromptPart` file part `{type:"file", mime, filename, url:"data:<mime>;base64,..."}` (`src/bridgeTypes.ts` ~34) after the text part.
+- Model check: if the active model's catalog entry (from `config.providers`, `modalities.input`) is known and lacks `image`, show a pt-PT warning on the chip row ("Este modelo pode não ler imagens") but still allow sending. Unknown modality: no warning.
+- User bubbles show the sent images as thumbnails; history reload shows them from the file parts of the user message.
+- Also accept a screenshot of the editor? No: out of scope.
+- Pure validation (mime allow-list, size, count, filename sanitisation, data-URL build/parse) in `src/core/attachments.ts` with tests. Probe once in a temp folder that a file part with a data URL reaches a vision model through the gateway provider; record the result.
+- Acceptance: gates; unit tests; probe result in the report.
+
+### T52 Custom primary agents picker and `/agents` (G2)
+- Backend: `client.app.agents()` returns the configured agents (`Agent` type: name, description, mode `primary|subagent|all`, model, permission, tools, builtIn?). Widen `AgentName` (`src/protocol.ts:7`) from `"build" | "plan"` to `string`, keeping `"build"` and `"plan"` as named constants; fix every place that relies on the union (`src/core/permissions.ts` ~156, `src/core/codeActions.ts` ~277, `src/core/inlineChat.ts`, `src/conversation.ts` default agent).
+- Composer bar: an agent pill next to the mode pill showing the active primary agent; its popover lists agents with mode `primary` or `all` that are not hidden/disabled, with description. Plan mode (Shift+Tab cycle) stays a shortcut onto `plan`; picking another agent leaves Plan mode. The choice persists per conversation (`workspaceState`, keyed like the other per-conversation state) and survives reload. `opencodeChat.defaultAgent` becomes a free string (enum removed, description lists build/plan as examples).
+- `/agents` prints a collapsible block (same style as `/tools`) listing every agent: name, mode, model (or "modelo da conversa"), description, and a permission summary reusing `src/core/toolsList.ts` logic. Add a "Criar agente…" action that opens (creating if absent) `.opencode/agent/<name>.md` with a frontmatter template (description, mode: primary, model, tools) after asking the name in an InputBox; reload the agent list when such a file is saved (the server picks the file up on restart: offer "Reiniciar servidor").
+- Subagents: the question-tool deny (`withSubagentQuestionDeny`, `src/core/questions.ts`) must apply to every agent whose mode is `subagent`, not only `general`/`explore`. Since the list is only known after the server starts, keep the static list for the startup config and also deny `question` for any agent defined in the project's `.opencode/agent/*.md` with `mode: subagent` (parse the frontmatter, pure helper with tests).
+- Pure mapping (`Agent` list to picker options, filtering, sort: build, plan, then alphabetical) in `src/core/agents.ts` with tests.
+- Acceptance: gates; unit tests; probe in a temp folder with a custom agent file that `app.agents()` returns it and a prompt with `agent: "<custom>"` uses it.
+
+### T53 MCP management panel `/mcp` (G1)
+- Backend (SDK v1 `Mcp` class): `mcp.status()`, `mcp.add({body:{name, config}})`, `mcp.connect({path:{name}})`, and check in `sdk.gen.d.ts` which of `disconnect` and `auth.*` exist in 1.19.6; use only what exists, and record it in the report. Probe all of them in a temp folder first.
+- `/mcp` and a command `opencodeChat.manageMcp` ("OpenCode: Gerir servidores MCP") open a QuickPick listing servers with status (pt-PT labels: ligado, falhou, desativado, precisa de autenticação) and the error text when failed. Item buttons: Ligar / Desligar / Autenticar (only when the status needs auth and the endpoint exists) / Ver ferramentas (lists that server's tools via the existing `/tools` data filtered by the `<server>_` prefix).
+- "Adicionar servidor…": a short wizard (InputBox/QuickPick): name, type local (command line, split into argv with a pure helper that respects quotes) or remote (URL, optional header name + value; header values are secrets: never log them, never echo them back in the UI). Choose where to save: "Só nesta sessão do servidor" (calls `mcp.add`) or "No projeto" (writes the `mcp` key of the project `opencode.json` preserving other keys and formatting as much as possible, then offers restart). Never write the global config.
+- The graphify MCP injected by T45 shows as "gerido pela extensão" and cannot be removed from this UI.
+- The composer bar gets a small MCP pill only when at least one server is failed or needs auth ("MCP: 1 com erro"), click opens the panel.
+- Pure helpers (status mapping, argv split, config merge, name validation `^[a-zA-Z0-9_-]+$`) in `src/core/mcp.ts` with tests.
+- Acceptance: gates; unit tests; probe results in the report.
+
+### T54 Edit a previous request and resend (G8)
+- Each user bubble that passes the same guard as "Voltar a este ponto" (server message id known, not a slash/queued bubble) gets "Editar". It turns the bubble into an inline textarea prefilled with the original text (and its context chips, read-only), with "Reenviar" (Ctrl+Enter) and "Cancelar" (Esc).
+- Reenviar: confirm with the T17 modal wording adapted ("As alterações a ficheiros feitas a partir deste pedido vão ser desfeitas"), then `revertSession(sid, messageID)` and immediately send the edited text with the same model/agent/effort as the conversation now has, reusing the existing send path (so queueing, chips and checkpoints keep working). If the revert fails, nothing is sent and a pt-PT error is shown.
+- The edit reuses the original images (T51) only if T51 is merged; otherwise text and chips only.
+- Busy session: "Editar" is disabled while a turn runs (tooltip "Espera que o agente termine ou pára-o (Esc)").
+- Pure guard and payload building in `src/core/checkpoints.ts` (extend) with tests.
+- Acceptance: gates; unit tests; an integration-free manual flow described in the report.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45) → (T47, T48, T49, T50) → (T51–T54) → (T55–T60) → (T61–T72)`
