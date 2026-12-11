@@ -1,6 +1,13 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { PendingUserMessageIDs } from "../../src/core/checkpoints.ts"
+import {
+  buildEditResendParts,
+  canEditUserMessage,
+  editedTextToSend,
+  editPrefillText,
+  PendingUserMessageIDs,
+  reusableFileParts,
+} from "../../src/core/checkpoints.ts"
 
 // ---------- associar (FIFO) ----------
 
@@ -167,4 +174,83 @@ test("PendingUserMessageIDs: clear esvazia a fila e as associações, mantendo a
   assert.equal(pending.realIDFor("temp-1"), undefined)
   pending.add("temp-3", "s1")
   assert.deepEqual(pending.associate("s1", "msg_dois"), { tempID: "temp-3", messageID: "msg_dois" })
+})
+
+// ---------- editar um pedido anterior (T54) ----------
+
+test("canEditUserMessage: mensagem normal com a conversa livre pode ser editada", () => {
+  assert.equal(canEditUserMessage({ text: "cria o ficheiro", busy: false, hasPendingTempID: false }), true)
+  assert.equal(canEditUserMessage({ text: "  com espaços  ", busy: false, hasPendingTempID: false }), true)
+})
+
+test("canEditUserMessage: ocupada, sem texto, slash ou pendente por associar recusam", () => {
+  assert.equal(canEditUserMessage({ text: "olá", busy: true, hasPendingTempID: false }), false)
+  assert.equal(canEditUserMessage({ text: "", busy: false, hasPendingTempID: false }), false)
+  assert.equal(canEditUserMessage({ text: "   ", busy: false, hasPendingTempID: false }), false)
+  assert.equal(canEditUserMessage({ text: undefined, busy: false, hasPendingTempID: false }), false)
+  assert.equal(canEditUserMessage({ text: "/compact", busy: false, hasPendingTempID: false }), false)
+  assert.equal(canEditUserMessage({ text: "/new sessão", busy: false, hasPendingTempID: false }), false)
+  assert.equal(canEditUserMessage({ text: "olá", busy: false, hasPendingTempID: true }), false)
+})
+
+test("editPrefillText/editedTextToSend: pré-preenche o original e apara só as pontas", () => {
+  assert.equal(editPrefillText("texto\ncom quebras"), "texto\ncom quebras")
+  assert.equal(editPrefillText(undefined), "")
+  assert.equal(editedTextToSend("  novo texto  "), "novo texto")
+  assert.equal(editedTextToSend("linha1\n\nlinha2"), "linha1\n\nlinha2")
+  assert.equal(editedTextToSend("   "), undefined)
+  assert.equal(editedTextToSend(undefined), undefined)
+})
+
+test("reusableFileParts: só file-parts com mime/url reutilizáveis sobrevivem", () => {
+  const raw = {
+    parts: [
+      { type: "text", text: "olá" },
+      {
+        id: "prt_1",
+        sessionID: "ses_1",
+        messageID: "msg_1",
+        type: "file",
+        mime: "image/png",
+        filename: "captura.png",
+        url: "data:image/png;base64,AAA",
+      },
+      { type: "file", mime: "text/plain", url: "file:///c:/tmp/a.txt" },
+      { type: "file", mime: "", url: "data:image/png;base64,AAA" },
+      { type: "file", mime: "image/png", url: "javascript:alert(1)" },
+      { type: "file", mime: "image/png", url: "" },
+      { type: "file", url: "data:image/png;base64,AAA" },
+    ],
+  }
+  assert.deepEqual(reusableFileParts(raw), [
+    { type: "file", mime: "image/png", filename: "captura.png", url: "data:image/png;base64,AAA" },
+    { type: "file", mime: "text/plain", url: "file:///c:/tmp/a.txt" },
+  ])
+})
+
+test("reusableFileParts: mensagem sem parts ou forma inesperada vale por vazia", () => {
+  assert.deepEqual(reusableFileParts(undefined), [])
+  assert.deepEqual(reusableFileParts(null), [])
+  assert.deepEqual(reusableFileParts({}), [])
+  assert.deepEqual(reusableFileParts({ parts: "não" }), [])
+  assert.deepEqual(reusableFileParts("string"), [])
+})
+
+test("buildEditResendParts: imagens reutilizadas à frente, texto editado no fim", () => {
+  const raw = {
+    parts: [
+      { type: "text", text: "original" },
+      { type: "file", mime: "image/jpeg", filename: "foto.jpg", url: "data:image/jpeg;base64,BBB" },
+    ],
+  }
+  assert.deepEqual(buildEditResendParts("texto editado", raw), [
+    { type: "file", mime: "image/jpeg", filename: "foto.jpg", url: "data:image/jpeg;base64,BBB" },
+    { type: "text", text: "texto editado" },
+  ])
+  // Sem imagens reutilizáveis (T51 não fundido / mensagem só de texto):
+  // só o texto editado, como num envio normal.
+  assert.deepEqual(buildEditResendParts("só texto", { parts: [{ type: "text", text: "x" }] }), [
+    { type: "text", text: "só texto" },
+  ])
+  assert.deepEqual(buildEditResendParts("só texto", undefined), [{ type: "text", text: "só texto" }])
 })

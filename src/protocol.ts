@@ -483,6 +483,27 @@ export type FromWebview =
    * "Abrir num separador" ou "Mudar para aqui" numa notificação.
    */
   | { type: "forkFromMessage"; messageID: string }
+  /**
+   * Botão "Editar" de uma mensagem do utilizador (T54): pede o texto
+   * original, os chips de contexto e as imagens reutilizáveis dessa
+   * mensagem para o editor inline. A extensão valida que o id é mesmo
+   * uma mensagem do utilizador desta sessão (a mesma guarda do
+   * `revertToMessage`) e responde com `editUserMessage` (Extensão ->
+   * Webview); sem sessão ou fora do histórico, responde com `error`.
+   * Sem imagens reutilizáveis (T51 não fundido), `images` vai vazio.
+   */
+  | { type: "editUserMessage"; messageID: string }
+  /**
+   * "Reenviar" do editor inline de uma mensagem (T54): `text` é o texto
+   * editado (a extensão volta a validar que não vem vazio). A extensão
+   * confirma com o texto adaptado do checkpoint ("As alterações a
+   * ficheiros feitas a partir deste pedido vão ser desfeitas"),
+   * reverte a sessão a partir de `messageID` e envia o texto editado
+   * com o modelo/agente/esforço actuais da conversa, pelo caminho de
+   * envio normal (fila, chips e checkpoints incluídos). Se o revert
+   * falhar, nada é enviado e vem um `error` em pt-PT.
+   */
+  | { type: "resendEditedMessage"; messageID: string; text: string; modelID: string; agent: AgentName }
   /** Botão "Refazer" da barra de checkpoint (T17): `session.unrevert`, com a mesma confirmação modal do `/redo`. */
   | { type: "redoRevert" }
   /** Seletor de modo / `Shift+Tab` no input: a extensão guarda o modo só em memória (cada arranque começa em `ask`) e confirma com `modeChanged`. */
@@ -677,6 +698,22 @@ export type ToWebview =
    * com esse provisório (a vista foi reposta entretanto), é ignorada.
    */
   | { type: "userMessageID"; tempID: string; messageID: string }
+  /**
+   * Texto original de uma mensagem do utilizador (T54), em resposta ao
+   * `editUserMessage` do webview: é o que o editor inline pré-preenche,
+   * com os chips de contexto da mensagem em leitura (os webview mostra-os
+   * tal como ficaram no envio original) e as imagens reutilizáveis
+   * (`{mime, filename, url}` das file-parts do servidor; vazio sem T51
+   * ou sem imagens na mensagem). Não entra no histórico: é só a
+   * fotografia para a edição.
+   */
+  | {
+      type: "editUserMessage"
+      messageID: string
+      text: string
+      chips: ContextChip[]
+      images: { mime: string; filename?: string; url: string }[]
+    }
   /**
    * Cria ou substitui uma part (identificada por part.id). `createdAt`
    * (epoch ms) é o `time.created` da mensagem do assistente a que a part

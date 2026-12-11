@@ -23,8 +23,14 @@ import type {
 } from "./bridgeTypes"
 import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
 import { realPathResolver } from "./fsPaths"
-import { toImageAttachment } from "./core/attachments"
-import { PendingUserMessageIDs } from "./core/checkpoints"
+import { imagesOfParts, toImageAttachment } from "./core/attachments"
+import {
+  buildEditResendParts,
+  canEditUserMessage,
+  editedTextToSend,
+  PendingUserMessageIDs,
+  reusableFileParts,
+} from "./core/checkpoints"
 import {
   COMMAND_PREVIEW_MAX_LENGTH,
   commandPreview,
@@ -130,6 +136,7 @@ import { ConversationRegistry, routeEvent } from "./core/conversations"
 import { isSubagentQuestion, validateQuestionAnswers } from "./core/questions"
 import type {
   AgentName,
+  ContextChip,
   FromWebview,
   ModelOption,
   PermissionMode,
@@ -280,6 +287,13 @@ export class ConversationController implements vscode.Disposable {
   private disposed = false
   private queue: ToWebview[] = []
   private chips = new Map<string, ChipWithPart>()
+  /**
+   * Chips de contexto de cada bolha do utilizador desta vista (T54):
+   * fotografia `{messageID -> chips}` no envio ao vivo/normal, para o
+   * editor inline os mostrar em leitura. Sem entrada (histórico reposto
+   * ou bolha sem chips), a edição mostra só o texto.
+   */
+  private userBubbleChips = new Map<string, ContextChip[]>()
   private sessionID: string | undefined
   private messageSub: vscode.Disposable | undefined
   /**
@@ -1635,6 +1649,10 @@ export class ConversationController implements vscode.Disposable {
         return this.revertToMessage(msg.messageID)
       case "forkFromMessage":
         return this.forkFromMessage(msg.messageID)
+      case "editUserMessage":
+        return this.editUserMessage(msg.messageID)
+      case "resendEditedMessage":
+        return this.resendEditedMessage(msg.messageID, msg.text, msg.modelID, msg.agent)
       case "redoRevert":
         return this.redoRevert()
       case "setMode":
@@ -3303,6 +3321,7 @@ export class ConversationController implements vscode.Disposable {
     // Primeira mensagem da sessão: o tempo da pílula começa já (T35), antes
     // de a bolha chegar ao webview.
     this.noteFirstUserMessage()
+    this.userBubbleChips.set(tempID, entry.chips.map((c) => ({ ...c })))
     this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
     this.busy = true
     this.post({ type: "status", state: "busy" })
@@ -3570,9 +3589,10 @@ export class ConversationController implements vscode.Disposable {
    * de snapshots e podem apagar alterações feitas fora do agente (incidente
    * T06c/T11). O texto é o mesmo nos três sítios; só muda o rótulo do botão.
    */
-  private async confirmRevertRedo(action: string): Promise<boolean> {
+  private async confirmRevertRedo(action: string, message?: string): Promise<boolean> {
     const confirm = await vscode.window.showWarningMessage(
-      "Isto repõe ficheiros do projeto para o estado desse ponto. Alterações feitas depois, incluindo as tuas, podem perder-se.",
+      message ??
+        "Isto repõe ficheiros do projeto para o estado desse ponto. Alterações feitas depois, incluindo as tuas, podem perder-se.",
       { modal: true },
       action,
     )
@@ -3591,10 +3611,11 @@ export class ConversationController implements vscode.Disposable {
     sid: string,
     targetID: string,
     label: string,
-  ): Promise<void> {
-    if (!(await this.confirmRevertRedo("Desfazer"))) return
+    confirmMessage?: string,
+  ): Promise<boolean> {
+    if (!(await this.confirmRevertRedo("Desfazer", confirmMessage))) return false
     await bridge.revertSession(sid, targetID)
-    if (this.bridge !== bridge || this.sessionID !== sid) return
+    if (this.bridge !== bridge || this.sessionID !== sid) return false
     this.post({ type: "sessionReset", sessionID: sid, label })
     // O reset apaga as bolhas e o histórico reposto já traz os ids reais:
     // nenhum provisório pendente tem bloco onde possa ser trocado (T17).
@@ -3606,8 +3627,9 @@ export class ConversationController implements vscode.Disposable {
     this.post({ type: "redoAvailable", available: true })
     this.usage.reset()
     await this.replayHistory(bridge, sid)
-    if (this.bridge !== bridge || this.sessionID !== sid) return
+    if (this.bridge !== bridge || this.sessionID !== sid) return false
     await this.resync()
+    return true
   }
 
   /** Repõe as mensagens revertidas (T11/T17): o mesmo caminho de `applyRevert` ao contrário, com o "Refazer" a desaparecer. */
@@ -3661,6 +3683,200 @@ export class ConversationController implements vscode.Disposable {
       await this.applyRevert(bridge, sid, targetID, "Voltou a este ponto")
     } catch (err) {
       this.reportError(err, "voltar a este ponto falhou")
+    }
+  }
+
+  /**
+   * Botão "Editar" de uma mensagem do utilizador (T54): valida o id
+   * contra o histórico da sessão activa (a mesma guarda do
+   * `revertToMessage`) e devolve o texto original, os chips de contexto
+   * da mensagem e as imagens reutilizáveis para o editor inline da
+   * bolha. Sem sessão, ocupado ou fora do histórico, é um `error` em
+   * pt-PT e nada abre. Os chips vêm da fotografia da bolha no servidor
+   * (`session.messages`, file-parts de texto) quando há; no caminho
+   * simples (sem mensagens cruas) vão vazios, como no histórico reposto.
+   */
+  private async editUserMessage(messageID: string): Promise<void> {
+    try {
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem sessão activa para editar." })
+        return
+      }
+      if (this.busy) {
+        this.post({
+          type: "error",
+          message: "O agente está ocupado. Espera que termine ou para-o primeiro.",
+        })
+        return
+      }
+      const targetID = typeof messageID === "string" ? messageID.trim() : ""
+      if (!targetID) {
+        this.post({ type: "error", message: "Esta mensagem não está no histórico desta sessão." })
+        return
+      }
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (!hasUserMessage(history, targetID)) {
+        this.post({
+          type: "error",
+          message: "Esta mensagem não está no histórico desta sessão, por isso não pode ser editada.",
+        })
+        return
+      }
+      const entry = history.find((h) => h.role === "user" && h.id === targetID)
+      const text = entry && entry.role === "user" ? entry.text : ""
+      const pendingTemp = this.pendingUserMessages.pending().length > 0
+      if (!canEditUserMessage({ text, busy: false, hasPendingTempID: pendingTemp })) {
+        this.post({
+          type: "error",
+          message:
+            text.startsWith("/")
+              ? "As invocações de comandos não podem ser editadas."
+              : "Esta mensagem não pode ser editada.",
+        })
+        return
+      }
+      // Chips da fotografia da bolha nesta vista e imagens reutilizáveis
+      // da mensagem crua do servidor, quando a bridge as expõe (T51
+      // fundido): sem `rawMessages`, só o texto e os chips voltam.
+      let chips: ContextChip[] = []
+      let images: { mime: string; filename?: string; url: string }[] = []
+      if (bridge.rawMessages) {
+        try {
+          const raw = await bridge.rawMessages(sid)
+          if (this.bridge !== bridge || this.sessionID !== sid) return
+          const rawEntry = raw.find((m) => {
+            const rec = m && typeof m === "object" ? (m as { info?: { id?: unknown } }).info : undefined
+            return rec?.id === targetID
+          })
+          images = reusableFileParts(rawEntry).map((p) => ({
+            mime: p.mime,
+            ...(p.filename ? { filename: p.filename } : {}),
+            url: p.url,
+          }))
+          // As imagens (T51) vão em `images`, não repetidas nos chips.
+          chips = (this.userBubbleChips.get(targetID) ?? []).filter((c) => c.kind !== "image").map((c) => ({ ...c }))
+        } catch {
+          // Sem a forma crua, a edição segue só com o texto.
+        }
+      }
+      this.post({ type: "editUserMessage", messageID: targetID, text, chips, images })
+    } catch (err) {
+      this.reportError(err, "preparar edição falhou")
+    }
+  }
+
+  /**
+   * "Reenviar" do editor inline (T54): confirma com o texto adaptado do
+   * checkpoint ("As alterações a ficheiros feitas a partir deste pedido
+   * vão ser desfeitas"), reverte a sessão a partir da mensagem original
+   * e envia o texto editado com o modelo/agente/esforço actuais da
+   * conversa, pelo caminho de envio normal (`send`-equivalente aqui:
+   * entra em fila se estiver ocupado, senão vai direito — `busy` é
+   * recusado à entrada, por isso o reenvio vai directo pela fila vazia).
+   * Se o revert falhar, nada é enviado. `images` reutilizadas da
+   * mensagem original (quando T51 está fundido) vão à frente do texto,
+   * na mesma posição relativa do envio original.
+   */
+  private async resendEditedMessage(
+    messageID: string,
+    editedRaw: string,
+    modelID: string,
+    agent: AgentName,
+  ): Promise<void> {
+    try {
+      const text = editedTextToSend(editedRaw)
+      if (text === undefined) {
+        this.post({ type: "error", message: "Escreve um texto antes de reenviar." })
+        return
+      }
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const targetID = typeof messageID === "string" ? messageID.trim() : ""
+      const history = targetID ? await bridge.history(sid) : []
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const entry = history.find((h) => h.role === "user" && h.id === targetID)
+      if (!entry || entry.role !== "user") {
+        this.post({
+          type: "error",
+          message: "Esta mensagem não está no histórico desta sessão, por isso não pode ser reenviada.",
+        })
+        return
+      }
+      if (!canEditUserMessage({ text: entry.text, busy: false, hasPendingTempID: false })) {
+        this.post({ type: "error", message: "Esta mensagem não pode ser editada nem reenviada." })
+        return
+      }
+      // Imagens reutilizadas da mensagem original (T51 fundido): as
+      // file-parts do servidor, já filtradas por `buildEditResendParts`.
+      let rawEntry: unknown
+      if (bridge.rawMessages) {
+        try {
+          const raw = await bridge.rawMessages(sid)
+          if (this.bridge !== bridge || this.sessionID !== sid) return
+          rawEntry = raw.find((m) => {
+            const rec = m && typeof m === "object" ? (m as { info?: { id?: unknown } }).info : undefined
+            return rec?.id === targetID
+          })
+        } catch {
+          rawEntry = undefined
+        }
+      }
+      const parts: PromptPart[] = buildEditResendParts(text, rawEntry).map((p) =>
+        p.type === "text"
+          ? { type: "text", text: p.text }
+          : { type: "file", mime: p.mime, filename: p.filename ?? "", url: p.url },
+      )
+      const confirmMessage =
+        "As alterações a ficheiros feitas a partir deste pedido vão ser desfeitas. Isto repõe ficheiros do projeto para o estado desse ponto. Alterações feitas depois, incluindo as tuas, podem perder-se."
+      // `applyRevert` confirma (texto adaptado) e, se o utilizador
+      // cancelar, nada acontece. Se o revert falhar, lança e o catch
+      // aqui reporta sem enviar nada.
+      if (!(await this.applyRevert(bridge, sid, targetID, "Pedido editado e reenviado", confirmMessage))) return
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      // Reenvio pelo caminho normal: modelo/agente actuais da conversa,
+      // esforço do modelo do envio, fila limpa pelo revert.
+      const resolvedModelID = typeof modelID === "string" && modelID.trim() !== "" ? modelID : this.modelOptions()[0].modelID
+      const resolvedAgent: AgentName = agent === "plan" || this.permissionMode === "plan" ? "plan" : "build"
+      const sendVariant = this.variantForModel(resolvedModelID)
+      const entry2: QueuedSend = {
+        id: randomUUID(),
+        sessionID: sid,
+        text,
+        modelID: resolvedModelID,
+        agent: resolvedAgent,
+        ...(sendVariant ? { variant: sendVariant } : {}),
+        chips: imagesOfParts(parts).map((image) => ({
+          id: randomUUID(),
+          label: image.filename,
+          kind: "image" as const,
+          thumb: image.url,
+        })),
+        parts,
+      }
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
+        if (this.messageQueue.enqueue(entry2)) {
+          this.postQueue()
+          void this.drainQueue()
+        }
+        return
+      }
+      await this.deliverPrompt(bridge, sid, entry2)
+      this.post({ type: "redoAvailable", available: false })
+    } catch (err) {
+      this.reportError(err, "reenviar pedido editado falhou")
     }
   }
 
@@ -4871,6 +5087,13 @@ export class ConversationController implements vscode.Disposable {
         // projeto) a associação devolve undefined e nada se envia.
         const association = this.pendingUserMessages.associate(ev.sessionID, ev.messageID)
         if (!association) return
+        // Chips da bolha passam do provisório para o id real (T54): o
+        // editor inline lê-os por `messageID` sem depender da vista.
+        const bubbleChips = this.userBubbleChips.get(association.tempID)
+        if (bubbleChips !== undefined) {
+          this.userBubbleChips.delete(association.tempID)
+          this.userBubbleChips.set(association.messageID, bubbleChips)
+        }
         return this.post({ type: "userMessageID", tempID: association.tempID, messageID: association.messageID })
       }
       case "part": {

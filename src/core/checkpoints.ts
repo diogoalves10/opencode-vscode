@@ -114,3 +114,109 @@ export class PendingUserMessageIDs {
     return this.sessionID
   }
 }
+
+// ---------- Editar um pedido anterior e reenviar (T54) ----------
+
+/**
+ * Guarda de "Editar" por mensagem (T54): o mesmo critério do "Voltar a
+ * este ponto" (T17) — o id é o real do servidor, conhecido no histórico
+ * da conversa — mais o estado ao vivo: sem sessão em curso, fora de uma
+ * invocação de slash (`/` no texto, que nunca tem id associado nesta
+ * vista), sem pendente temporário por associar e com a conversa livre.
+ * O webview chama-a para mostrar/desactivar o botão e a extensão
+ * volta a validá-la antes de tocar na sessão (`editUserMessage`).
+ */
+export interface EditableUserMessageInput {
+  /** Texto (já unido) da mensagem do utilizador no histórico. */
+  text: string | undefined
+  /** A conversa está a correr uma volta (`busy`)? */
+  busy: boolean
+  /** Há algum provisório ainda por associar ao id real do servidor? */
+  hasPendingTempID: boolean
+}
+
+/** Sim se a mensagem pode ser editada e reenviada (ver `EditableUserMessageInput`). */
+export function canEditUserMessage(input: EditableUserMessageInput): boolean {
+  if (input.text === undefined || input.text.trim() === "") return false
+  if (input.text.startsWith("/")) return false
+  if (input.hasPendingTempID) return false
+  return !input.busy
+}
+
+/** Texto a pré-preencher no editor inline: o original, sem aparar (T54). */
+export function editPrefillText(text: string | undefined): string {
+  return typeof text === "string" ? text : ""
+}
+
+/**
+ * Texto editado pronto a reenviar, ou `undefined` quando não há nada
+ * para enviar (vazio ou só espaços). O interior fica como está — só as
+ * pontas são aparadas, como num envio normal.
+ */
+export function editedTextToSend(edited: string | undefined): string | undefined {
+  if (typeof edited !== "string") return undefined
+  const trimmed = edited.trim()
+  return trimmed === "" ? undefined : trimmed
+}
+
+/**
+ * Part de ficheiro reutilizável de uma mensagem anterior (T54): forma
+ * crua de `FilePart` do SDK v1 (`{type:"file", mime, filename?, url}`),
+ * tal como chega em `session.messages`. Só o que o servidor devolve é
+ * reutilizado — ids/sessão/mensagem/fonte de quem o criou ficam de
+ * fora, e uma part sem `mime`/`url` utilizáveis (ou `url` que não seja
+ * `data:`/`http:`/`https:`/`file:`) é descartada em vez de ir.
+ */
+export interface ReusableFilePart {
+  type: "file"
+  mime: string
+  filename?: string
+  url: string
+}
+
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+}
+
+function isReusableFileURL(url: string): boolean {
+  if (url.startsWith("data:")) return true
+  try {
+    const u = new URL(url)
+    return u.protocol === "http:" || u.protocol === "https:" || u.protocol === "file:"
+  } catch {
+    return false
+  }
+}
+
+/** Construir as parts de ficheiro reutilizáveis de uma mensagem crua do servidor. */
+export function reusableFileParts(rawMessage: unknown): ReusableFilePart[] {
+  const rec = asRecord(rawMessage)
+  const parts = rec?.parts
+  if (!Array.isArray(parts)) return []
+  const out: ReusableFilePart[] = []
+  for (const part of parts) {
+    const p = asRecord(part)
+    if (!p || p.type !== "file") continue
+    const mime = typeof p.mime === "string" ? p.mime.trim() : ""
+    const url = typeof p.url === "string" ? p.url.trim() : ""
+    if (!mime || !url || !isReusableFileURL(url)) continue
+    const filename = typeof p.filename === "string" && p.filename.trim() !== "" ? p.filename.trim() : undefined
+    out.push(filename ? { type: "file", mime, filename, url } : { type: "file", mime, url })
+  }
+  return out
+}
+
+/**
+ * Parts finais de um reenvio editado (T54): as imagens reutilizadas
+ * primeiro (a mesma posição relativa que tinham no envio original de
+ * T51) e o texto editado no fim; sem imagens, é só o texto. Parts sem
+ * forma reutilizável são descartadas por `reusableFileParts`.
+ */
+export type EditResendPart =
+  | { type: "text"; text: string }
+  | { type: "file"; mime: string; filename?: string; url: string }
+
+export function buildEditResendParts(editedText: string, rawMessage: unknown): EditResendPart[] {
+  const files = reusableFileParts(rawMessage)
+  return [...files, { type: "text", text: editedText }]
+}

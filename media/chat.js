@@ -63,6 +63,10 @@
     // provisório nas enviadas ao vivo e passa ao real do servidor quando
     // chega `userMessageID` (T17); o botão lê sempre o `ref` actual.
     userBlocks: new Map(),
+    // Edição inline de um pedido anterior (T54): messageID da bolha que
+    // está a ser editada (só uma de cada vez) — o editor vive dentro da
+    // bolha e desaparece ao cancelar/reenviar/reset.
+    editingMessageID: null,
     permissions: new Map(), // permissionID -> elemento
     // Perguntas do agente (tool `question`): questionID -> { card, request,
     // picks: [{ selected: Set<label>, custom: string }], tab, sent }.
@@ -2416,6 +2420,23 @@
     updateSend()
     renderRedo()
     renderChanges()
+    // Editar fica desactivado com o agente ocupado (T54): actualiza os
+    // botões já pintados sem recriar as bolhas.
+    for (const entry of S.userBlocks.values()) {
+      const btn = entry.box.querySelector(".edit-btn")
+      if (!btn) continue
+      const usable =
+        entry.ref.id &&
+        entry.ref.id.startsWith("msg_") &&
+        !entry.box.classList.contains("editing") &&
+        !S.busy
+      btn.disabled = !usable
+      btn.title = S.busy
+        ? "Espera que o agente termine ou pára-o (Esc)"
+        : usable
+          ? "Editar este pedido e reenviar (desfaz as alterações seguintes)"
+          : btn.title
+    }
   }
 
   // ---------- checkpoint revertido (T17) ----------
@@ -3167,11 +3188,145 @@
         const messageID = box.dataset.messageId || ref.id
         if (messageID) post({ type: "forkFromMessage", messageID })
       })
-      actions.append(copyBtn, revertBtn, forkBtn)
+      // T54: editar este pedido e reenviar. A mesma guarda visual do
+      // revert (id real conhecido, não é invocação de slash); a
+      // extensão volta a validar tudo antes de abrir o editor.
+      const editable = canEditBubble(m, ref.id)
+      const editBtn = h("button", "btn secondary edit-btn msg-action-btn", "Editar")
+      editBtn.type = "button"
+      editBtn.addEventListener("click", () => {
+        const messageID = box.dataset.messageId || ref.id
+        if (messageID) post({ type: "editUserMessage", messageID })
+      })
+      if (!editable) {
+        editBtn.disabled = true
+        editBtn.title = S.busy
+          ? "Espera que o agente termine ou pára-o (Esc)"
+          : "Só mensagens com id do servidor podem ser editadas"
+      } else if (S.busy) {
+        editBtn.disabled = true
+        editBtn.title = "Espera que o agente termine ou pára-o (Esc)"
+      } else {
+        editBtn.title = "Editar este pedido e reenviar (desfaz as alterações seguintes)"
+      }
+      actions.append(copyBtn, revertBtn, forkBtn, editBtn)
       box.append(actions)
       if (ref.id) S.userBlocks.set(ref.id, { box, ref })
       list.append(box)
     })
+  }
+
+  // ---------- edição de um pedido anterior (T54) ----------
+  // Cópia das regras puras de src/core/checkpoints.ts (`canEditUserMessage`,
+  // `editPrefillText`, `editedTextToSend`): o webview é JS puro sem imports.
+  // Manter em sincronia com a cópia da extensão.
+  function canEditBubble(m, messageID) {
+    if (!messageID || typeof messageID !== "string") return false
+    const text = typeof m.text === "string" ? m.text : ""
+    if (text.trim() === "" || text.startsWith("/")) return false
+    // Id provisório (UUID sem `msg_`): ainda sem id real do servidor.
+    if (!messageID.startsWith("msg_")) return false
+    return !S.busy
+  }
+
+  function editPrefillText(text) {
+    return typeof text === "string" ? text : ""
+  }
+
+  function editedTextToSend(edited) {
+    if (typeof edited !== "string") return undefined
+    const trimmed = edited.trim()
+    return trimmed === "" ? undefined : trimmed
+  }
+
+  function openEditEditor(messageID, data) {
+    const entry = S.userBlocks.get(messageID)
+    if (!entry || !entry.box || !entry.box.isConnected) return
+    const box = entry.box
+    // Uma edição de cada vez: fechar a anterior sem enviar.
+    if (S.editingMessageID && S.editingMessageID !== messageID) {
+      const prev = S.userBlocks.get(S.editingMessageID)
+      if (prev) closeEditEditor(prev.box)
+    }
+    S.editingMessageID = messageID
+    box.classList.add("editing")
+    // Esconder o texto e as acções actuais; o editor substitui-os.
+    for (const child of [...box.children]) {
+      if (child.classList && child.classList.contains("msg-edit")) continue
+      child.hidden = true
+    }
+    const wrap = h("div", "msg-edit")
+    const ta = h("textarea", "msg-edit-input")
+    ta.value = editPrefillText(data && data.text)
+    ta.rows = Math.min(8, Math.max(2, ta.value.split("\n").length))
+    ta.setAttribute("aria-label", "Editar pedido")
+    if (data && Array.isArray(data.chips) && data.chips.length) {
+      const chipsRow = h("div", "chips inline msg-edit-chips")
+      renderChips(data.chips, chipsRow)
+      wrap.append(chipsRow)
+    }
+    if (data && Array.isArray(data.images) && data.images.length) {
+      const imgs = h("div", "msg-edit-images")
+      for (const img of data.images) {
+        if (!img || typeof img.url !== "string" || !img.url.startsWith("data:")) continue
+        const im = document.createElement("img")
+        im.className = "msg-edit-thumb"
+        im.src = img.url
+        im.alt = typeof img.filename === "string" ? img.filename : "imagem"
+        imgs.append(im)
+      }
+      if (imgs.children.length) wrap.append(imgs)
+    }
+    const row = h("div", "msg-edit-actions")
+    const resendBtn = h("button", "btn primary msg-edit-resend", "Reenviar")
+    resendBtn.type = "button"
+    resendBtn.title = "Reenviar com o texto editado (Ctrl+Enter)"
+    const cancelBtn = h("button", "btn secondary msg-edit-cancel", "Cancelar")
+    cancelBtn.type = "button"
+    cancelBtn.title = "Cancelar a edição (Esc)"
+    const doResend = () => {
+      const text = editedTextToSend(ta.value)
+      if (text === undefined) {
+        notice("error-notice", "Escreve um texto antes de reenviar.")
+        return
+      }
+      closeEditEditor(box)
+      post({
+        type: "resendEditedMessage",
+        messageID,
+        text,
+        modelID: S.model,
+        agent: S.agent || "build",
+      })
+    }
+    const doCancel = () => closeEditEditor(box)
+    resendBtn.addEventListener("click", doResend)
+    cancelBtn.addEventListener("click", doCancel)
+    ta.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault()
+        doResend()
+      } else if (e.key === "Escape") {
+        e.preventDefault()
+        doCancel()
+      }
+    })
+    row.append(resendBtn, cancelBtn)
+    wrap.append(ta, row)
+    box.append(wrap)
+    try {
+      ta.focus()
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+    } catch {}
+  }
+
+  function closeEditEditor(box) {
+    if (!box) return
+    const wrap = box.querySelector(".msg-edit")
+    if (wrap) wrap.remove()
+    for (const child of box.children) child.hidden = false
+    box.classList.remove("editing")
+    if (S.editingMessageID && box.dataset.messageId === S.editingMessageID) S.editingMessageID = null
   }
 
   // ---------- acções de turno: copiar/marcar e hora (T50) ----------
@@ -4448,6 +4603,7 @@
         S.parts.clear()
         S.blocks.clear()
         S.userBlocks.clear()
+        S.editingMessageID = null
         S.permissions.clear()
         S.questions.clear()
         S.todos = []
@@ -4549,6 +4705,11 @@
         S.userBlocks.set(m.messageID, entry)
         break
       }
+      case "editUserMessage":
+        // Resposta ao "Editar" (T54): abre o editor inline na bolha com
+        // o texto original, os chips em leitura e as imagens reutilizadas.
+        openEditEditor(m.messageID, m)
+        break
       case "partUpdate":
         upsertPart(m.part, m.createdAt)
         break

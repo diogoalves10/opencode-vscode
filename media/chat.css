@@ -70,6 +70,18 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
 .msg.assistant:focus-within .turn-actions { opacity: 1; }
 .msg-action-btn { font-size: 0.85em; padding: 2px 8px; }
 .msg.bookmarked { border-left: 3px solid var(--vscode-charts-yellow); padding-left: 6px; }
+/* edição inline de um pedido (T54) */
+.msg.user.editing { outline: 1px solid var(--vscode-focusBorder); }
+.msg-edit { display: flex; flex-direction: column; gap: 6px; }
+.msg-edit-input {
+  width: 100%; min-width: 200px; resize: vertical;
+  background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  border-radius: 2px; padding: 6px 8px;
+}
+.msg-edit-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.msg-edit-images { display: flex; gap: 6px; flex-wrap: wrap; }
+.msg-edit-thumb { max-width: 120px; max-height: 120px; border: 1px solid var(--vscode-panel-border); border-radius: 4px; }
 .msg.flash-highlight { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 
 /* barra do refazer depois de voltar atrás (T17) */
