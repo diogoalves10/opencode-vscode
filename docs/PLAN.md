@@ -403,6 +403,47 @@ Waves (each wave is planned in detail before it is dispatched):
 - Pure guard and payload building in `src/core/checkpoints.ts` (extend) with tests.
 - Acceptance: gates; unit tests; an integration-free manual flow described in the report.
 
+### T55 Mid-turn steering, send-now and queue reorder (G6)
+- Probe first (temp folder, real 1.19.6 server) and record in the report: (a) `prompt_async` while the session is busy: rejected, queued by the server, or injected after the current tool call? (b) `abort` then prompt: is the partial assistant message kept and does the next turn see it? Implement only the semantics the probe confirms.
+- The send button becomes a split button while the agent is busy (Copilot): "Pôr na fila" (default, today's behaviour), "Orientar" (steer: deliver the message as soon as the current tool call ends, Claude Code style; if the server cannot inject mid-turn, implement it as abort-after-current-tool + send), "Parar e enviar" (abort now, then send). Keyboard: Enter = queue, Ctrl+Enter = steer, Ctrl+Shift+Enter = stop and send; show the hints in the menu.
+- Queue (`src/core/queue.ts`, T18): drag-and-drop reorder of queued items, "Enviar agora" per item (steer with that item), "Editar" per item (moves its text back to the composer and removes it from the queue).
+- Pure ordering/steer state machine in `src/core/queue.ts` with tests.
+- Acceptance: gates; unit tests; probe results.
+
+### T56 Plan review document (G3)
+- When a turn finishes in Plan mode (agent `plan`) with non-empty text, the last assistant message shows a review bar: "Abrir plano", "Implementar", "Rejeitar".
+- "Abrir plano" opens the plan as an editable Markdown document (untitled `plan-<short session id>.md`, language markdown) beside the chat. The user can edit it and add comments as lines starting with `> ` or `<!-- -->` blocks. The webview review bar then also shows "Enviar feedback".
+- "Implementar": leaves Plan mode (agent back to the previous primary agent, mode back to the previous permission mode) and sends a prompt "Implementa o plano seguinte." followed by the current document text (edited or original). "Enviar feedback": stays in Plan mode and sends the diff between the original plan and the edited document plus the comments, asking for a revised plan. "Rejeitar": stays in Plan mode, closes the review bar.
+- Copilot parity: a "Rever plano" item also appears in the slash menu while in Plan mode.
+- Pure helpers (extract plan text from the assistant parts, build the implement/feedback prompts, line diff summary reusing `src/core/diff.ts`) in `src/core/planReview.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T57 Session organization: archive, pin, search, no silent deletion (G11)
+- Client-side metadata in `workspaceState` keyed by session id: `{archived?, pinned?, group?}`; pure merge with `session.list` in `src/core/sessionOrganize.ts`.
+- Sessions QuickPick: search by title (built-in filter), separators "Fixadas", "Recentes", "Arquivadas" (collapsed into a "Mostrar arquivadas (N)" item), item buttons: fixar/desafixar, arquivar/desarquivar, mudar o nome (T47), apagar. Pinned first.
+- Retention (`opencodeChat.maxSessions`, today deletes old sessions silently): new setting `opencodeChat.sessionRetention` with `"archive"` (default: beyond the cap, sessions are archived client-side, never deleted) or `"delete"` (today's behaviour). Pinned and open sessions are never pruned. Keep the existing invariants and tests of the prune code (`src/conversation.ts` ~4567–4620).
+- Auto-archive: sessions without activity for `opencodeChat.autoArchiveDays` (default 0 = off).
+- Acceptance: gates; unit tests covering merge, sort, retention and the pinned/open invariants.
+
+### T58 Richer context mentions (G14)
+- The `@` menu (`src/core/mentions.ts`) gains categories after files: folders (attach as a file part list of the folder's files, capped at 50 files and 200 KB total, pt-PT warning when capped), symbols (`find.symbols` from the SDK, shows kind + container + file), `@terminal` (last 200 lines of the active terminal's recent output via the shell-integration API when available; otherwise the current selection in the terminal; pt-PT hint when neither exists), `@problemas` (diagnostics of the active file, or of the workspace with `@problemas:todos`, capped at 100 entries), `@url:<https URL>` (text part with the URL and an instruction to fetch it; never fetched by the extension).
+- Each attachment shows as a chip like file chips with a category icon; chip removal works the same.
+- Pure parsing of the new mention forms, caps and serialisation of each attachment kind in `src/core/mentions.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T59 Side questions `/btw` (G17)
+- `/btw <question>` asks a side question without adding to the main session: the extension forks the current session (T47 `forkSession`) at the current tip, sends the question to the fork with the same model and agent `plan` (read-only), and shows the answer in a dismissible side card above the composer (markdown rendering as for assistant text). The fork is deleted when the card is dismissed. While the side answer streams, the main session is not blocked.
+- Copilot "quote" parity: selecting text inside an assistant message shows a small "Perguntar sobre isto" button; it pre-fills the composer with `/btw ` and the quoted text as a `> ` block.
+- Pure helpers in `src/core/sideQuestions.ts` (prompt building, quote formatting) with tests.
+- Depends on T47. Acceptance: gates; unit tests.
+
+### T60 Inline chat parity (G19)
+- In-editor inline chat (`Ctrl+I`, T22): instead of the InputBox flow, show a streaming preview: apply the agent's edit as the server reports it and show the existing T38 editor decorations with Keep/Undo at the cursor area as soon as the first edit lands, so the user does not have to open the diff afterwards. Keep the InputBox for the prompt itself.
+- Terminal inline chat: command `opencodeChat.terminalAsk` (keybinding Ctrl+I when `terminalFocus`): InputBox for a natural-language request, the agent `plan` answers with one shell command (prompt built by a pure helper asking for a single fenced command), and a QuickPick offers "Inserir no terminal" (sendText without newline) / "Executar" (with newline, confirmation in pt-PT) / "Copiar".
+- Quick Chat: command `opencodeChat.quickChat` (Ctrl+Shift+Alt+L) opens a lightweight ephemeral chat in a new editor-tab conversation that is closed and its session deleted when the tab closes, unless the user clicks "Manter".
+- Pure helpers (extract a single command from a fenced reply, prompt building) in `src/core/inlineChat.ts` with tests.
+- Acceptance: gates; unit tests.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45) → (T47, T48, T49, T50) → (T51–T54) → (T55–T60) → (T61–T72)`
