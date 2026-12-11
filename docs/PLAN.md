@@ -326,8 +326,51 @@ This repo will be published on GitHub under MIT.
 - No personal data in messages (no user names, paths, private repo names, model or proxy alias names).
 - Do not change any other file. **Accepted when:** the JSON parses and covers every input sha exactly once.
 
+## Fase 7: Claude Code + Copilot feature merge (user request, 2026-12-11)
+
+Goal: the chat offers the union of the Claude Code and GitHub Copilot Chat features. Source of truth for the gap list: `harness/runs/R01.md` (gap numbers G1–G26 below refer to its table). Where both products have the feature with different shapes, take the union of behaviours (e.g. Copilot's Queue/Steer/Stop-and-send plus Claude Code's deliver-after-tool-calls). Rules for every task: UI text pt-PT, code/comments/tests in English for new files (existing files keep their language), pure logic in `src/core/` with `node --test` unit tests, no new runtime dependencies, text-only rendering (no `innerHTML` with server or user text), real-server probes only in a temp folder outside git.
+
+Waves (each wave is planned in detail before it is dispatched):
+- Wave 1 (backend ready, small): T47 fork + rename (G7), T48 `!` shell mode (G5), T49 find in conversation + prompt navigation (G9), T50 response copy/export/bookmarks (G22).
+- Wave 2: T51 image attachments (G4), T52 custom primary agents picker + `/agents` (G2), T53 MCP management panel `/mcp` (G1), T54 edit a previous request and resend (G8).
+- Wave 3: T55 mid-turn steering / send-now / queue reorder (G6), T56 plan review document (G3), T57 session organization: archive, pin, search, no silent deletion (G11), T58 richer context mentions: folders, symbols, terminal, problems, URLs (G14), T59 side questions `/btw` (G17), T60 inline chat parity: streaming diff at cursor, terminal inline chat, Quick Chat (G19).
+- Wave 4 (large): T61 inline ghost-text completions + next-edit suggestions (G10), T62 lifecycle hooks (G15), T63 background tasks + per-subagent stop `/tasks` (G16), T64 checkpoint variants: code-only, conversation-only, summarize from here (G13), T65 auto mode + permission rules editor (G12), T66 memory viewer + path-scoped rules (G18), T67 worktree-isolated sessions (G20), T68 browser agent + browser-to-chat context (G21), T69 multi-diff Changes view extras (G23), T70 output styles + custom status line (G24), T71 voice dictation (G25), T72 plugin management (G26).
+
+### T47 Fork and rename sessions (G7)
+- Backend (verified in SDK v1 `sdk.gen.d.ts`): `session.fork({path:{id}, body:{messageID?}})` returns the new `Session`; `session.update({path:{id}, body:{title}})`. First probe the real 1.19.6 server in a temp folder: does `fork` with `messageID` copy messages before that message (exclusive) or up to it (inclusive)? Record the answer in the report and in a code comment.
+- Bridge: `forkSession(sessionID, messageID?) => Promise<string>` (new session id) and `renameSession(sessionID, title) => Promise<void>` in `IOpencodeBridge` (`src/bridgeTypes.ts`) and `src/opencodeClient.ts`.
+- Slash: `/fork [title]` forks the whole current session and switches the conversation to the fork (same controller), optional title applied with `renameSession`. `/rename <title>` renames the current session; `/rename` without text opens an InputBox prefilled with the current title. Parsing in `src/core/slash.ts` with tests; add both to `BUILTIN_SLASH_COMMANDS` (pt-PT descriptions "Ramificar a sessão", "Mudar o nome da sessão").
+- Per user message: a "Ramificar aqui" button next to "Voltar a este ponto" (`media/chat.js` ~2416) forks at that message without touching the original session. Guard with the same server-id rule used by the revert button (`src/core/slash.ts` ~210 / `src/core/checkpoints.ts`). After forking, offer (pt-PT notification) "Abrir num separador" (new editor-tab conversation via the T42 plumbing in `src/chatPanels.ts`) or "Mudar para aqui" (switch the current conversation).
+- Sessions QuickPick (`showSessions`, `src/conversation.ts` ~939): add a rename item button (pencil) next to delete.
+- The fork title defaults to `<original title> (ramo)`. Pure title logic in `src/core/sessions.ts` with tests.
+- Acceptance: gates; unit tests for parsing and titles; report states the probe result.
+
+### T48 `!` shell mode in the composer (G5)
+- Backend: `session.shell({path:{id}, body:{agent, model?, command}})` (SDK v1). Probe in a temp folder first: what parts/events does it produce (a user message + a tool part with output?), does it work while the session is busy, and does the agent see the output on the next turn? Record the answers in the report.
+- Composer (`media/chat.js` `send()` ~1771 and the input keydown ~2007): typing `!` as the first character of an empty composer enters shell mode (Claude Code behaviour): a visible mode chip "Shell" and a monospace input; Backspace on an empty input or Esc leaves the mode. A text starting with `!` sent in normal mode is also treated as a shell command (Copilot behaviour). Slash and `@` menus are disabled in shell mode.
+- New FromWebview message `{type:"shell", command}`; the extension calls a new bridge method `runShell(sessionID, command, agent, model?)`. Shell commands are not queued behind a busy turn when the server accepts them mid-turn (per the probe); otherwise they join the queue like a prompt.
+- Rendering: the resulting parts flow through the existing event pipeline; make sure the bash tool row shows the command and the output (reuse the bash summary in `src/core/toolSummary.ts` and its copy in `media/chat.js`).
+- Pure detection/normalisation (`parseShellInput`: trims the leading `!`, rejects empty commands, max length) in `src/core/shell.ts` with tests.
+- No permission prompt: the user typed the command (same as both reference products). Never run it through the extension host; only through `session.shell`.
+- Acceptance: gates; unit tests; report states the probe results.
+
+### T49 Find in conversation and prompt/code-block navigation (G9)
+- A find bar inside the chat webview: Ctrl+F (Cmd+F on macOS) while focus is in the webview opens it; Enter/Shift+Enter or F3/Shift+F3 next/previous; Esc closes; toggles for case-sensitive, whole word and regex (invalid regex shows a pt-PT hint, never throws). Counter "3 de 12".
+- Matches cover user messages, assistant text, tool rows and their collapsed details: a match inside a collapsed `<details>`/tool row expands it. Highlight with `<mark>`-like spans built with DOM APIs (split text nodes), never `innerHTML`. Clear highlights on close and when the transcript is re-rendered.
+- Navigation commands (also with keybindings scoped to the chat views, `when` clause on the webview focus): `opencodeChat.previousPrompt` / `nextPrompt` (Ctrl+Alt+Up/Down) jump between user messages; `opencodeChat.previousCodeBlock` / `nextCodeBlock` jump between code blocks. Implement as messages from the extension to the webview.
+- Pure matching (`findMatches(texts, query, {caseSensitive, wholeWord, regex})` returning `{index, start, end}` ranges, plus next/previous index wrap) in `src/core/find.ts` with tests (accents, regex special chars, empty query, invalid regex). The webview keeps its own copy of the small matcher (as it does for tool labels); keep them consistent and say so in a comment.
+- Acceptance: gates; unit tests; works in both the sidebar and the editor-tab chat.
+
+### T50 Response actions: copy, export, bookmarks (G22)
+- Each assistant turn gets a hover toolbar: "Copiar" (copies the turn as Markdown: text parts verbatim, tool rows as one line each `> tool: summary`), "Marcar" (bookmark toggle). Each user message gets "Copiar".
+- `/copy` copies the last assistant turn; `/export` asks (QuickPick) "Markdown (ficheiro)" / "JSON (ficheiro)" / "Copiar Markdown" and writes the whole conversation with `vscode.workspace.fs` to a file chosen with `showSaveDialog` (default name `<session title>.md`). The JSON form is the list of messages with their parts as the server returns them (`session.messages`).
+- Bookmarks: stored per session in `workspaceState` (`{sessionID, messageID, excerpt, createdAt}`); `/bookmarks` lists them in a QuickPick and scrolls the chat to the chosen message (loading the session first if needed). Bookmarked turns show a small marker.
+- Timestamps: hovering a message shows its local time (title attribute), from the message `time.created`.
+- Pure Markdown/JSON serialisation and bookmark list operations in `src/core/export.ts` with tests (code fences inside text, tool rows, empty turns, unicode titles in file names, Windows-invalid file name chars).
+- Acceptance: gates; unit tests.
+
 ## Ordem e dependências
 
-`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45)`
+`T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45) → (T47, T48, T49, T50) → (T51–T54) → (T55–T60) → (T61–T72)`
 
 Se o prazo apertar, a prioridade é: Fase 1, T10, T11, T14, T20, T24, T31.
