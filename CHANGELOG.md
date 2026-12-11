@@ -4,6 +4,8 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Imagens no chat: colar (Ctrl+V) ou largar até 5 imagens PNG, JPEG, GIF ou WebP (5 MB cada). Aparecem como miniatura por cima do input e na mensagem enviada, também ao reabrir a sessão, e uma mensagem pode levar só imagens. Anexar uma imagem do projeto com `@` envia-a como imagem. O OpenCode ignora as imagens dos modelos que não declaram `modalities.input` com `image`; nesses o chat avisa antes do envio.
+
 - Perguntas do agente (tool `question` do OpenCode): o agente ficava parado para sempre num passo porque a pergunta nunca aparecia no chat. Agora aparece um cartão como no Claude Code e no Copilot: opções clicáveis (teclas 1–9), "Outra resposta" escrita, escolha múltipla, um separador por pergunta, Enviar e Ignorar (Esc). Uma pergunta de escolha única envia-se com um clique; escrever no compositor responde a uma pergunta aberta. Repõe as perguntas pendentes ao reabrir a vista ou reconectar e avisa com uma notificação quando o chat não está visível (também com a barra lateral fechada). Depois de respondida, o cartão fica no histórico como resumo e a linha da tool mostra o cabeçalho da pergunta.
 - Subagentes como no Claude Code: nunca perguntam ao utilizador. O servidor arranca com a tool `question` negada aos subagentes `general` e `explore` (mesmo que a config do projeto a permita) e uma pergunta de outro subagente é recusada sem cartão; o subagente devolve o relatório e é o agente principal quem pergunta. Os pedidos de permissão dos subagentes continuam a aparecer na conversa, com o nome do subagente.
 

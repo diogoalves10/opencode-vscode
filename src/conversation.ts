@@ -23,6 +23,7 @@ import type {
 } from "./bridgeTypes"
 import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
 import { realPathResolver } from "./fsPaths"
+import { toImageAttachment } from "./core/attachments"
 import { PendingUserMessageIDs } from "./core/checkpoints"
 import {
   COMMAND_PREVIEW_MAX_LENGTH,
@@ -1524,6 +1525,25 @@ export class ConversationController implements vscode.Disposable {
     this.refreshImplicitContext()
   }
 
+  /** Imagem colada ou largada no chat (T51): vira chip com miniatura e segue como os outros chips. */
+  private attachImage(msg: { mime: string; filename: string; dataBase64: string }): void {
+    const attached = [...this.chips.values()].filter((c) => c.chip.kind === "image").length
+    const result = toImageAttachment(msg, attached)
+    if ("error" in result) {
+      this.post({ type: "error", message: result.error })
+      // O webview já contou esta imagem: repõe a contagem dele.
+      this.postChips()
+      return
+    }
+    const { mime, filename, url } = result.image
+    const id = randomUUID()
+    this.chips.set(id, {
+      chip: { id, label: filename, kind: "image", thumb: url },
+      part: { type: "file", mime, filename, url },
+    })
+    this.postChips()
+  }
+
   private async onMessage(msg: FromWebview): Promise<void> {
     try {
       await this.dispatch(msg)
@@ -1594,6 +1614,9 @@ export class ConversationController implements vscode.Disposable {
         this.postChips()
         // Tirado um chip explícito, a sugestão implícita pode voltar (T21).
         this.refreshImplicitContext()
+        return
+      case "attachImage":
+        this.attachImage(msg)
         return
       case "activateImplicitContext":
         this.activateImplicitContext()
@@ -2278,7 +2301,12 @@ export class ConversationController implements vscode.Disposable {
             type: "userMessage",
             id: h.id,
             text: h.text,
-            chips: [],
+            chips: (h.images ?? []).map((image) => ({
+              id: randomUUID(),
+              label: image.filename,
+              kind: "image" as const,
+              thumb: image.url,
+            })),
             ...(h.createdAt !== undefined ? { createdAt: h.createdAt } : {}),
           })
         } else {
@@ -3141,7 +3169,9 @@ export class ConversationController implements vscode.Disposable {
       const sid = this.sessionID
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
       const items = [...this.chips.values()]
-      const parts: PromptPart[] = [...items.map((i) => i.part), { type: "text", text }]
+      // Só com imagens (T51) não vai part de texto vazia.
+      const parts: PromptPart[] = [...items.map((i) => i.part), ...(text ? [{ type: "text" as const, text }] : [])]
+      if (parts.length === 0) return
       // Esforço do modelo do envio, resolvido já (T41): se a mensagem ficar
       // em fila (T18), leva a variante captada aqui, não a do modelo activo
       // quando ela for entregue.

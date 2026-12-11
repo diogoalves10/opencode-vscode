@@ -84,9 +84,12 @@ export function toModelOptions(raw: unknown): ModelOption[] {
       // entram na opção quando o modelo as declara — sem chave, a
       // pílula do esforço esconde-se para esse modelo.
       const variants = modelVariants(model)
+      // Leitura de imagens (T51): ausente quando o servidor não a declara.
+      const images = asRecord(asRecord(model.capabilities)?.input)?.image
       out.push({
         label: `${textField(model, "name") ?? shortID} · ${providerID}`,
         modelID,
+        ...(typeof images === "boolean" ? { images } : {}),
         ...(variants.length > 0 ? { variants } : {}),
       })
     }
@@ -105,7 +108,12 @@ function cleanConfigured(configured: readonly ModelOption[] | undefined): ModelO
     seen.add(modelID)
     const label = rec ? textField(rec, "label") : undefined
     const variants = rec ? cleanVariants(rec.variants) : []
-    out.push({ label: label ?? modelID, modelID, ...(variants.length > 0 ? { variants } : {}) })
+    out.push({
+      label: label ?? modelID,
+      modelID,
+      ...(typeof rec?.images === "boolean" ? { images: rec.images } : {}),
+      ...(variants.length > 0 ? { variants } : {}),
+    })
   }
   return out
 }
@@ -150,6 +158,7 @@ export function resolveModelOptions(
       models.push({
         label: entry.label,
         modelID: entry.modelID,
+        ...(found.images !== undefined ? { images: found.images } : {}),
         ...(variants && variants.length > 0 ? { variants } : {}),
       })
     }

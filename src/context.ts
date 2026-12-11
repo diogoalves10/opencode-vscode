@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import * as vscode from "vscode"
 import type { PromptPart } from "./bridgeTypes"
+import { imageMimeOfPath } from "./core/attachments"
 import type { ContextChip } from "./protocol"
 
 export interface ChipWithPart {
@@ -80,6 +81,6 @@ export function fileToPart(uri: vscode.Uri): ChipWithPart {
   const filename = relativePath(uri)
   return {
     chip: { id: randomUUID(), label: filename, kind: "file" },
-    part: { type: "file", mime: "text/plain", filename, url: uri.toString() },
+    part: { type: "file", mime: imageMimeOfPath(filename) ?? "text/plain", filename, url: uri.toString() },
   }
 }

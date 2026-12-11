@@ -277,6 +277,8 @@ export interface IOpencodeBridge extends vscode.Disposable {
           text: string
           /** `time.created` (epoch ms) da mensagem, para a pílula de tempo da sessão (T35) quando existe. */
           createdAt?: number
+          /** Imagens enviadas com a mensagem (T51), só quando as há. */
+          images?: { filename: string; url: string }[]
         }
       /**
        * `variant` é a variante de esforço guardada pelo servidor na

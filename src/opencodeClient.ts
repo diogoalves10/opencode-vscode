@@ -14,6 +14,7 @@ import {
 import { validStartedAt } from "./core/composerBar"
 import { toContextLimits } from "./core/contextUsage"
 import { variantFromMessageInfo } from "./core/effort"
+import { imagesOfParts } from "./core/attachments"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMentionResults } from "./core/mentions"
@@ -527,7 +528,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     sessionID: string,
   ): Promise<
     Array<
-      | { role: "user"; id: string; text: string; createdAt?: number }
+      | { role: "user"; id: string; text: string; createdAt?: number; images?: { filename: string; url: string }[] }
       | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string; createdAt?: number }
     >
   > {
@@ -545,7 +546,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     }
     const visible = sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
     const out: Array<
-      | { role: "user"; id: string; text: string; createdAt?: number }
+      | { role: "user"; id: string; text: string; createdAt?: number; images?: { filename: string; url: string }[] }
       | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string; createdAt?: number }
     > = []
     for (const m of visible) {
@@ -558,7 +559,14 @@ export class OpencodeBridge implements IOpencodeBridge {
         // da sessão (T35) quando o histórico é reposto; sem data válida, o
         // campo fica de fora e quem chama trata o início como desconhecido.
         const createdAt = validStartedAt((m.info as { time?: { created?: unknown } }).time?.created)
-        out.push(createdAt !== undefined ? { role: "user", id: m.info.id, text, createdAt } : { role: "user", id: m.info.id, text })
+        const images = imagesOfParts(m.parts)
+        out.push({
+          role: "user",
+          id: m.info.id,
+          text,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          ...(images.length > 0 ? { images } : {}),
+        })
       } else {
         const parts: UiPart[] = []
         for (const p of m.parts) {
@@ -677,7 +685,7 @@ export class OpencodeBridge implements IOpencodeBridge {
   private async enrichTaskParts(
     sessionID: string,
     out: Array<
-      | { role: "user"; id: string; text: string; createdAt?: number }
+      | { role: "user"; id: string; text: string; createdAt?: number; images?: { filename: string; url: string }[] }
       | { role: "assistant"; parts: UiPart[]; modelID?: string; createdAt?: number }
     >,
   ): Promise<void> {

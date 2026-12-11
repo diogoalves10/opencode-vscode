@@ -18,14 +18,21 @@ export interface ModelOption {
    * (T35, `variant` vindo de `options`): o esforço mostra-se num só sítio.
    */
   variants?: string[]
+  /**
+   * Se o modelo lê imagens (T51), de `capabilities.input.image`. O OpenCode
+   * deita fora as imagens dos modelos com `false`; ausente é desconhecido.
+   */
+  images?: boolean
 }
 
-/** Peça de contexto anexada à próxima mensagem (seleção ou ficheiro). */
+/** Peça de contexto anexada à próxima mensagem (seleção, ficheiro ou imagem). */
 export interface ContextChip {
   id: string
   /** Texto curto mostrado no chip, ex.: "src/a.ts#L10-20". */
   label: string
-  kind: "selection" | "file"
+  kind: "selection" | "file" | "image"
+  /** Só nas imagens (T51): `data:` URL da miniatura. */
+  thumb?: string
 }
 
 /**
@@ -428,6 +435,8 @@ export type FromWebview =
   /** Botão "Sessões": a extensão lista as sessões (`listSessions` da bridge) num QuickPick para retomar/apagar. */
   | { type: "listSessions" }
   | { type: "removeChip"; id: string }
+  /** Imagem colada ou largada no chat (T51): a extensão valida-a e responde com `chips`. */
+  | { type: "attachImage"; mime: string; filename: string; dataBase64: string }
   /**
    * Clique no chip esbatido do contexto implícito (T21): a extensão activa a
    * sugestão que ela própria tem guardada (ficheiro/selecção do editor

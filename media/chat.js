@@ -137,6 +137,10 @@
     // barra reabre fechada a cada sessão da vista; os destaques vivem só
     // nos nós de texto do transcript e somem ao fechar/re-renderizar.
     find: { open: false, query: "", caseSensitive: false, wholeWord: false, regex: false, current: -1, marks: [] },
+    // Imagens (T51): anexadas à próxima mensagem, ainda a ser lidas, e envio à espera delas.
+    images: 0,
+    imagesReading: 0,
+    sendAfterImages: false,
     dirty: new Set(),
     raf: 0,
   }
@@ -1548,6 +1552,7 @@
     graphPill.setAttribute("aria-label", title)
   }
   function renderComposerBar() {
+    updateImageWarning()
     updateSessionTime()
     const entries = composerSubagentEntries()
     const running = entries.filter((e) => e.running).length
@@ -2000,7 +2005,7 @@
       sendBtn.title = "Enviar"
       sendBtn.setAttribute("aria-label", "Enviar")
       sendBtn.classList.remove("stop")
-      sendBtn.disabled = !input.value.trim()
+      sendBtn.disabled = !input.value.trim() && !S.images
     }
   }
   function sendSlash(name, args) {
@@ -2036,8 +2041,13 @@
       exitShellMode()
       return
     }
+    // Imagem colada ainda a ser lida (T51): envia quando ela chegar à extensão.
+    if (S.imagesReading) {
+      S.sendAfterImages = true
+      return
+    }
     const text = input.value.trim()
-    if (!text) return
+    if (!text && !S.images) return
     // Texto começado por "/" fora do menu vai como slash (a extensão decide;
     // comandos que precisam de agente idle são recusados lá). "/" sozinho
     // não envia nada.
@@ -2052,9 +2062,9 @@
     // Com o agente ocupado a mensagem entra em fila na extensão (T18): aqui
     // envia-se na mesma e é a extensão quem decide, com o `busy` dela. Guardar
     // já a última mensagem para o ↑ a recuperar mesmo antes de ela ter bolha.
-    S.lastUserText = text
+    if (text) S.lastUserText = text
     // O agente está parado numa pergunta: o texto escrito responde-lhe.
-    if (answerOpenQuestionWith(text)) {
+    if (text && answerOpenQuestionWith(text)) {
       input.value = ""
       resetMention()
       autosize()
@@ -2790,6 +2800,13 @@
     target.textContent = ""
     for (const c of chips) {
       const p = h("span", "chip " + c.kind)
+      if (c.kind === "image" && typeof c.thumb === "string" && c.thumb.startsWith("data:image/")) {
+        const img = h("img", "chip-thumb")
+        img.src = c.thumb
+        img.alt = c.label
+        p.title = c.label
+        p.append(img)
+      }
       p.append(h("span", "chip-label", c.label))
       if (target === chipsRow) {
         const x = h("button", "chip-x", "×")
@@ -2800,6 +2817,77 @@
         p.append(x)
       }
       target.append(p)
+    }
+  }
+
+  // ---------- imagens (T51) ----------
+  // Colar (Ctrl+V) ou largar imagens em qualquer ponto do chat. Limites
+  // duplicados de src/core/attachments.ts; a extensão volta a validar e
+  // responde com o chip em `chips`.
+  const IMAGE_MIMES = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+  const IMAGE_MAX_BYTES = 5 * 1024 * 1024
+  function attachImages(files) {
+    for (const file of files) {
+      if (!IMAGE_MIMES.includes(file.type)) {
+        notice("error-notice", "Formato de imagem não suportado. Usa PNG, JPEG, GIF ou WebP.")
+        continue
+      }
+      if (file.size > IMAGE_MAX_BYTES) {
+        notice("error-notice", "Imagem demasiado grande: o máximo é 5 MB.")
+        continue
+      }
+      S.imagesReading++
+      const reader = new FileReader()
+      reader.onload = () => {
+        const url = String(reader.result)
+        post({
+          type: "attachImage",
+          mime: file.type,
+          filename: file.name || "",
+          dataBase64: url.slice(url.indexOf(",") + 1),
+        })
+        // Conta já: um envio antes da resposta `chips` não é dado como vazio.
+        S.images++
+      }
+      reader.onerror = () => notice("error-notice", "Não foi possível ler a imagem.")
+      reader.onloadend = () => {
+        S.imagesReading--
+        updateSend()
+        if (S.imagesReading === 0 && S.sendAfterImages) {
+          S.sendAfterImages = false
+          send()
+        }
+      }
+      reader.readAsDataURL(file)
+    }
+  }
+  const imageFiles = (data) => [...((data && data.files) || [])].filter((f) => f.type.startsWith("image/"))
+  document.addEventListener("paste", (e) => {
+    const files = imageFiles(e.clipboardData)
+    // Word/Excel copiam texto e uma imagem dele: aí vale o texto.
+    if (!files.length || e.clipboardData.types.includes("text/plain")) return
+    e.preventDefault()
+    attachImages(files)
+    input.focus()
+  })
+  document.addEventListener("dragover", (e) => {
+    if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) e.preventDefault()
+  })
+  document.addEventListener("drop", (e) => {
+    const files = imageFiles(e.dataTransfer)
+    if (!files.length) return
+    e.preventDefault()
+    attachImages(files)
+    input.focus()
+  })
+  // O OpenCode deita fora as imagens dos modelos que não as declaram: avisa
+  // antes do envio. Sem informação do modelo (`images` ausente) não avisa.
+  function updateImageWarning() {
+    const old = chipsRow.querySelector(".image-warning")
+    if (old) old.remove()
+    const option = S.models.find((o) => o && o.modelID === S.model)
+    if (chipsRow.querySelector(".chip.image") && option && option.images === false) {
+      chipsRow.append(h("span", "image-warning", "⚠ Este modelo não está configurado para ler imagens."))
     }
   }
 
@@ -4565,6 +4653,9 @@
       case "chips":
         renderChips(m.chips || [], chipsRow)
         chipsRow.classList.toggle("hidden", !(m.chips && m.chips.length))
+        S.images = (m.chips || []).filter((c) => c.kind === "image").length
+        updateImageWarning()
+        updateSend()
         break
       case "implicitContext":
         S.implicitContext = m.suggestion || null
