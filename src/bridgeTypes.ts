@@ -80,7 +80,13 @@ export type BridgeEvent =
    * quando a primeira mensagem não nasceu nesta vista.
    */
   | { kind: "userMessage"; sessionID: string; messageID: string; createdAt?: number }
-  | { kind: "part"; sessionID: string; part: UiPart }
+  | {
+      kind: "part"
+      sessionID: string
+      part: UiPart
+      /** `time.created` (epoch ms) da mensagem do assistente, quando o servidor o traz (T50). */
+      createdAt?: number
+    }
   | { kind: "delta"; sessionID: string; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { kind: "permission"; request: PermissionRequest }
   /** `sessionID` pode vir ausente na forma atual de `permission.replied` ({requestID, reply}). */
@@ -278,7 +284,14 @@ export interface IOpencodeBridge extends vscode.Disposable {
        * declara — leitura tolerante em `core/effort.ts`): alimenta a
        * linha de total do turno (`… · high`) ao repor o histórico.
        */
-      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string; createdAt?: number }
     >
   >
+  /**
+   * Lista crua do servidor (`session.messages`: `{info, parts}` por
+   * mensagem, já cortada no revert como `history`), para o export JSON do
+   * `/export` (T50). Opcional na interface para os fakes de teste antigos
+   * continuarem válidos; o cliente real implementa-o sempre.
+   */
+  rawMessages?(sessionID: string): Promise<unknown[]>
 }

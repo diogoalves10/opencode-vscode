@@ -311,6 +311,20 @@ export interface UiFileChange {
   isNew?: boolean
 }
 
+/**
+ * Marcador de uma conversa (T50): uma resposta do assistente marcada pelo
+ * utilizador ("Marcar"), guardada na extensão em `workspaceState`
+ * (`BOOKMARKS_KEY` de `src/core/export.ts`) e enviada ao webview da sessão
+ * dona (`bookmarks`). `excerpt` é um resumo de uma linha para a lista do
+ * `/bookmarks`; `createdAt` é o momento em que foi marcado (epoch ms).
+ */
+export interface UiBookmark {
+  sessionID: string
+  messageID: string
+  excerpt: string
+  createdAt: number
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -550,6 +564,24 @@ export type FromWebview =
    * de confirmar o estado. A extensão decide pela fotografia em disco.
    */
   | { type: "buildGraph" }
+  /**
+   * Botão "Copiar" de um turno do assistente (T50): pede o Markdown do turno
+   * ao servidor (`turnToMarkdown` sobre as parts já convertidas) e mete-o no
+   * clipboard da extensão (`vscode.env.clipboard`). Sem `messageID`, é o
+   * último turno do assistente (o mesmo do `/copy`).
+   */
+  | { type: "copyTurn"; messageID?: string }
+  /**
+   * Botão "Copiar" de uma mensagem do utilizador (T50): o texto tal qual ela
+   * foi escrita, resolvido contra o histórico da sessão activa (`userTurnToMarkdown`).
+   */
+  | { type: "copyUserMessage"; messageID: string }
+  /**
+   * Botão "Marcar"/"Desmarcar" de um turno do assistente (T50): alterna o
+   * marcador `(sessão, mensagem)` no `workspaceState` e confirma com
+   * `bookmarks`. Sem `messageID`, é o último turno do assistente.
+   */
+  | { type: "toggleBookmark"; messageID?: string }
 
 /**
  * Estado do grafo do projeto (T45) para a pílula da barra do compositor,
@@ -622,8 +654,13 @@ export type ToWebview =
    * `modelID` e mostra o do modelo activo.
    */
   | { type: "effortChanged"; modelID: string; variants: string[]; variant?: string }
-  /** Mensagem do utilizador, mostrada logo ao enviar. `id` é provisório (UUID) nas enviadas ao vivo, ou o real (`msg_…`) quando vem do histórico. */
-  | { type: "userMessage"; id: string; text: string; chips: ContextChip[] }
+  /**
+   * Mensagem do utilizador mostrada logo ao enviar. `id` é provisório (UUID)
+   * nas enviadas ao vivo, ou o real (`msg_…`) quando vem do histórico.
+   * `createdAt` (epoch ms, `time.created` do servidor) é a hora local que o
+   * hover mostra no `title` da mensagem (T50); ausente sem data conhecida.
+   */
+  | { type: "userMessage"; id: string; text: string; chips: ContextChip[]; createdAt?: number }
   /**
    * O servidor já deu id real à mensagem enviada ao vivo (T17): o webview
    * troca o id do bloco (`data-message-id`) de `tempID` para `messageID`,
@@ -631,8 +668,13 @@ export type ToWebview =
    * com esse provisório (a vista foi reposta entretanto), é ignorada.
    */
   | { type: "userMessageID"; tempID: string; messageID: string }
-  /** Cria ou substitui uma part (identificada por part.id). */
-  | { type: "partUpdate"; part: UiPart }
+  /**
+   * Cria ou substitui uma part (identificada por part.id). `createdAt`
+   * (epoch ms) é o `time.created` da mensagem do assistente a que a part
+   * pertence: alimenta o `title` com a hora local no hover do turno (T50).
+   * Ausente ao vivo e nas mensagens sem data conhecida.
+   */
+  | { type: "partUpdate"; part: UiPart; createdAt?: number }
   /** Acrescenta texto a uma part text/reasoning em streaming. */
   | { type: "partDelta"; partID: string; messageID: string; partType: "text" | "reasoning"; delta: string }
   | { type: "permission"; request: PermissionRequest }
@@ -664,6 +706,21 @@ export type ToWebview =
    * acções "Manter"/"Desfazer" (uma a uma ou todas) já aplicadas.
    */
   | { type: "fileChanges"; files: UiFileChange[] }
+  /**
+   * Marcadores da conversa activa (T50): a lista completa dos marcadores
+   * desta sessão (`{sessionID, messageID, excerpt, createdAt}`), que
+   * substitui a anterior, como os `todos`/`fileChanges`. Vai no
+   * `init`/ressincronização e depois de cada "Marcar" bem-sucedido; o
+   * webview marca os turnos correspondentes e mantém o botão "Desmarcar".
+   */
+  | { type: "bookmarks"; bookmarks: UiBookmark[] }
+  /**
+   * Rola o chat até à mensagem indicada (T50, escolha da lista
+   * `/bookmarks`): o webview encontra o bloco por `data-message-id`
+   * (utilizador) ou pelo bloco do assistente com essa mensagem e destaca-o.
+   * Sem bloco visível (sessão ainda a carregar), é ignorada.
+   */
+  | { type: "scrollToMessage"; messageID: string }
   /**
    * Resultado local do `/tools` (T39): a lista de ferramentas do modelo
    * activo, para o bloco colapsável no fim do chat. Não é uma part nem uma

@@ -54,6 +54,8 @@ export class OpencodeBridge implements IOpencodeBridge {
   private subscribed = false
   /** Papel de cada mensagem (messageID -> role), para descartar parts do utilizador. */
   private readonly roles = new Map<string, "user" | "assistant">()
+  /** `time.created` por mensagem do assistente (T50), para o `title` do hover. */
+  private readonly createdAtByMessage = new Map<string, number>()
   /** Última mensagem de retry mostrada por sessão, para não repetir o aviso. */
   private readonly retryNotified = new Map<string, string>()
   /** Rótulo "provider/modelo" do último prompt: o retry do SSE não traz o modelo, é preciso guardá-lo aqui. */
@@ -508,12 +510,25 @@ export class OpencodeBridge implements IOpencodeBridge {
     return mergeFileChanges(fromEndpoint)
   }
 
+  async rawMessages(sessionID: string): Promise<unknown[]> {
+    const res = await this.client.session.messages({ path: { id: sessionID }, query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível carregar o histórico: ${errText(res.error)}`)
+    let revertMessageID: string | undefined
+    try {
+      const sess = await this.client.session.get({ path: { id: sessionID }, query: this.query })
+      if (!sess.error && sess.data) revertMessageID = revertMessageIDOf(sess.data)
+    } catch {
+      revertMessageID = undefined
+    }
+    return sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
+  }
+
   async history(
     sessionID: string,
   ): Promise<
     Array<
       | { role: "user"; id: string; text: string; createdAt?: number }
-      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string; createdAt?: number }
     >
   > {
     const res = await this.client.session.messages({ path: { id: sessionID }, query: this.query })
@@ -531,7 +546,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     const visible = sliceBeforeRevert(res.data, revertMessageID, (m) => m.info.id)
     const out: Array<
       | { role: "user"; id: string; text: string; createdAt?: number }
-      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; variant?: string; createdAt?: number }
     > = []
     for (const m of visible) {
       this.roles.set(m.info.id, m.info.role)
@@ -561,11 +576,15 @@ export class OpencodeBridge implements IOpencodeBridge {
         // na `info` (o tipo do SDK v1 não a declara; leitura tolerante):
         // é o que fecha a linha de total do turno ao repor o histórico.
         const variant = variantFromMessageInfo(m.info)
+        // `time.created` da mensagem do assistente (T50): alimenta o
+        // `title` com a hora local no hover do turno.
+        const createdAt = validStartedAt((m.info as { time?: { created?: unknown } }).time?.created)
         out.push({
           role: "assistant",
           parts,
           ...(modelID ? { modelID } : {}),
           ...(variant ? { variant } : {}),
+          ...(createdAt !== undefined ? { createdAt } : {}),
         })
       }
     }
@@ -641,7 +660,12 @@ export class OpencodeBridge implements IOpencodeBridge {
     const json = JSON.stringify(part)
     if (this.emittedTaskJson.get(partID) === json) return []
     this.emittedTaskJson.set(partID, json)
-    return [{ kind: "part", sessionID: entry.sessionID, part }]
+    const createdAt = this.createdAtByMessage.get(part.messageID)
+    return [
+      createdAt !== undefined
+        ? { kind: "part", sessionID: entry.sessionID, part, createdAt }
+        : { kind: "part", sessionID: entry.sessionID, part },
+    ]
   }
 
   /**
@@ -654,7 +678,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     sessionID: string,
     out: Array<
       | { role: "user"; id: string; text: string; createdAt?: number }
-      | { role: "assistant"; parts: UiPart[]; modelID?: string }
+      | { role: "assistant"; parts: UiPart[]; modelID?: string; createdAt?: number }
     >,
   ): Promise<void> {
     let hasTask = false
@@ -805,6 +829,10 @@ export class OpencodeBridge implements IOpencodeBridge {
         // actualizações seguintes do mesmo id não voltam a emitir.
         const firstSeen = !this.roles.has(info.id)
         this.roles.set(info.id, info.role)
+        if (info.role === "assistant") {
+          const at = validStartedAt((info as { time?: { created?: unknown } }).time?.created)
+          if (at !== undefined) this.createdAtByMessage.set(info.id, at)
+        }
         const out: BridgeEvent[] = []
         if (firstSeen && info.role === "user") {
           // `time.created` da mensagem: com a do envio ao vivo, é o início
@@ -860,7 +888,7 @@ export class OpencodeBridge implements IOpencodeBridge {
             }
           }
         }
-        return mapPart(rawPart, ev.properties.delta)
+        return mapPart(rawPart, ev.properties.delta, this.createdAtByMessage.get(rawPart.messageID))
       }
       case "permission.updated":
         return [{ kind: "permission", request: toPermissionRequestAny(ev.properties) }]
@@ -1034,7 +1062,7 @@ export class OpencodeBridge implements IOpencodeBridge {
 
 // ---------- Mapeamento de eventos ----------
 
-function mapPart(part: Part, delta?: string): BridgeEvent[] {
+function mapPart(part: Part, delta?: string, createdAt?: number): BridgeEvent[] {
   const ui = toUiPart(part, delta)
   if (!ui) return []
   if (ui === "delta") {
@@ -1049,7 +1077,11 @@ function mapPart(part: Part, delta?: string): BridgeEvent[] {
       },
     ]
   }
-  return [{ kind: "part", sessionID: part.sessionID, part: ui }]
+  return [
+    createdAt !== undefined
+      ? { kind: "part", sessionID: part.sessionID, part: ui, createdAt }
+      : { kind: "part", sessionID: part.sessionID, part: ui },
+  ]
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

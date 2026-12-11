@@ -62,8 +62,15 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
 }
 .msg.user .text { white-space: pre-wrap; }
 /* checkpoint por mensagem (T17) */
-.msg-actions { display: flex; margin-top: 6px; }
+.msg-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .revert-btn { font-size: 0.85em; padding: 2px 8px; }
+/* acções de turno (T50): barra discreta, visível no hover/foco */
+.turn-actions { opacity: 0; transition: opacity 0.12s; margin-top: 4px; }
+.msg.assistant:hover .turn-actions,
+.msg.assistant:focus-within .turn-actions { opacity: 1; }
+.msg-action-btn { font-size: 0.85em; padding: 2px 8px; }
+.msg.bookmarked { border-left: 3px solid var(--vscode-charts-yellow); padding-left: 6px; }
+.msg.flash-highlight { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
 
 /* barra do refazer depois de voltar atrás (T17) */
 .redo-bar {

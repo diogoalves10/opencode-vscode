@@ -4,7 +4,9 @@ import {
   BUILTIN_SLASH_COMMANDS,
   filterSlashCommands,
   findModelOption,
+  hasAssistantMessage,
   hasUserMessage,
+  lastAssistantMessageID,
   lastUserMessageID,
   parseSlash,
   revertMessageIDOf,
@@ -272,6 +274,32 @@ test("findModelOption: sem correspondência (ou texto vazio) devolve undefined",
   assert.equal(findModelOption(MODELS, "nao-existe"), undefined)
   assert.equal(findModelOption(MODELS, "  "), undefined)
   assert.equal(findModelOption([], "x"), undefined)
+})
+
+test("catálogo de incorporados: /copy, /export e /bookmarks (T50)", () => {
+  for (const name of ["copy", "export", "bookmarks"]) {
+    assert.equal(parseSlash(`/${name}`)?.kind, name)
+    assert.ok(BUILTIN_SLASH_COMMANDS.some((c) => c.name === name && c.source === "builtin"))
+  }
+  assert.deepEqual(BUILTIN_SLASH_COMMANDS.find((c) => c.name === "copy"), {
+    name: "copy",
+    description: "Copiar a última resposta",
+    source: "builtin",
+  })
+})
+
+test("lastAssistantMessageID / hasAssistantMessage: alvo do /copy e do Marcar (T50)", () => {
+  const msgs = [
+    { role: "user", id: "msg_u1" },
+    { role: "assistant", parts: [{ messageID: "msg_a1" }] },
+    { role: "assistant", parts: [] },
+    { role: "assistant", parts: [{ messageID: "msg_a2" }] },
+  ]
+  assert.equal(lastAssistantMessageID(msgs), "msg_a2")
+  assert.equal(lastAssistantMessageID([]), undefined)
+  assert.equal(hasAssistantMessage(msgs, "msg_a1"), true)
+  assert.equal(hasAssistantMessage(msgs, "msg_u1"), false)
+  assert.equal(hasAssistantMessage(msgs, ""), false)
 })
 
 test("catálogo de incorporados: /skills aparece no menu e é incorporado", () => {

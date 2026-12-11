@@ -73,12 +73,28 @@ import { parseModelID, resolveModelOptions } from "./core/model"
 import type { ServerActivity, StatusBarSnapshot } from "./core/statusBar"
 import {
   findModelOption,
+  hasAssistantMessage,
   hasUserMessage,
+  lastAssistantMessageID,
   lastUserMessageID,
   parseSlash,
   slashCommandOptions,
   toServerMessageID,
 } from "./core/slash"
+import {
+  assistantTurnOf,
+  BOOKMARKS_KEY,
+  bookmarksForSession,
+  cleanBookmarks,
+  conversationToJson,
+  conversationToMarkdown,
+  exportFileName,
+  makeBookmark,
+  toggleBookmark as toggleBookmarkInList,
+  turnToMarkdown,
+  userTurnToMarkdown,
+  type Bookmark,
+} from "./core/export"
 import {
   buildWorkspaceMentionExcludeGlob,
   EMPTY_MENTION_MAX_FILES,
@@ -119,6 +135,7 @@ import type {
   PermissionRequest,
   QuestionRequest,
   ToWebview,
+  UiBookmark,
   UiFileChange,
   UiPart,
   UiTodo,
@@ -478,6 +495,15 @@ export class ConversationController implements vscode.Disposable {
    * sessão limpam-na.
    */
   private liveTurnVariant: string | undefined
+
+  // ----- T50: copiar/exportar/marcadores -----
+  /** Marcadores desta runtime, partilhados entre conversas (ver `ChatRuntime.bookmarks`). */
+  private get bookmarks(): Bookmark[] {
+    return this.runtime.bookmarks
+  }
+  private set bookmarks(next: Bookmark[]) {
+    this.runtime.bookmarks = next
+  }
 
   constructor(runtime: ChatRuntime, id: string, options: ConversationOptions) {
     this.runtime = runtime
@@ -1085,6 +1111,7 @@ export class ConversationController implements vscode.Disposable {
       this.setSessionID(sessionID)
       this.busy = false
       this.post({ type: "sessionReset", sessionID })
+      this.postBookmarks()
       this.post({ type: "status", state: "ready" })
       await this.replayHistory(bridge, sessionID)
       if (this.bridge !== bridge || this.sessionID !== sessionID) return
@@ -1615,6 +1642,12 @@ export class ConversationController implements vscode.Disposable {
         // Clique na pílula do grafo (T45): gera quando falta, actualiza
         // quando está desactualizado; a runtime repinta todas as pílulas.
         return this.buildGraph()
+      case "copyTurn":
+        return this.copyTurn(msg.messageID)
+      case "copyUserMessage":
+        return this.copyUserMessage(msg.messageID)
+      case "toggleBookmark":
+        return this.toggleBookmark(msg.messageID)
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
@@ -1636,6 +1669,7 @@ export class ConversationController implements vscode.Disposable {
       this.flushQueue()
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
+      this.postBookmarks()
       // As bolhas voltam do histórico já com o id real (T17): os provisórios
       // pendentes eram da vista anterior e já não têm bloco onde trocar.
       this.pendingUserMessages.clear()
@@ -2240,7 +2274,13 @@ export class ConversationController implements vscode.Disposable {
       if (derivedStart !== undefined) this.sessionStartedAt = derivedStart
       for (const h of history) {
         if (h.role === "user") {
-          this.post({ type: "userMessage", id: h.id, text: h.text, chips: [] })
+          this.post({
+            type: "userMessage",
+            id: h.id,
+            text: h.text,
+            chips: [],
+            ...(h.createdAt !== undefined ? { createdAt: h.createdAt } : {}),
+          })
         } else {
           if (h.modelID) this.usageModelID = h.modelID
           for (const part of h.parts) {
@@ -2253,7 +2293,11 @@ export class ConversationController implements vscode.Disposable {
             // Histórico reposto (T38, revisão): idem ao vivo — o metadata
             // volta a alimentar as decorações do editor sem working set.
             this.rememberMetadataDiff(part, enriched)
-            this.post({ type: "partUpdate", part: enriched })
+            this.post({
+              type: "partUpdate",
+              part: enriched,
+              ...(h.createdAt !== undefined ? { createdAt: h.createdAt } : {}),
+            })
           }
         }
       }
@@ -2350,6 +2394,208 @@ export class ConversationController implements vscode.Disposable {
   /** Volta a enviar ao webview a última lista de tarefas da sessão activa. */
   private postTodos(): void {
     this.post({ type: "todos", todos: this.todos })
+  }
+
+  // ----- T50: copiar / exportar / marcadores -----
+
+  /** Envia ao webview os marcadores da sessão activa (T50). */
+  private postBookmarks(): void {
+    const sid = this.sessionID
+    if (!sid) return
+    const list: UiBookmark[] = bookmarksForSession(this.bookmarks, sid).map((b) => ({ ...b }))
+    this.post({ type: "bookmarks", bookmarks: list })
+  }
+
+  /** Persiste a lista partilhada de marcadores no `workspaceState` (T50). */
+  private saveBookmarks(): void {
+    void this.context.workspaceState.update(BOOKMARKS_KEY, this.bookmarks)
+  }
+
+  private async copyToClipboard(text: string): Promise<void> {
+    await vscode.env.clipboard.writeText(text)
+  }
+
+  /** Botão "Copiar" de um turno do assistente e `/copy` (T50). */
+  private async copyTurn(messageID?: string): Promise<void> {
+    try {
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem sessão activa para copiar." })
+        return
+      }
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const wanted = typeof messageID === "string" ? messageID.trim() : ""
+      const targetID = wanted || lastAssistantMessageID(history)
+      if (!targetID || (wanted !== "" && !hasAssistantMessage(history, wanted))) {
+        this.post({
+          type: "error",
+          message: wanted
+            ? "Esta resposta não está no histórico desta sessão."
+            : "Não há nenhuma resposta para copiar.",
+        })
+        return
+      }
+      const turn = history.find((h) => h.role === "assistant" && h.parts[0]?.messageID === targetID)
+      const markdown = turn && turn.role === "assistant" ? turnToMarkdown(turn.parts) : ""
+      if (!markdown.trim()) {
+        this.post({ type: "error", message: "Esta resposta está vazia." })
+        return
+      }
+      await this.copyToClipboard(markdown)
+      void vscode.window.showInformationMessage("Resposta copiada.")
+    } catch (err) {
+      this.reportError(err, "copiar resposta falhou")
+    }
+  }
+
+  /** Botão "Copiar" de uma mensagem do utilizador (T50). */
+  private async copyUserMessage(messageID: string): Promise<void> {
+    try {
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid || typeof messageID !== "string" || !messageID.trim()) {
+        this.post({ type: "error", message: "Sem sessão activa para copiar." })
+        return
+      }
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (!hasUserMessage(history, messageID)) {
+        this.post({ type: "error", message: "Esta mensagem não está no histórico desta sessão." })
+        return
+      }
+      const entry = history.find((h) => h.role === "user" && h.id === messageID)
+      const text = entry && entry.role === "user" ? userTurnToMarkdown(entry.text) : ""
+      if (!text.trim()) {
+        this.post({ type: "error", message: "Esta mensagem está vazia." })
+        return
+      }
+      await this.copyToClipboard(text)
+      void vscode.window.showInformationMessage("Mensagem copiada.")
+    } catch (err) {
+      this.reportError(err, "copiar mensagem falhou")
+    }
+  }
+
+  /** Botão "Marcar"/"Desmarcar" (T50): alterna o marcador e confirma com `bookmarks`. */
+  private async toggleBookmark(messageID?: string): Promise<void> {
+    try {
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem sessão activa para marcar." })
+        return
+      }
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const wanted = typeof messageID === "string" ? messageID.trim() : ""
+      const turn = assistantTurnOf(history, wanted === "" ? undefined : wanted)
+      if (!turn) {
+        this.post({
+          type: "error",
+          message: wanted
+            ? "Esta resposta não está no histórico desta sessão."
+            : "Não há nenhuma resposta para marcar.",
+        })
+        return
+      }
+      const candidate = makeBookmark(sid, turn.messageID, turn.text)
+      if (!candidate) return
+      const result = toggleBookmarkInList(this.bookmarks, candidate)
+      this.bookmarks = result.bookmarks
+      this.saveBookmarks()
+      this.postBookmarks()
+      void vscode.window.showInformationMessage(result.bookmarked ? "Resposta marcada." : "Marcador removido.")
+    } catch (err) {
+      this.reportError(err, "marcar resposta falhou")
+    }
+  }
+
+  /** `/export` (T50): QuickPick, depois ficheiro (`showSaveDialog` + `workspace.fs`) ou clipboard. */
+  private async exportSlash(): Promise<void> {
+    try {
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem sessão activa para exportar." })
+        return
+      }
+      const pick = await vscode.window.showQuickPick(
+        [
+          { label: "Markdown (ficheiro)", format: "markdown" as const },
+          { label: "JSON (ficheiro)", format: "json" as const },
+          { label: "Copiar Markdown", format: "copy" as const },
+        ],
+        { title: "Exportar conversa", placeHolder: "Escolhe o formato" },
+      )
+      if (!pick) return
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const history = await bridge.history(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const title = this.sessionTitle?.trim() ? this.sessionTitle : "sessao"
+      if (pick.format === "copy") {
+        const markdown = conversationToMarkdown(history, title)
+        if (!markdown.trim()) {
+          this.post({ type: "error", message: "A conversa está vazia." })
+          return
+        }
+        await this.copyToClipboard(markdown)
+        void vscode.window.showInformationMessage("Conversa copiada em Markdown.")
+        return
+      }
+      const isJson = pick.format === "json"
+      const content = isJson
+        ? conversationToJson(bridge.rawMessages ? await bridge.rawMessages(sid) : [])
+        : conversationToMarkdown(history, title)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (!content.trim()) {
+        this.post({ type: "error", message: "A conversa está vazia." })
+        return
+      }
+      const folder = vscode.workspace.workspaceFolders?.[0]
+      const defaultUri = folder
+        ? vscode.Uri.joinPath(folder.uri, exportFileName(title, isJson ? "json" : "md"))
+        : undefined
+      const uri = await vscode.window.showSaveDialog({
+        defaultUri,
+        filters: isJson ? { JSON: ["json"] } : { Markdown: ["md"] },
+      })
+      if (!uri) return
+      await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(content))
+      void vscode.window.showInformationMessage(`Conversa exportada para ${uri.fsPath}.`)
+    } catch (err) {
+      this.reportError(err, "exportar conversa falhou")
+    }
+  }
+
+  /** `/bookmarks` (T50): lista os marcadores desta sessão e rola até ao escolhido. */
+  private async showBookmarks(): Promise<void> {
+    try {
+      const sid = this.sessionID
+      if (!sid) {
+        this.post({ type: "error", message: "Sem sessão activa." })
+        return
+      }
+      const list = bookmarksForSession(this.bookmarks, sid)
+      if (list.length === 0) {
+        void vscode.window.showInformationMessage("Não há respostas marcadas nesta sessão.")
+        return
+      }
+      const pick = await vscode.window.showQuickPick(
+        list.map((b) => ({
+          label: b.excerpt || "(sem texto)",
+          description: new Date(b.createdAt).toLocaleString("pt-PT"),
+          messageID: b.messageID,
+        })),
+        { title: "Respostas marcadas", placeHolder: "Escolhe uma resposta marcada" },
+      )
+      if (!pick) return
+      await this.focusConversation()
+      this.post({ type: "scrollToMessage", messageID: pick.messageID })
+    } catch (err) {
+      this.reportError(err, "listar marcadores falhou")
+    }
   }
 
   /**
@@ -2661,6 +2907,7 @@ export class ConversationController implements vscode.Disposable {
     if (this.sessionID !== sid) return false
     this.busy = false
     this.post({ type: "sessionReset", sessionID: sid })
+    this.postBookmarks()
     this.post({ type: "status", state: "ready" })
     this.setServerActivity("ready")
     if (restored) {
@@ -3145,6 +3392,15 @@ export class ConversationController implements vscode.Disposable {
         return this.forkSlash(parsed.args)
       case "rename":
         return this.renameSlash(parsed.args)
+      case "copy":
+        // `/copy` (T50): local — copia a última resposta em Markdown.
+        return this.copyTurn(parsed.args.trim() || undefined)
+      case "export":
+        // `/export` (T50): local — QuickPick + ficheiro/clipboard.
+        return this.exportSlash()
+      case "bookmarks":
+        // `/bookmarks` (T50): local — lista os marcadores desta sessão.
+        return this.showBookmarks()
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
     }
@@ -4598,7 +4854,11 @@ export class ConversationController implements vscode.Disposable {
         // Editor sem git (T38, revisão): o diff do metadata guarda-se para
         // as decorações mesmo sem entrada no working set.
         this.rememberMetadataDiff(ev.part, enriched)
-        this.post({ type: "partUpdate", part: enriched })
+        this.post({
+          type: "partUpdate",
+          part: enriched,
+          ...(ev.createdAt !== undefined ? { createdAt: ev.createdAt } : {}),
+        })
         // `step-finish` é o fim de uma resposta: actualiza tokens/custo (T15).
         if (ev.part.type === "step-finish") this.postUsage()
         return
@@ -4681,6 +4941,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   catalogPromise: Promise<ProviderCatalog> | undefined
   /** Esforço guardado por modelo (T41), persistido no `workspaceState`. */
   effortByModel: Record<string, string>
+  /** Marcadores por sessão (T50), persistidos no `workspaceState`. */
+  bookmarks: Bookmark[] = []
   /** Decorações/CodeLens do editor (T38): um só gestor para todas as conversas. */
   readonly editorChanges: EditorChangesManager
   /** Avisos de mudança dos documentos virtuais (T20/T24). */
@@ -4736,6 +4998,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     this.traces = new TracesServer(output)
     this.graphBuilder = new GraphBuilder(output, () => this.restart())
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
+    // Marcadores por sessão (T50): mesma guarda partilhada que os esforços.
+    this.bookmarks = cleanBookmarks(this.context.workspaceState.get(BOOKMARKS_KEY))
     this.exitSub = server.onUnexpectedExit((detail) => {
       this.output.appendLine(`[chat] servidor terminou: ${detail}`)
       this.disposeBridge()

@@ -27,6 +27,9 @@ export type SlashKind =
   | "init"
   | "fork"
   | "rename"
+  | "copy"
+  | "export"
+  | "bookmarks"
   | "command"
   | "unknown"
 
@@ -53,6 +56,9 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   init: "init",
   fork: "fork",
   rename: "rename",
+  copy: "copy",
+  export: "export",
+  bookmarks: "bookmarks",
 }
 
 /** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
@@ -71,6 +77,9 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
   { name: "fork", description: "Ramificar a sessão", source: "builtin" },
   { name: "rename", description: "Mudar o nome da sessão", source: "builtin" },
+  { name: "copy", description: "Copiar a última resposta", source: "builtin" },
+  { name: "export", description: "Exportar a conversa", source: "builtin" },
+  { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
 ]
 
 const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"
@@ -220,6 +229,41 @@ export function lastUserMessageID(
  * chega ao histórico com esse id — não podem ir para o `session.revert`.
  * Id do assistente, id vazio e lista vazia valem `false`.
  */
+/**
+ * Última mensagem do assistente de um histórico já convertido (T50): o alvo
+ * do `/copy` e do "Marcar" sem mensagem indicada. As do utilizador não
+ * trazem `parts` nesse formato; sem nenhuma, devolve `undefined`.
+ */
+export function lastAssistantMessageID(
+  messages: readonly { role: string; parts?: readonly { messageID?: string }[] }[],
+): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role !== "assistant") continue
+    for (const p of m.parts ?? []) {
+      if (p && typeof p.messageID === "string" && p.messageID !== "") return p.messageID
+    }
+  }
+  return undefined
+}
+
+/**
+ * `true` se `messageID` é de uma mensagem do assistente desta lista já
+ * convertida (T50): a guarda do "Copiar"/"Marcar" de um turno. Id do
+ * utilizador, id vazio e lista vazia valem `false`.
+ */
+export function hasAssistantMessage(
+  messages: readonly { role: string; parts?: readonly { messageID?: string }[] }[],
+  messageID: string,
+): boolean {
+  if (!messageID) return false
+  return messages.some(
+    (m) =>
+      m.role === "assistant" &&
+      (m.parts ?? []).some((p) => p && p.messageID === messageID),
+  )
+}
+
 export function hasUserMessage(
   messages: readonly { role: string; id?: string }[],
   messageID: string,

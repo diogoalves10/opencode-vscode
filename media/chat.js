@@ -17,6 +17,11 @@
     { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
     { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
     { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
+    { name: "fork", description: "Ramificar a sessão", source: "builtin" },
+    { name: "rename", description: "Mudar o nome da sessão", source: "builtin" },
+    { name: "copy", description: "Copiar a última resposta", source: "builtin" },
+    { name: "export", description: "Exportar a conversa", source: "builtin" },
+    { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
   ]
 
   const S = {
@@ -112,6 +117,16 @@
     // com um clique. Não entra no estado guardado da vista.
     graph: null,
     graphBuilding: false,
+    // Respostas marcadas (T50): a lista da sessão vem da extensão
+    // (`bookmarks`, substitui a anterior); aqui só se marca o turno e se
+    // mantém o botão "Desmarcar". Turnos hoje sem barra (ainda a chegar)
+    // ficam marcados mal são criados.
+    bookmarks: [],
+    bookmarkedIDs: new Set(),
+    // Barras de acções dos turnos do assistente (T50): messageID -> { bar,
+    // copyBtn, bookmarkBtn } e messageID -> createdAt com data conhecida.
+    turnActions: new Map(),
+    turnCreatedAt: new Map(),
     slashButtonDraft: null,
     // Modo shell do compositor (T48): `!` como primeiro carácter de um
     // composer vazio entra no modo (chip "Shell", input mono); Backspace
@@ -3034,15 +3049,26 @@
       // isso o clique lê o valor actual e não um id fechado na criação.
       const ref = { id: typeof m.id === "string" ? m.id : "" }
       if (ref.id) box.dataset.messageId = ref.id
+      // Hora local no hover (T50): `createdAt` é o `time.created` do
+      // servidor quando conhecido (histórico reposto); ao vivo não vem.
+      if (typeof m.createdAt === "number" && Number.isFinite(m.createdAt) && m.createdAt > 0) {
+        box.title = formatMessageTime(m.createdAt)
+      }
       const actions = h("div", "msg-actions")
-      const revertBtn = h("button", "btn secondary revert-btn", "Voltar a este ponto")
+      const copyBtn = h("button", "btn secondary copy-user-btn msg-action-btn", "Copiar")
+      copyBtn.type = "button"
+      copyBtn.title = "Copiar esta mensagem"
+      copyBtn.addEventListener("click", () => {
+        const messageID = box.dataset.messageId || ref.id
+        if (messageID) post({ type: "copyUserMessage", messageID })
+      })
+      const revertBtn = h("button", "btn secondary revert-btn msg-action-btn", "Voltar a este ponto")
       revertBtn.type = "button"
       revertBtn.title = "Repor a conversa e os ficheiros antes desta mensagem (pede confirmação)"
       revertBtn.addEventListener("click", () => {
         const messageID = box.dataset.messageId || ref.id
         if (messageID) post({ type: "revertToMessage", messageID })
       })
-      actions.append(revertBtn)
       // T47: ramificar a partir desta mensagem (o ramo fica com o que vem
       // antes dela); a extensão valida o id e oferece abrir num separador
       // ou mudar para o ramo numa notificação.
@@ -3053,19 +3079,110 @@
         const messageID = box.dataset.messageId || ref.id
         if (messageID) post({ type: "forkFromMessage", messageID })
       })
-      actions.append(forkBtn)
+      actions.append(copyBtn, revertBtn, forkBtn)
       box.append(actions)
       if (ref.id) S.userBlocks.set(ref.id, { box, ref })
       list.append(box)
     })
   }
 
+  // ---------- acções de turno: copiar/marcar e hora (T50) ----------
+  function formatMessageTime(at) {
+    if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) return ""
+    try {
+      return new Date(at).toLocaleString("pt-PT")
+    } catch {
+      return ""
+    }
+  }
+
+  function isBookmarkedTurn(messageID) {
+    return S.bookmarkedIDs.has(messageID)
+  }
+
+  function refreshTurnBookmarkUI(messageID) {
+    const entry = S.turnActions.get(messageID)
+    const block = S.blocks.get(messageID)
+    const marked = isBookmarkedTurn(messageID)
+    if (block) block.classList.toggle("bookmarked", marked)
+    if (!entry) return
+    const btn = entry.bookmarkBtn
+    if (btn) {
+      btn.textContent = marked ? "Desmarcar" : "Marcar"
+      btn.title = marked ? "Remover o marcador desta resposta" : "Marcar esta resposta para a encontrar depois"
+      btn.setAttribute("aria-pressed", marked ? "true" : "false")
+    }
+  }
+
+  function ensureTurnActions(messageID) {
+    let entry = S.turnActions.get(messageID)
+    if (entry && entry.bar.isConnected) return entry
+    const block = blockFor(messageID)
+    const bar = h("div", "msg-actions turn-actions")
+    const copyBtn = h("button", "btn secondary turn-copy-btn msg-action-btn", "Copiar")
+    copyBtn.type = "button"
+    copyBtn.title = "Copiar esta resposta em Markdown"
+    copyBtn.addEventListener("click", () => post({ type: "copyTurn", messageID }))
+    const bookmarkBtn = h("button", "btn secondary turn-bookmark-btn msg-action-btn", "Marcar")
+    bookmarkBtn.type = "button"
+    bookmarkBtn.addEventListener("click", () => post({ type: "toggleBookmark", messageID }))
+    bar.append(copyBtn, bookmarkBtn)
+    block.append(bar)
+    entry = { bar, copyBtn, bookmarkBtn }
+    S.turnActions.set(messageID, entry)
+    const createdAt = S.turnCreatedAt.get(messageID)
+    if (createdAt !== undefined) block.title = formatMessageTime(createdAt)
+    refreshTurnBookmarkUI(messageID)
+    return entry
+  }
+
+  function noteTurnCreatedAt(messageID, createdAt) {
+    if (typeof createdAt !== "number" || !Number.isFinite(createdAt) || createdAt <= 0) return
+    S.turnCreatedAt.set(messageID, createdAt)
+    const block = S.blocks.get(messageID)
+    if (block) block.title = formatMessageTime(createdAt)
+  }
+
+  function applyBookmarks(listIn) {
+    const items = (Array.isArray(listIn) ? listIn : []).filter(
+      (b) =>
+        b &&
+        typeof b === "object" &&
+        typeof b.messageID === "string" &&
+        b.messageID !== "",
+    )
+    S.bookmarks = items
+    S.bookmarkedIDs = new Set(items.map((b) => b.messageID))
+    for (const messageID of S.blocks.keys()) refreshTurnBookmarkUI(messageID)
+    for (const messageID of S.bookmarkedIDs) {
+      if (S.blocks.has(messageID)) refreshTurnBookmarkUI(messageID)
+    }
+  }
+
+  function scrollToMessage(messageID) {
+    if (typeof messageID !== "string" || !messageID) return
+    let el = S.blocks.get(messageID) || null
+    if (!el) {
+      const entry = S.userBlocks.get(messageID)
+      if (entry) el = entry.box
+    }
+    if (!el && typeof list.querySelector === "function") {
+      el = list.querySelector('[data-message-id="' + CSS.escape(messageID) + '"]')
+    }
+    if (!el || typeof el.scrollIntoView !== "function") return
+    el.scrollIntoView({ block: "center", behavior: "smooth" })
+    el.classList.add("flash-highlight")
+    setTimeout(() => el.classList.remove("flash-highlight"), 1500)
+  }
+
   function blockFor(messageID) {
     let b = S.blocks.get(messageID)
     if (!b) {
       b = h("div", "msg assistant")
+      b.dataset.messageId = messageID
       S.blocks.set(messageID, b)
       list.append(b)
+      ensureTurnActions(messageID)
     }
     return b
   }
@@ -3543,7 +3660,11 @@
     el.textContent = label
     el.title = turnDetailTitleJs(steps)
     el.classList.toggle("hidden", !label)
-    blockFor(part.messageID).append(el)
+    const block = blockFor(part.messageID)
+    const bar = S.turnActions.get(part.messageID)?.bar
+    if (bar && bar.parentNode === block) block.insertBefore(el, bar)
+    else block.append(el)
+    ensureTurnActions(part.messageID)
   }
 
   function renderPart(entry) {
@@ -3615,12 +3736,19 @@
     return "part " + t.replace("-", "_")
   }
 
-  function upsertPart(part) {
+  function upsertPart(part, createdAt) {
+    if (createdAt !== undefined) noteTurnCreatedAt(part.messageID, createdAt)
     let e = S.parts.get(part.id)
     if (!e) {
       e = { part, el: h("div", partClass(part.type)) }
       S.parts.set(part.id, e)
-      withScroll(() => blockFor(part.messageID).append(e.el))
+      withScroll(() => {
+        const block = blockFor(part.messageID)
+        const bar = S.turnActions.get(part.messageID)?.bar
+        if (bar && bar.parentNode === block) block.insertBefore(e.el, bar)
+        else block.append(e.el)
+        ensureTurnActions(part.messageID)
+      })
     } else {
       e.part = part
     }
@@ -4264,6 +4392,10 @@
         S.toolFirstSeen.clear()
         S.toolFinishedAt.clear()
         S.turnTotals.clear()
+        S.turnActions.clear()
+        S.turnCreatedAt.clear()
+        S.bookmarks = []
+        S.bookmarkedIDs = new Set()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -4330,7 +4462,13 @@
         break
       }
       case "partUpdate":
-        upsertPart(m.part)
+        upsertPart(m.part, m.createdAt)
+        break
+      case "bookmarks":
+        applyBookmarks(m.bookmarks)
+        break
+      case "scrollToMessage":
+        scrollToMessage(m.messageID)
         break
       case "partDelta":
         deltaPart(m)
