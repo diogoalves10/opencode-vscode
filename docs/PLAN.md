@@ -444,6 +444,83 @@ Waves (each wave is planned in detail before it is dispatched):
 - Pure helpers (extract a single command from a fenced reply, prompt building) in `src/core/inlineChat.ts` with tests.
 - Acceptance: gates; unit tests.
 
+### T61 Inline ghost-text completions and next-edit suggestions (G10)
+- OpenCode has no completion endpoint, so completions call an OpenAI-compatible endpoint directly. Settings: `opencodeChat.completions.enabled` (default false), `.baseURL` (default empty: then the `baseURL` of the provider of the chat's active model from the server config, if any), `.model` (a fast model id), `.debounceMs` (default 250), `.maxTokens` (default 128). The API key is stored with `context.secrets` through a command "OpenCode: Definir chave das sugestões"; never read any key file, never log the key.
+- `InlineCompletionItemProvider` for all languages (exclude `plaintext`, `markdown` unless `.markdown` setting is on): prefix/suffix window (2,000 chars each, plus the open neighbour files' first 50 lines as context), FIM-style prompt through `/v1/chat/completions` with a strict system prompt that returns only the insertion. Tab accepts, Ctrl+Right accepts the next word (VS Code partial-accept commands), cancel on new keystroke (AbortController), in-memory LRU cache keyed by prefix hash.
+- Next-edit suggestions: after an accepted completion or a user edit, ask the same model (separate call, debounced 800 ms) for the next likely edit within ±30 lines, returned as a strict JSON `{line, oldText, newText}`; show it as a gutter arrow decoration plus a ghost diff, Tab jumps to it, Tab again applies, Esc dismisses. Off by default (`.nextEdit` setting).
+- Status bar toggle "Sugestões: ligadas/desligadas" and a per-language disable.
+- Pure helpers (prompt building, window clipping, response cleaning: strip fences, cut overlap with the suffix, JSON parse of next-edit) in `src/core/completions.ts` with tests. Network calls only from the extension host.
+- Acceptance: gates; unit tests; manual probe against the local gateway with a fast model, result in the report.
+
+### T62 Lifecycle hooks (G15)
+- Config: `.opencode/chat-hooks.json` in the workspace (only honoured in a trusted workspace) with Claude-Code-shaped entries: `{ "PreToolUse": [{ "matcher": "bash|edit", "command": "..." }], "PostToolUse": [...], "UserPromptSubmit": [...], "Stop": [...], "SessionStart": [...] }`.
+- Semantics: commands run in the workspace root with a JSON payload on stdin (session id, tool, input, output when available) and a 30 s timeout. PreToolUse runs when the server asks a permission for a matching tool: exit 0 with stdout `{"decision":"allow"|"deny","reason"}` answers the permission card automatically (deny shows the reason); other exits leave the normal card. Tools that need no permission cannot be blocked: document this limit in the README. PostToolUse runs after a matching tool part completes (e.g. formatters); non-zero exit shows a pt-PT warning row in the chat with the last stderr line. UserPromptSubmit can block (exit 2: show stderr, do not send) or add context (stdout text appended as a text part). Stop runs when the session goes idle; exit 2 sends its stderr back to the agent as a new prompt (max 3 times in a row). SessionStart stdout is added as context to the first prompt.
+- `/hooks` lists configured hooks and their last result; "Abrir configuração" creates the file from a commented template.
+- Pure helpers (config parse/validate with pt-PT errors, matcher, decision parse) in `src/core/hooks.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T63 Background tasks and subagent control `/tasks` (G16)
+- `/tasks` (and a pill "2 tarefas" in the composer bar when any run) lists running subagents (child sessions from T16) and running bash tools, with elapsed time. Each item: "Parar" (subagent: `session.abort` on the child session id; probe first that aborting a child does not abort the parent, record it), "Ver" (scroll to its block or open its agent-traces page).
+- Per-subagent stop button on the `task` block header in the chat.
+- Background conversations: when a conversation that is not visible finishes a turn, show a pt-PT notification "Concluído: <title>" with "Abrir" (respects `opencodeChat.notifyOnFinish`, default true). Esc in the composer stops only the main turn.
+- Pure task list derivation in `src/core/tasks.ts` with tests.
+- Acceptance: gates; unit tests; probe result.
+
+### T64 Checkpoint variants (G13)
+- The "Voltar a este ponto" button opens a small menu (Claude Code rewind): "Código e conversa" (today's `session.revert`), "Só a conversa" (fork at that message with T47 and switch to the fork; files untouched), "Só o código" (undo, through the T37/T38 Undo machinery, every file change made by tool parts after that message, keeping the conversation; pt-PT confirmation listing the files), "Resumir a partir daqui" (fork at that message, then `session.summarize` on the fork and switch to it).
+- Pure helpers (collect file changes after a message id from the part list, menu model) in `src/core/checkpoints.ts` with tests.
+- Depends on T47. Acceptance: gates; unit tests.
+
+### T65 Auto mode and permission rules editor (G12)
+- New permission mode "Automático" in the mode cycle (after "Aceitar edições"): every permission request is judged by a classifier instead of asking: a separate server session with a small model (setting `opencodeChat.autoMode.model`, default the conversation model) and agent `plan` gets a strict prompt with the request (tool, pattern, command, cwd, recent user messages) and must answer JSON `{"decision":"allow"|"ask","reason"}`. `ask` falls back to the normal card; an unparsable answer is `ask`. Never auto-allow: commands matching a deny list (`rm -rf`, `git push`, `curl|sh` patterns, writes outside the workspace) and any request from a subagent of a different workspace. Every auto decision is shown as a compact row "Permitido automaticamente: <reason>".
+- Permission rules editor: `/permissions` opens a QuickPick over the project `opencode.json` `permission` key: list rules (tool, pattern, allow/ask/deny), add, edit, delete; saved preserving other keys, then offer restart. Scoped approvals in the permission card: "Sempre nesta sessão" (today's `always`) plus "Sempre neste projeto" (adds a rule to the project file).
+- Pure helpers (classifier prompt, JSON parse, deny-list match, rules CRUD on a config object) in `src/core/autoMode.ts` and `src/core/permissionRules.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T66 Memory viewer and path-scoped rules (G18)
+- `/memory` opens a QuickPick of the instruction files the server loads (project `AGENTS.md`, `CLAUDE.md` if present, `Config.instructions` entries, the global `~/.config/opencode/AGENTS.md` shown read-only by path but never read by the extension) plus "Novo ficheiro de regra…".
+- Quick memory (Claude Code `#`): a composer message starting with `#` (not `#` followed by a digit) asks where to save it (projeto `AGENTS.md` / regras locais `.opencode/rules/notes.md`) and appends it as a bullet; it is not sent to the agent.
+- Path-scoped rules (Claude Code `.claude/rules` with `paths`, Copilot `applyTo`): files `.opencode/rules/*.md` and `.github/instructions/*.instructions.md` with frontmatter `paths:`/`applyTo:` globs. When a prompt's context (chips, active file, mentioned files) matches, the rule text is added as a text part labelled "Regras: <file>" (once per session per rule). Rules without globs are always-on and are listed for adding to `instructions` instead.
+- Pure helpers (frontmatter parse, glob match with `minimatch`-free logic: implement `*`, `**`, `?` and braces), selection logic) in `src/core/rules.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T67 Worktree-isolated conversations (G20)
+- Command and conversation menu item "Nova conversa numa worktree": asks a branch name, runs `git worktree add ../<repo>-wt/<branch> -b <branch>` (pt-PT error if not a git repo or dirty state blocks it), starts a second `opencode serve` rooted at the worktree on a free port (reuse `src/server.ts` with a cwd parameter; one server per worktree, ref-counted), and opens an editor-tab conversation bound to it, title prefixed with the branch.
+- On closing the last conversation of a worktree: a pt-PT prompt "Juntar ao ramo atual" (git merge, conflicts left to the user), "Manter worktree", "Apagar worktree" (only if no uncommitted changes, else ask again with a warning).
+- Pure helpers (paths, branch name validation, port allocation, lifecycle state) in `src/core/worktrees.ts` with tests. The extension never pushes.
+- Acceptance: gates; unit tests; manual flow in a temp git repo described in the report.
+
+### T68 Browser agent and browser context (G21)
+- MCP presets in the T53 panel: "Navegador (Playwright)" adds a local MCP `playwright` with command `npx @playwright/mcp@latest --headless` saved to the project config only after a pt-PT confirmation that it downloads a package. No automatic install.
+- `@browser` mention (extends T58): when the `playwright` MCP is connected, inserts an instruction part asking the agent to use it on a URL the user types; otherwise a pt-PT hint to add the preset.
+- "Anexar captura de página": command asking a URL, uses the connected Playwright MCP tool through a short agent prompt to take a screenshot, and attaches the returned image as a T51 image chip. Depends on T51 and T53.
+- Acceptance: gates; unit tests for the preset config and mention parsing.
+
+### T69 Multi-diff Changes view extras (G23)
+- "Ver todas as alterações" in the changed-files bar (T37) opens VS Code's multi-diff editor (`vscode.changes` command) for every file changed in the session, original vs current.
+- Per file in the bar: "Revisto" checkbox (stored per session, reviewed files collapse), test files (`*.test.*`, `*.spec.*`, `test/`, `tests/`, `__tests__/`) grouped under "Testes".
+- Diff comments: a `CommentController` on the session's diff editors lets the user comment on lines; "Enviar comentários ao agente" sends them as one prompt `ficheiro:linha — comentário` and clears them.
+- Pure helpers (grouping, test-file detection, comment prompt building) in `src/core/changesView.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T70 Output styles and custom status line (G24)
+- `/output-style` picks a session style: "Padrão", "Conciso", "Explicativo", "Aprendizagem", plus custom styles from `.opencode/styles/*.md` (frontmatter `name`, `description`; body = instructions). The style text is sent as the `system` field of every prompt (SDK v1 `SessionPromptData.body.system`, verified). The active style shows in the composer bar when not "Padrão". Persisted per conversation.
+- Status line: setting `opencodeChat.statusLine.command` (trusted workspaces only). The extension runs it on each turn end and model/session change with a JSON payload on stdin (model, agent, mode, session title, context %, cost, cwd, git branch) with a 2 s timeout, and shows the first line of stdout (max 120 chars, ANSI stripped) in the composer bar.
+- Pure helpers (style parsing, payload building, ANSI strip) in `src/core/outputStyle.ts` with tests.
+- Acceptance: gates; unit tests.
+
+### T71 Voice dictation and read aloud (G25)
+- Dictation: a microphone button in the composer. If the VS Code Speech extension (`ms-vscode.vscode-speech`) is installed, use its editor dictation: open a hidden-purpose untitled document, run `workbench.action.editorDictation.start`, and when the user clicks the button again (or after 2 s of silence detected by no text change) stop, move the text into the composer and close the document without saving. If it is not installed, the button offers to install it (pt-PT), never installs silently.
+- Read aloud: a "Ler em voz alta" action on assistant turns using the webview `speechSynthesis` (pt-PT voice when available, else default), with stop. Text is the turn's plain text without code blocks.
+- Pure helpers (speech text extraction) in `src/core/voice.ts` with tests.
+- Acceptance: gates; unit tests; manual check described in the report.
+
+### T72 Plugin management (G26)
+- OpenCode plugins: `/plugins` lists the `plugin` array of the project `opencode.json` (npm names or file paths); add/remove with a pt-PT confirmation, saved preserving other keys, then offer restart. The global config is never written.
+- Claude Code plugin bundles (union with Claude Code): "Importar plugin do Claude Code…" picks a local folder with a `.claude-plugin/plugin.json`, shows what it contains (agents, commands, skills, MCP servers, hooks) and copies the chosen parts into the project: `agents/*.md` to `.opencode/agent/` (frontmatter converted: `tools` list to OpenCode `tools` map, `model` dropped unless it exists in the server catalog), `commands/*.md` to `.opencode/command/`, `skills/` to `.opencode/skill/`, `.mcp.json` servers to the project `mcp` key, `hooks` to `.opencode/chat-hooks.json` (T62 format). Nothing is downloaded.
+- Pure converters in `src/core/plugins.ts` with tests (fixtures with fake plugin content only).
+- Depends on T52, T53, T62. Acceptance: gates; unit tests.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45) → (T47, T48, T49, T50) → (T51–T54) → (T55–T60) → (T61–T72)`
