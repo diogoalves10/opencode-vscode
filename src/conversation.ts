@@ -4176,7 +4176,7 @@ export class ConversationController implements vscode.Disposable {
       // Reenvio pelo caminho normal: modelo/agente actuais da conversa,
       // esforço do modelo do envio, fila limpa pelo revert.
       const resolvedModelID = typeof modelID === "string" && modelID.trim() !== "" ? modelID : this.modelOptions()[0].modelID
-      const resolvedAgent: AgentName = agent === "plan" || this.permissionMode === "plan" ? "plan" : "build"
+      const resolvedAgent = this.effectiveAgentForSend(agent)
       const sendVariant = this.variantForModel(resolvedModelID)
       const entry2: QueuedSend = {
         id: randomUUID(),
