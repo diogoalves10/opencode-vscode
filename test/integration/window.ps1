@@ -5,7 +5,7 @@
 # Keys are never sent unless the test window is in front.
 # Output: OK | NOWINDOW | NOTFOREGROUND. Exit 0 only on OK.
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('screenshot', 'keys')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('screenshot', 'keys', 'pasteimage')][string]$Action,
     [string]$Out,
     [string]$Keys
 )
@@ -59,6 +59,32 @@ if ($Action -eq 'screenshot') {
 
 # Check again right before typing: never type into another window.
 if ([TestWin]::GetForegroundWindow() -ne $hwnd) { Write-Output 'NOTFOREGROUND'; exit 3 }
+if ($Action -eq 'pasteimage') {
+    # T51: real Ctrl+V of an image (green left half, orange right half).
+    # The clipboard belongs to the user: text, image or files are put back.
+    $oldFiles = $null; $oldImage = $null; $oldText = $null
+    if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { $oldFiles = [System.Windows.Forms.Clipboard]::GetFileDropList() }
+    elseif ([System.Windows.Forms.Clipboard]::ContainsText()) { $oldText = [System.Windows.Forms.Clipboard]::GetText() }
+    elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) { $oldImage = [System.Windows.Forms.Clipboard]::GetImage() }
+    $bmp = New-Object System.Drawing.Bitmap 240, 120
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.Clear([System.Drawing.Color]::DarkOrange)
+    $g.FillRectangle([System.Drawing.Brushes]::Green, 0, 0, 120, 120)
+    $g.Dispose()
+    try {
+        [System.Windows.Forms.Clipboard]::SetImage($bmp)
+        [System.Windows.Forms.SendKeys]::SendWait('^v')
+        Start-Sleep -Milliseconds 1500
+    } finally {
+        if ($oldFiles) { [System.Windows.Forms.Clipboard]::SetFileDropList($oldFiles) }
+        elseif ($oldText) { [System.Windows.Forms.Clipboard]::SetText($oldText) }
+        elseif ($oldImage) { [System.Windows.Forms.Clipboard]::SetImage($oldImage) }
+        else { [System.Windows.Forms.Clipboard]::Clear() }
+        $bmp.Dispose()
+    }
+    Write-Output 'OK'
+    exit 0
+}
 [System.Windows.Forms.SendKeys]::SendWait($Keys)
 Write-Output 'OK'
 exit 0

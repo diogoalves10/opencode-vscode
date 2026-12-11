@@ -382,7 +382,7 @@ pre.err { color: var(--vscode-errorForeground); }
 .btn.danger { background: transparent; color: var(--vscode-errorForeground); border-color: var(--vscode-errorForeground); }
 
 /* chips */
-.chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 8px 0; }
+.chips { display: flex; flex: none; flex-wrap: wrap; gap: 4px; padding: 4px 8px; }
 .chips.inline { padding: 4px 0 0; }
 .chip {
   display: inline-flex; align-items: center; gap: 2px; max-width: 100%;
