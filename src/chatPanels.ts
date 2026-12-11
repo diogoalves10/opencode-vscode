@@ -42,6 +42,9 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
     this.runtime.onSessionChanged = (controller) => {
       if (controller.kind === "panel") void this.refreshTitle(controller)
     }
+    // T47: um ramo ("Ramificar aqui"/ao fim do fork) pode abrir num separador.
+    this.runtime.openSessionInEditor = (sessionID, title) =>
+      this.openSessionInEditor(sessionID, title)
   }
 
   private readonly mediaRoot: vscode.Uri
@@ -69,6 +72,42 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
     const controller = this.adoptPanel(panel, {})
     panel.reveal(column, false)
     return controller
+  }
+
+  /**
+   * Abre uma sessão já existente (ex.: o ramo do /fork ou de "Ramificar
+   * aqui", T47) num separador novo, sem tocar na conversa de origem: o
+   * painel adopta a sessão, repõe o histórico e toma a propriedade dela.
+   * Se outra conversa já a tem, não disputa — avisa e não abre nada.
+   */
+  async openSessionInEditor(sessionID: string, title?: string): Promise<void> {
+    const bridge = this.runtime.bridge
+    if (!bridge) {
+      void vscode.window.showErrorMessage("Sem ligação ao servidor OpenCode.")
+      return
+    }
+    const owner = this.runtime.registry.ownerOf(sessionID)
+    if (owner !== undefined) {
+      void vscode.window.showInformationMessage(
+        "Esta sessão já está aberta noutra conversa (sidebar ou separador).",
+      )
+      return
+    }
+    const column = vscode.window.activeTextEditor ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active
+    const panel = vscode.window.createWebviewPanel(
+      ChatPanelManager.viewType,
+      panelTitle(title, sessionID),
+      column,
+      {
+        enableScripts: true,
+        localResourceRoots: [this.mediaRoot],
+        retainContextWhenHidden: true,
+      },
+    )
+    const controller = this.adoptPanel(panel, { sessionID })
+    if (title) controller.noteSessionTitle(title)
+    void controller.adoptSession(bridge, sessionID, true, title)
+    panel.reveal(column, false)
   }
 
   /**
@@ -173,6 +212,7 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
       initialSessionID: state.sessionID,
       focus: () => panel.reveal(panel.viewColumn, false),
       isVisible: () => panel.visible,
+      openSessionInEditor: (sessionID, title) => this.openSessionInEditor(sessionID, title),
     })
     this.panels.set(id, { panel, controller })
     panel.title = panelTitle(controller.sessionTitle, state.sessionID)

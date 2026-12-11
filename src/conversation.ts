@@ -98,7 +98,13 @@ import {
   shouldQueueMessage,
   type QueuedSend,
 } from "./core/queue"
-import { cleanMaxSessions, sessionListItems, sessionsToPrune } from "./core/sessions"
+import {
+  cleanMaxSessions,
+  cleanRenameTitle,
+  forkTitle,
+  sessionListItems,
+  sessionsToPrune,
+} from "./core/sessions"
 import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
 import { TracesServer } from "./traces"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
@@ -134,6 +140,13 @@ export interface ConversationOptions {
   initialSessionID?: string
   /** Foca o anfitrião desta conversa (a vista ou o painel dela). */
   focus?: () => void | Promise<void> | Thenable<void>
+  /**
+   * Abre uma sessão nova já existente num separador do editor (T47,
+   * "Abrir num separador" depois de /fork ou de "Ramificar aqui"): dado
+   * pelo ChatPanelManager, que o regista na runtime. Ausente = sem
+   * separadores (a oferta da notificação fica só no "Mudar para aqui").
+   */
+  openSessionInEditor?: (sessionID: string, title?: string) => Promise<void>
   /**
    * O anfitrião está no ecrã? Os webviews ficam vivos escondidos
    * (`retainContextWhenHidden`), por isso "pronto" não quer dizer "visível":
@@ -219,6 +232,8 @@ export class ConversationController implements vscode.Disposable {
   readonly kind: ConversationKind
   private readonly focusHost: ConversationOptions["focus"]
   private readonly hostVisible: ConversationOptions["isVisible"]
+  /** Abre uma sessão já ramificada num separador (T47), dado pelo anfitrião. */
+  private readonly openSessionInEditorHost: ConversationOptions["openSessionInEditor"]
   /**
    * Sessão a retomar quando a ligação (re)nasce: a inicial de um separador
    * restaurado/movido e, depois, a última sessão deste controlador — é o
@@ -456,6 +471,7 @@ export class ConversationController implements vscode.Disposable {
     this.kind = options.kind
     this.focusHost = options.focus
     this.hostVisible = options.isVisible
+    this.openSessionInEditorHost = options.openSessionInEditor
     this.desiredSessionID = options.initialSessionID
     this.context = runtime.context
     this.output = runtime.output
@@ -952,9 +968,13 @@ export class ConversationController implements vscode.Disposable {
         iconPath: new vscode.ThemeIcon("trash"),
         tooltip: "Apagar sessão",
       }
+      const renameButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("pencil"),
+        tooltip: "Mudar o nome da sessão",
+      }
       const picker = vscode.window.createQuickPick<SessionPickItem>()
       picker.title = "Sessões"
-      picker.placeholder = "Escolhe uma sessão para retomar, ou apaga com o ícone de apagar"
+      picker.placeholder = "Escolhe uma sessão para retomar, ou muda o nome/apaga com os ícones"
       picker.matchOnDescription = true
       const max = maxSessionsSetting()
       const entries = sessionListItems(sessions, this.sessionID)
@@ -963,7 +983,7 @@ export class ConversationController implements vscode.Disposable {
         description: entry.description,
         detail: entry.detail,
         sessionID: entry.sessionID,
-        buttons: [deleteButton],
+        buttons: [renameButton, deleteButton],
       }))
       picker.onDidAccept(() => {
         const selected = picker.selectedItems[0]
@@ -971,8 +991,22 @@ export class ConversationController implements vscode.Disposable {
         if (selected) void this.switchSession(selected.sessionID)
       })
       picker.onDidTriggerItemButton((ev) => {
-        if (ev.button.tooltip !== deleteButton.tooltip) return
         const item = ev.item
+        if (ev.button.tooltip === renameButton.tooltip) {
+          picker.hide()
+          void (async () => {
+            const entered = await vscode.window.showInputBox({
+              prompt: "Novo nome da sessão",
+              value: item.label,
+              validateInput: (value) =>
+                cleanRenameTitle(value) ? undefined : "Indica um nome para a sessão.",
+            })
+            if (entered === undefined) return
+            await this.renameSession(item.sessionID, entered)
+          })()
+          return
+        }
+        if (ev.button.tooltip !== deleteButton.tooltip) return
         picker.hide()
         void this.deleteSession(item.sessionID, item.label).then((deleted) => {
           if (deleted) void vscode.window.showInformationMessage("Sessão apagada.")
@@ -1066,6 +1100,166 @@ export class ConversationController implements vscode.Disposable {
     } catch (err) {
       this.reportError(err, "apagar sessão falhou")
       return false
+    }
+  }
+
+  /**
+   * Renomeia uma sessão (T47): `/rename` e o lápis do QuickPick de sessões.
+   * O título já vem limpo por `cleanRenameTitle`; vazio não chama o
+   * servidor. Renomear a activa refresca o título do separador (T42).
+   */
+  async renameSession(sessionID: string, title: string): Promise<void> {
+    const clean = cleanRenameTitle(title)
+    if (!clean) {
+      this.post({ type: "error", message: "Indica um nome para a sessão." })
+      return
+    }
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      await bridge.renameSession(sessionID, clean)
+      if (this.sessionID === sessionID) this.noteSessionTitle(clean)
+      this.output.appendLine(`[chat] sessão ${sessionID} renomeada para "${clean}"`)
+    } catch (err) {
+      this.reportError(err, "mudar o nome da sessão falhou")
+    }
+  }
+
+  /** `/rename` (T47): com texto renomeia já; sem texto abre a InputBox com o título actual. */
+  private async renameSlash(args: string): Promise<void> {
+    const sid = this.sessionID
+    if (!sid) {
+      this.post({ type: "error", message: "Sem sessão activa para renomear." })
+      return
+    }
+    const fromArgs = cleanRenameTitle(args)
+    if (fromArgs) {
+      await this.renameSession(sid, fromArgs)
+      return
+    }
+    if (args.trim() !== "") {
+      this.post({ type: "error", message: "Indica um nome para a sessão." })
+      return
+    }
+    const current = this.sessionTitle ?? (await this.runtime.findSessionTitle(sid)) ?? ""
+    const entered = await vscode.window.showInputBox({
+      prompt: "Novo nome da sessão",
+      value: current,
+      validateInput: (value) => (cleanRenameTitle(value) ? undefined : "Indica um nome para a sessão."),
+    })
+    if (entered === undefined) return
+    await this.renameSession(sid, entered)
+  }
+
+  /** `/fork [título]` (T47): ramifica a conversa inteira e muda esta conversa para o ramo. */
+  private async forkSlash(requestedTitle: string): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const title = requestedTitle ? cleanRenameTitle(requestedTitle) : undefined
+      if (requestedTitle && !title) {
+        this.post({ type: "error", message: "Indica um título para o ramo, ou usa /fork sem título." })
+        return
+      }
+      const originalTitle = this.sessionTitle ?? (await this.runtime.findSessionTitle(sid))
+      const newID = await bridge.forkSession(sid)
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const owner = this.runtime.registry.ownerOf(newID)
+      if (owner !== undefined && owner !== this.id) {
+        this.post({ type: "error", message: "Esta sessão já está aberta noutra conversa (sidebar ou separador)." })
+        return
+      }
+      const finalTitle = title ?? forkTitle(originalTitle)
+      await bridge.renameSession(newID, finalTitle)
+      this.setSessionID(newID)
+      this.busy = false
+      this.post({ type: "sessionReset", sessionID: newID })
+      this.post({ type: "status", state: "ready" })
+      this.noteSessionTitle(finalTitle)
+      await this.replayHistory(bridge, newID)
+      if (this.bridge !== bridge || this.sessionID !== newID) return
+      await this.resync()
+    } catch (err) {
+      this.reportError(err, "ramificar a sessão falhou")
+    }
+  }
+
+  /**
+   * Botão "Ramificar aqui" (T47): a mesma guarda do `revertToMessage`
+   * (`hasUserMessage` contra o histórico), mas sem tocar na sessão
+   * original. O fork é exclusivo: o ramo fica com o que vem ANTES da
+   * mensagem (probe no servidor real 1.19.6). Depois oferece abrir num
+   * separador ou mudar esta conversa para o ramo.
+   */
+  private async forkFromMessage(messageID: string): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      if (this.busy) {
+        this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+        return
+      }
+      const targetID = typeof messageID === "string" ? messageID.trim() : ""
+      const history = targetID ? await bridge.history(sid) : []
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (!hasUserMessage(history, targetID)) {
+        this.post({
+          type: "error",
+          message: "Esta mensagem não está no histórico desta sessão, por isso não há ponto a partir do qual ramificar.",
+        })
+        return
+      }
+      const originalTitle = this.sessionTitle ?? (await this.runtime.findSessionTitle(sid))
+      const newID = await bridge.forkSession(sid, targetID)
+      if (this.bridge !== bridge) return
+      const finalTitle = forkTitle(originalTitle)
+      await bridge.renameSession(newID, finalTitle)
+      const canOpenInEditor = this.openSessionInEditorHost !== undefined
+      const choices: string[] = []
+      if (canOpenInEditor) choices.push("Abrir num separador")
+      choices.push("Mudar para aqui")
+      const choice = await vscode.window.showInformationMessage(
+        `Sessão ramificada: "${finalTitle}".`,
+        ...choices,
+      )
+      if (choice === "Abrir num separador" && this.openSessionInEditorHost) {
+        await this.openSessionInEditorHost(newID, finalTitle)
+      } else if (choice === "Mudar para aqui") {
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+        const owner = this.runtime.registry.ownerOf(newID)
+        if (owner !== undefined && owner !== this.id) {
+          this.post({ type: "error", message: "Esta sessão já está aberta noutra conversa (sidebar ou separador)." })
+          return
+        }
+        this.setSessionID(newID)
+        this.busy = false
+        this.post({ type: "sessionReset", sessionID: newID })
+        this.post({ type: "status", state: "ready" })
+        this.noteSessionTitle(finalTitle)
+        await this.replayHistory(bridge, newID)
+        if (this.bridge !== bridge || this.sessionID !== newID) return
+        await this.resync()
+      }
+    } catch (err) {
+      this.reportError(err, "ramificar aqui falhou")
     }
   }
 
@@ -1354,6 +1548,8 @@ export class ConversationController implements vscode.Disposable {
         return this.questionReject(msg.questionID)
       case "revertToMessage":
         return this.revertToMessage(msg.messageID)
+      case "forkFromMessage":
+        return this.forkFromMessage(msg.messageID)
       case "redoRevert":
         return this.redoRevert()
       case "setMode":
@@ -2844,6 +3040,10 @@ export class ConversationController implements vscode.Disposable {
       case "effort":
         // `/effort` (T41): local — mostra/escolhe/limpa o esforço do modelo.
         return this.effortSlash(parsed.args, modelID)
+      case "fork":
+        return this.forkSlash(parsed.args)
+      case "rename":
+        return this.renameSlash(parsed.args)
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
     }
@@ -4393,6 +4593,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   codeTerminal: vscode.Terminal | undefined
   /** Aviso de mudança de sessão de uma conversa (o anfitrião actualiza o título do separador). */
   onSessionChanged: ((controller: ConversationController) => void) | undefined
+  /** Abre uma sessão já existente num separador (T47), dado pelo ChatPanelManager. */
+  openSessionInEditor: ((sessionID: string, title?: string) => Promise<void>) | undefined
   private connectingBridge: Promise<void> | undefined
   /** Incrementa a cada dispose/restart: um connect antigo não pode atribuir estado. */
   private generation = 0

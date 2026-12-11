@@ -25,6 +25,8 @@ export type SlashKind =
   | "undo"
   | "redo"
   | "init"
+  | "fork"
+  | "rename"
   | "command"
   | "unknown"
 
@@ -49,6 +51,8 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   undo: "undo",
   redo: "redo",
   init: "init",
+  fork: "fork",
+  rename: "rename",
 }
 
 /** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
@@ -65,6 +69,8 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "undo", description: "Desfazer a última mensagem", source: "builtin" },
   { name: "redo", description: "Refazer a última mensagem desfeita", source: "builtin" },
   { name: "init", description: "Criar ou atualizar o AGENTS.md", source: "builtin" },
+  { name: "fork", description: "Ramificar a sessão", source: "builtin" },
+  { name: "rename", description: "Mudar o nome da sessão", source: "builtin" },
 ]
 
 const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"

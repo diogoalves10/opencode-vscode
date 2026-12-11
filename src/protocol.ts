@@ -440,6 +440,15 @@ export type FromWebview =
    * desta sessão antes de chamar o servidor.
    */
   | { type: "revertToMessage"; messageID: string }
+  /**
+   * Botão "Ramificar aqui" de uma mensagem do utilizador (T47):
+   * `session.fork` a partir dessa mensagem (exclusivo: o ramo fica com o
+   * que vem antes dela), sem tocar na sessão original. A extensão valida
+   * que o id é mesmo uma mensagem do utilizador desta sessão (a mesma
+   * guarda do `revertToMessage`) e, depois de ramificar, oferece
+   * "Abrir num separador" ou "Mudar para aqui" numa notificação.
+   */
+  | { type: "forkFromMessage"; messageID: string }
   /** Botão "Refazer" da barra de checkpoint (T17): `session.unrevert`, com a mesma confirmação modal do `/redo`. */
   | { type: "redoRevert" }
   /** Seletor de modo / `Shift+Tab` no input: a extensão guarda o modo só em memória (cada arranque começa em `ask`) e confirma com `modeChanged`. */

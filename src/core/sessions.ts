@@ -140,6 +140,26 @@ export function cleanMaxSessions(value: unknown): number {
   return Math.floor(value)
 }
 
+/** Título predefinido de um ramo (T47): `<original> (ramo)`; sem título conhecido, "Sem título (ramo)". */
+export function forkTitle(originalTitle: string | undefined): string {
+  const base = cleanTitle(originalTitle)
+  const withSuffix = `${base} (ramo)`
+  return withSuffix.length > TITLE_MAX ? withSuffix.slice(0, TITLE_MAX) + "…" : withSuffix
+}
+
+/**
+ * Título limpo para renomear uma sessão (T47): uma linha, sem extras de
+ * espaço, cortado ao limite habitual. `undefined` quando não resta nada
+ * utilizável (vazio, só espaços/quebras, ou não-texto) — quem chama
+ * decide o que fazer com isso (avisar e não chamar o servidor).
+ */
+export function cleanRenameTitle(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const cleaned = value.trim().replace(/\s+/g, " ")
+  if (!cleaned) return undefined
+  return cleaned.length > TITLE_MAX ? cleaned.slice(0, TITLE_MAX) + "…" : cleaned
+}
+
 /**
  * Sessões a apagar para ficarem só as `keep` mais recentes. As protegidas
  * (abertas numa conversa) nunca são apagadas e contam para o limite; o resto

@@ -280,3 +280,43 @@ test("catálogo de incorporados: /skills aparece no menu e é incorporado", () =
   assert.equal(parseSlash("/skills")?.kind, "skills")
   assert.equal(parseSlash("/SKILLS extra")?.kind, "skills")
 })
+
+test("fork/rename (T47): incorporados com descrições pt-PT no catálogo", () => {
+  assert.deepEqual(BUILTIN_SLASH_COMMANDS.find((c) => c.name === "fork"), {
+    name: "fork",
+    description: "Ramificar a sessão",
+    source: "builtin",
+  })
+  assert.deepEqual(BUILTIN_SLASH_COMMANDS.find((c) => c.name === "rename"), {
+    name: "rename",
+    description: "Mudar o nome da sessão",
+    source: "builtin",
+  })
+})
+
+test("parseSlash: /fork tem espécie fork, com e sem argumentos (título opcional)", () => {
+  assert.deepEqual(parseSlash("/fork"), { name: "fork", args: "", kind: "fork" })
+  assert.deepEqual(parseSlash("/fork  Ramo novo  "), { name: "fork", args: "Ramo novo", kind: "fork" })
+  assert.deepEqual(parseSlash("/FORK título com espaços"), {
+    name: "FORK",
+    args: "título com espaços",
+    kind: "fork",
+  })
+})
+
+test("parseSlash: /rename tem espécie rename, com e sem argumentos", () => {
+  assert.deepEqual(parseSlash("/rename"), { name: "rename", args: "", kind: "rename" })
+  assert.deepEqual(parseSlash("/rename  Nome novo  "), { name: "rename", args: "Nome novo", kind: "rename" })
+})
+
+test("toProjectSlashCommands: fork/rename do projeto não colidem com os incorporados", () => {
+  const project = toProjectSlashCommands([
+    { name: "fork", description: "do projeto" },
+    { name: "rename", description: "do projeto" },
+    { name: "outro", description: "do projeto" },
+  ])
+  assert.deepEqual(
+    project.map((c) => c.name),
+    ["outro"],
+  )
+})

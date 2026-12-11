@@ -138,6 +138,18 @@ export interface IOpencodeBridge extends vscode.Disposable {
   /** Apaga a sessão e todos os seus dados no servidor. */
   deleteSession(sessionID: string): Promise<void>
   /**
+   * Ramifica a sessão (T47): `session.fork` do SDK v1. Sem `messageID`,
+   * copia a conversa inteira; com `messageID`, copia só as mensagens
+   * ANTES dela (exclusivo — confirmado na sonda contra o servidor real
+   * 1.19.6: fork na 2.ª mensagem do utilizador traz só a 1.ª). Devolve o
+   * id da sessão nova. O título que o servidor dá ao fork
+   * (`"<título> (fork #n)"`) é da responsabilidade de quem chama: ver
+   * `forkTitle` em `core/sessions.ts`.
+   */
+  forkSession(sessionID: string, messageID?: string): Promise<string>
+  /** Muda o título da sessão (`session.update` do SDK v1, T47). */
+  renameSession(sessionID: string, title: string): Promise<void>
+  /**
    * Valida que a sessão existe no servidor e devolve o seu resumo.
    * É a validação usada ao retomar/trocar de sessão: o servidor não tem um
    * "switch", quem guarda a sessão activa é o `ChatViewProvider`.

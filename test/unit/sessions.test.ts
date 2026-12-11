@@ -2,8 +2,10 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   cleanMaxSessions,
+  cleanRenameTitle,
   DEFAULT_MAX_SESSIONS,
   formatSessionDate,
+  forkTitle,
   sessionListItems,
   sessionsToPrune,
   sortSessions,
@@ -183,4 +185,34 @@ test("cleanMaxSessions: inteiro >= 0; inválido vale 5", () => {
   assert.equal(cleanMaxSessions(-2), DEFAULT_MAX_SESSIONS)
   assert.equal(cleanMaxSessions("5"), DEFAULT_MAX_SESSIONS)
   assert.equal(cleanMaxSessions(undefined), DEFAULT_MAX_SESSIONS)
+})
+
+// ---------- fork / rename (T47) ----------
+
+test("forkTitle: acrescenta (ramo) ao título limpo", () => {
+  assert.equal(forkTitle("A minha sessão"), "A minha sessão (ramo)")
+  assert.equal(forkTitle("  espaços   a mais  "), "espaços a mais (ramo)")
+})
+
+test("forkTitle: sem título conhecido usa Sem título (ramo)", () => {
+  assert.equal(forkTitle(undefined), "Sem título (ramo)")
+  assert.equal(forkTitle(""), "Sem título (ramo)")
+  assert.equal(forkTitle("   "), "Sem título (ramo)")
+})
+
+test("cleanRenameTitle: uma linha, aparada, com o limite habitual", () => {
+  assert.equal(cleanRenameTitle("  Nome   novo  "), "Nome novo")
+  assert.equal(cleanRenameTitle("linha\nquebrada\ttab"), "linha quebrada tab")
+  const long = cleanRenameTitle("x".repeat(200))
+  assert.ok(long)
+  assert.ok(long.endsWith("…"))
+  assert.equal(long.length, 121)
+})
+
+test("cleanRenameTitle: vazio ou não-texto vale undefined", () => {
+  assert.equal(cleanRenameTitle(""), undefined)
+  assert.equal(cleanRenameTitle("   "), undefined)
+  assert.equal(cleanRenameTitle(undefined), undefined)
+  assert.equal(cleanRenameTitle(null), undefined)
+  assert.equal(cleanRenameTitle(42), undefined)
 })

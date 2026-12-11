@@ -38,6 +38,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       kind: "sidebar",
       focus: () => vscode.commands.executeCommand("opencodeChat.view.focus"),
       isVisible: () => this.view?.visible ?? false,
+      openSessionInEditor: (sessionID, title) =>
+        this.runtime.openSessionInEditor?.(sessionID, title) ?? Promise.resolve(),
     })
   }
 

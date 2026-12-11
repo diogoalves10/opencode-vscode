@@ -2421,6 +2421,17 @@
         if (messageID) post({ type: "revertToMessage", messageID })
       })
       actions.append(revertBtn)
+      // T47: ramificar a partir desta mensagem (o ramo fica com o que vem
+      // antes dela); a extensão valida o id e oferece abrir num separador
+      // ou mudar para o ramo numa notificação.
+      const forkBtn = h("button", "btn secondary fork-btn", "Ramificar aqui")
+      forkBtn.type = "button"
+      forkBtn.title = "Criar um ramo a partir daqui, sem tocar nesta sessão"
+      forkBtn.addEventListener("click", () => {
+        const messageID = box.dataset.messageId || ref.id
+        if (messageID) post({ type: "forkFromMessage", messageID })
+      })
+      actions.append(forkBtn)
       box.append(actions)
       if (ref.id) S.userBlocks.set(ref.id, { box, ref })
       list.append(box)

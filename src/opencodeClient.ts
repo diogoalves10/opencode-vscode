@@ -121,6 +121,31 @@ export class OpencodeBridge implements IOpencodeBridge {
     if (res.error) throw new Error(`Não foi possível apagar a sessão: ${errText(res.error)}`)
   }
 
+  async forkSession(sessionID: string, messageID?: string): Promise<string> {
+    // T47, sonda no servidor real 1.19.6: `session.fork` com `messageID`
+    // copia só as mensagens ANTES dela (exclusivo — fork na 2.ª mensagem
+    // do utilizador de 3 trouxe só a 1.ª); sem `messageID`, copia a
+    // conversa inteira. O servidor dá ele próprio título `"<título>
+    // (fork #n)"` à sessão nova; quem chama pode renomeá-la depois com
+    // `renameSession`.
+    const res = await this.client.session.fork({
+      path: { id: sessionID },
+      query: this.query,
+      body: messageID ? { messageID } : {},
+    })
+    if (res.error || !res.data) throw new Error(`Não foi possível ramificar a sessão: ${errText(res.error)}`)
+    return res.data.id
+  }
+
+  async renameSession(sessionID: string, title: string): Promise<void> {
+    const res = await this.client.session.update({
+      path: { id: sessionID },
+      query: this.query,
+      body: { title },
+    })
+    if (res.error) throw new Error(`Não foi possível mudar o nome da sessão: ${errText(res.error)}`)
+  }
+
   async switchSession(sessionID: string): Promise<SessionSummary> {
     const res = await this.client.session.get({ path: { id: sessionID }, query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível retomar a sessão: ${errText(res.error)}`)
