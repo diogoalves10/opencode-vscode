@@ -531,7 +531,11 @@ pre.err { color: var(--vscode-errorForeground); }
   border-top: 1px solid var(--vscode-panel-border);
 }
 .composer-bar {
-  display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; min-width: 0;
+  /* Quebra para uma segunda linha quando as pílulas não cabem: o Enviar nunca
+     sai da vista. Os menus ancoram na barra inteira (não na pílula), para não
+     saírem do ecrã com a pílula noutra linha. */
+  position: relative;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0;
 }
 .composer-btn {
   flex: none; flex-shrink: 0; background: transparent; border: 1px solid var(--vscode-panel-border);
@@ -559,12 +563,12 @@ pre.err { color: var(--vscode-errorForeground); }
 .composer-agents-pill { flex: none; min-width: 0; }
 .composer-model-pill { flex: 0 1 auto; min-width: 4em; overflow: hidden; }
 /* Envolve a pílula do esforço e o seu menu-popover (ancorado nela). */
-.composer-effort-wrap { position: relative; flex: none; flex-shrink: 0; display: inline-flex; }
+.composer-effort-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
 .composer-effort-pill { flex: none; flex-shrink: 0; max-width: none; }
-.composer-mode-wrap { position: relative; flex: none; flex-shrink: 0; min-width: 0; margin-left: auto; display: inline-flex; }
+.composer-mode-wrap { flex: none; flex-shrink: 0; min-width: 0; margin-left: auto; display: inline-flex; }
 /* pílula do agente (T52), logo antes da do modo: o nome nunca trunca a
    palavra inteira (é curto por definição, como o do esforço) */
-.composer-agent-wrap { position: relative; flex: none; flex-shrink: 0; display: inline-flex; }
+.composer-agent-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
 .composer-agent-pill { flex: none; flex-shrink: 0; max-width: none; }
 .composer-agent-name { flex: none; white-space: nowrap; }
 .composer-agentpop { left: auto; right: 0; }
@@ -597,6 +601,11 @@ pre.err { color: var(--vscode-errorForeground); }
 .composer-graph-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
 .composer-graph-pill { flex: none; flex-shrink: 0; max-width: none; }
 .composer-graph-label { flex: none; white-space: nowrap; }
+/* pílula MCP (T53): só com falhados/precisa de autenticação; cor de erro/aviso
+   só com variáveis de tema, como as restantes pílulas */
+.composer-mcp-wrap { flex: none; flex-shrink: 0; display: inline-flex; }
+.composer-mcp-pill { flex: none; flex-shrink: 0; max-width: none; color: var(--vscode-errorForeground, var(--vscode-foreground)); }
+.composer-mcp-label { flex: none; white-space: nowrap; }
 .composer-mode-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* lista de subagentes aberta pela pílula, colada por cima da barra */
 .composer-agents {

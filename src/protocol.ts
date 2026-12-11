@@ -332,6 +332,37 @@ export interface UiSkillsList {
 }
 
 /**
+ * Estado de um servidor MCP para a pílula e o painel `/mcp` (T53), já
+ * convertido em `src/core/mcp.ts` a partir da forma do SDK v1 1.19.6
+ * (`{status: "connected"|"disabled"|"failed"|"needs_auth"|"needs_client_registration", error?}`):
+ * `label` é o texto pt-PT pronto a mostrar (ligado, falhou, desativado,
+ * precisa de autenticação…); `error` traz o texto do servidor truncado
+ * quando `failed`; `managed` marca o servidor `graphify` injectado pela
+ * extensão (T45) — "gerido pela extensão", não removível nesta UI.
+ */
+export type UiMcpStatus = "connected" | "disabled" | "failed" | "needs_auth" | "needs_client_registration"
+
+export interface UiMcpServer {
+  name: string
+  status: UiMcpStatus
+  label: string
+  error?: string
+  managed: boolean
+}
+
+/**
+ * Resumo das problemas MCP para a pílula do compositor (T53): só os
+ * servidores `failed` (+ registo de cliente falhado) e `needs_auth`
+ * contam. `label` é o texto pronto (`MCP: 1 com erro`); sem problemas a
+ * mensagem nem chega ao webview (a pílula esconde-se).
+ */
+export interface UiMcpSummary {
+  failed: number
+  needsAuth: number
+  label: string
+}
+
+/**
  * Mensagem em fila enquanto o agente está ocupado (T18), tal como o webview
  * a mostra acima do input: só id, texto e a fotografia dos chips com que foi
  * escrita. O modelo/agente/parts ficam na extensão (ver `QueuedSend` em
@@ -676,7 +707,14 @@ export type FromWebview =
    * marcador `(sessão, mensagem)` no `workspaceState` e confirma com
    * `bookmarks`. Sem `messageID`, é o último turno do assistente.
    */
-  | { type: "toggleBookmark"; messageID?: string }
+   | { type: "toggleBookmark"; messageID?: string }
+  /**
+   * Clique na pílula MCP da barra do compositor (T53): a extensão abre o
+   * painel `/mcp` (QuickPick com Ligar/Desligar/Autenticar/Ver ferramentas e
+   * "Adicionar servidor…"). Só aparece pílula quando há servidor falhado ou
+   * a precisar de autenticação.
+   */
+  | { type: "manageMcp" }
 
 /**
  * Estado do grafo do projeto (T45) para a pílula da barra do compositor,
@@ -894,4 +932,12 @@ export type ToWebview =
    * comando. Nunca é um `FromWebview`: a webview não manda isto à extensão.
    */
   | { type: "navigate"; action: "find" | "findNext" | "findPrevious" | "promptPrevious" | "promptNext" | "codePrevious" | "codeNext" }
+  /**
+   * Fotografia dos servidores MCP do servidor (T53): substitui a anterior,
+   * como os `todos`/`graphChanged`. Alimenta a pílula do compositor
+   * ("MCP: 1 com erro", só quando há falhados ou a precisar de
+   * autenticação). Vai no `init`/ressincronização e depois de cada acção do
+   * painel `/mcp`.
+   */
+  | { type: "mcpChanged"; servers: UiMcpServer[]; summary: UiMcpSummary | null }
   | { type: "error"; message: string }

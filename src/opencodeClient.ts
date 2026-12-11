@@ -17,6 +17,8 @@ import { variantFromMessageInfo } from "./core/effort"
 import { imagesOfParts } from "./core/attachments"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
+import { toMcpServers } from "./core/mcp"
+import type { McpServerConfig } from "./core/mcp"
 import { toMentionResults } from "./core/mentions"
 import { toQuestionRequest, toQuestionResolved } from "./core/questions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
@@ -39,6 +41,7 @@ import type {
   QuestionRequest,
   SessionSummary,
   SlashCommandOption,
+  UiMcpServer,
   UiPart,
   UiTodo,
   UiSkillsList,
@@ -180,6 +183,45 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await fetch(url, { headers: { Authorization: this.auth }, signal: AbortSignal.timeout(15_000) })
     if (!res.ok) throw new Error(`Não foi possível listar as skills: HTTP ${res.status}`)
     return toSkillsList(await res.json(), this.directory, homedir())
+  }
+
+  /**
+   * MCP (T53), endpoints do SDK v1 confirmados em `sdk.gen.d.ts` e sondados
+   * no servidor real 1.19.6 (pasta temporária fora do git; ver
+   * `harness/runs/T53.md`): `mcp.status` (`GET /mcp`) devolve o mapa
+   * `name -> {status, error?}`; `mcp.add` (`POST /mcp`) liga já o servidor e
+   * devolve o mapa inteiro; `mcp.connect`/`mcp.disconnect` devolvem `true`
+   * (disconnect põe o servidor `disabled`, não o remove); `mcp.auth.start`
+   * devolve `{authorizationUrl}` e `mcp.auth.authenticate` completa o OAuth
+   * — num servidor local/desativado ambos respondem 400
+   * `"does not support OAuth"`. Nome desconhecido: 404
+   * `McpServerNotFoundError`. Os valores de cabeçalho remoto viajam no corpo
+   * do `add` e nunca são registados.
+   */
+  async mcpStatus(): Promise<UiMcpServer[]> {
+    const res = await this.client.mcp.status({ query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível ler o estado dos servidores MCP: ${errText(res.error)}`)
+    return toMcpServers(res.data)
+  }
+
+  async mcpAdd(name: string, config: McpServerConfig): Promise<void> {
+    const res = await this.client.mcp.add({ query: this.query, body: { name, config } })
+    if (res.error) throw new Error(`Não foi possível adicionar o servidor MCP "${name}": ${errText(res.error)}`)
+  }
+
+  async mcpConnect(name: string): Promise<void> {
+    const res = await this.client.mcp.connect({ path: { name }, query: this.query })
+    if (res.error) throw new Error(`Não foi possível ligar o servidor MCP "${name}": ${errText(res.error)}`)
+  }
+
+  async mcpDisconnect(name: string): Promise<void> {
+    const res = await this.client.mcp.disconnect({ path: { name }, query: this.query })
+    if (res.error) throw new Error(`Não foi possível desligar o servidor MCP "${name}": ${errText(res.error)}`)
+  }
+
+  async mcpAuthAuthenticate(name: string): Promise<void> {
+    const res = await this.client.mcp.auth.authenticate({ path: { name }, query: this.query })
+    if (res.error) throw new Error(`Não foi possível autenticar o servidor MCP "${name}": ${errText(res.error)}`)
   }
 
   async sessionParent(sessionID: string): Promise<{ parentID?: string; title: string }> {

@@ -4,6 +4,11 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Agentes personalizados: pílula `Agente:` na barra do compositor para escolher qualquer agente primário do OpenCode (guardado por conversa), comando `/agents` com todos os agentes configurados e "Criar agente…" para `.opencode/agent/<nome>.md`. `opencodeChat.defaultAgent` passa a aceitar qualquer nome. Os subagentes do projeto também ficam sem a tool `question`.
+- Servidores MCP: `/mcp` e o comando `OpenCode: Gerir servidores MCP` mostram o estado de cada servidor e permitem ligar, desligar, autenticar e adicionar (só nesta sessão do servidor ou no `opencode.json` do projeto). Uma pílula avisa quando algum falhou ou precisa de autenticação.
+- Editar e reenviar: "Editar" numa mensagem anterior repõe conversa e ficheiros desse ponto e envia o texto corrigido.
+- Ramificar (`/fork`, "Ramificar aqui") e mudar o nome das sessões (`/rename`); modo shell com `!`; procura na conversa com Ctrl+F; copiar, exportar (`/copy`, `/export`) e marcar respostas (`/bookmarks`).
+- Correção: numa barra lateral estreita a barra do compositor passava da largura e escondia o botão Enviar; agora quebra para uma segunda linha.
 - Imagens no chat: colar (Ctrl+V) ou largar até 5 imagens PNG, JPEG, GIF ou WebP (5 MB cada). Aparecem como miniatura por cima do input e na mensagem enviada, também ao reabrir a sessão, e uma mensagem pode levar só imagens. Anexar uma imagem do projeto com `@` envia-a como imagem. O OpenCode ignora as imagens dos modelos que não declaram `modalities.input` com `image`; nesses o chat avisa antes do envio.
 
 - Perguntas do agente (tool `question` do OpenCode): o agente ficava parado para sempre num passo porque a pergunta nunca aparecia no chat. Agora aparece um cartão como no Claude Code e no Copilot: opções clicáveis (teclas 1–9), "Outra resposta" escrita, escolha múltipla, um separador por pergunta, Enviar e Ignorar (Esc). Uma pergunta de escolha única envia-se com um clique; escrever no compositor responde a uma pergunta aberta. Repõe as perguntas pendentes ao reabrir a vista ou reconectar e avisa com uma notificação quando o chat não está visível (também com a barra lateral fechada). Depois de respondida, o cartão fica no histórico como resumo e a linha da tool mostra o cabeçalho da pergunta.

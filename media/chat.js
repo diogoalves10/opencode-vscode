@@ -23,6 +23,7 @@
     { name: "copy", description: "Copiar a última resposta", source: "builtin" },
     { name: "export", description: "Exportar a conversa", source: "builtin" },
     { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
+    { name: "mcp", description: "Gerir servidores MCP", source: "builtin" },
   ]
 
   const S = {
@@ -129,6 +130,12 @@
     // com um clique. Não entra no estado guardado da vista.
     graph: null,
     graphBuilding: false,
+    // Servidores MCP (T53): a fotografia e o resumo vêm da extensão
+    // (`mcpChanged`, substituem os anteriores); aqui só se pinta a pílula
+    // (escondida sem problemas) e se pede o painel com um clique. Não entra
+    // no estado guardado da vista.
+    mcpServers: [],
+    mcpSummary: null,
     // Respostas marcadas (T50): a lista da sessão vem da extensão
     // (`bookmarks`, substitui a anterior); aqui só se marca o turno e se
     // mantém o botão "Desmarcar". Turnos hoje sem barra (ainda a chegar)
@@ -378,6 +385,26 @@
     if (graph.status === "stale") return "Grafo: desatualizado"
     const age = graphAgeJs(graph.builtAt, now)
     return age ? "Grafo: " + age : "Grafo"
+  }
+
+  // Pílula MCP (T53): espelha `mcpProblemSummary` de src/core/mcp.ts (JS
+  // puro sem imports) a partir dos servidores já convertidos — o resumo
+  // chega pronto da extensão e aqui só se esconde a pílula sem problemas.
+  function mcpSummaryJs(servers) {
+    if (!Array.isArray(servers) || servers.length === 0) return null
+    let failed = 0
+    let needsAuth = 0
+    for (const s of servers) {
+      if (!s) continue
+      if (s.status === "failed" || s.status === "needs_client_registration") failed++
+      else if (s.status === "needs_auth") needsAuth++
+    }
+    if (failed === 0 && needsAuth === 0) return null
+    const bits = []
+    if (failed > 0) bits.push(failed === 1 ? "1 com erro" : failed + " com erro")
+    if (needsAuth > 0)
+      bits.push(needsAuth === 1 ? "1 precisa de autenticação" : needsAuth + " precisam de autenticação")
+    return { failed, needsAuth, label: "MCP: " + bits.join(" · ") }
   }
 
   // ---------- tools compactas (T36) ----------
@@ -1459,6 +1486,18 @@
   })
   const graphWrap = h("span", "composer-graph-wrap")
   graphWrap.append(graphPill)
+  // Pílula MCP (T53): só aparece quando há servidor falhado ou a precisar
+  // de autenticação ("MCP: 1 com erro"); um clique abre o painel `/mcp`
+  // na extensão (a lista/estado vivem lá, aqui só esta fotografia).
+  const mcpLabelEl = h("span", "composer-mcp-label", "MCP")
+  const mcpPill = h("button", "composer-pill composer-mcp-pill")
+  mcpPill.type = "button"
+  mcpPill.title = "Servidores MCP com problemas. Gerir servidores MCP"
+  mcpPill.setAttribute("aria-label", "Servidores MCP com problemas. Gerir servidores MCP")
+  mcpPill.append(mcpLabelEl)
+  mcpPill.addEventListener("click", () => post({ type: "manageMcp" }))
+  const mcpWrap = h("span", "composer-mcp-wrap hidden")
+  mcpWrap.append(mcpPill)
   const effortLabelEl = h("span", "composer-effort-label")
   const effortPill = h("button", "composer-pill composer-effort-pill")
   effortPill.type = "button"
@@ -1503,7 +1542,7 @@
   agentWrap.append(agentPill, agentPop)
   // Sem espaçador: o margin-left auto do invólucro do modo (CSS) encosta o
   // modo e o enviar à direita e deixa a pílula do modelo encolher.
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, agentWrap, modeWrap, sendBtn)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, agentWrap, modeWrap, sendBtn)
   footer.append(shellChip, input, agentsPop, composerBar)
   app.append(header, usageWrap, list, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
@@ -1613,6 +1652,19 @@
             : label + ". Grafo do projeto"
     graphPill.title = title
     graphPill.setAttribute("aria-label", title)
+  }
+  // Pílula MCP (T53): mostra o resumo só quando há falhados/precisa de
+  // autenticação; o texto vem da extensão (`mcpChanged`).
+  function updateMcpPill() {
+    const summary = S.mcpSummary || mcpSummaryJs(S.mcpServers)
+    if (!summary) {
+      mcpWrap.classList.add("hidden")
+      return
+    }
+    mcpWrap.classList.remove("hidden")
+    mcpLabelEl.textContent = summary.label
+    mcpPill.title = summary.label + ". Gerir servidores MCP"
+    mcpPill.setAttribute("aria-label", summary.label + ". Gerir servidores MCP")
   }
   function renderComposerBar() {
     updateImageWarning()
@@ -4966,6 +5018,13 @@
         S.graph = m.graph && typeof m.graph === "object" ? m.graph : null
         S.graphBuilding = m.building === true
         updateGraphPill()
+        break
+      case "mcpChanged":
+        // Servidores MCP (T53): substitui a fotografia anterior; a pílula
+        // só aparece com falhados ou a precisar de autenticação.
+        S.mcpServers = Array.isArray(m.servers) ? m.servers : []
+        S.mcpSummary = m.summary && typeof m.summary === "object" ? m.summary : null
+        updateMcpPill()
         break
       case "userMessage":
         userMessage(m)

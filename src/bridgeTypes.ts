@@ -13,11 +13,13 @@ import type {
   QuestionRequest,
   SessionSummary,
   SlashCommandOption,
+  UiMcpServer,
   UiPart,
   UiSkillsList,
   UiTodo,
   UiToolsList,
 } from "./protocol"
+import type { McpServerConfig } from "./core/mcp"
 
 /**
  * Catálogo de modelos de uma ligação (T26; limites do T15): os modelos dos
@@ -193,6 +195,31 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * mesma autenticação), já convertidas por `toSkillsList` (`src/core/skills.ts`).
    */
   listSkills(): Promise<UiSkillsList>
+  /**
+   * Servidores MCP do servidor (`mcp.status`, SDK v1 `GET /mcp`), já
+   * convertidos por `toMcpServers` (`src/core/mcp.ts`) — fotografia só de
+   * leitura, para o painel `/mcp` (T53) e a pílula do compositor. Opcionais
+   * na interface para os fakes de teste antigos continuarem válidos; o
+   * cliente real implementa-os sempre.
+   */
+  mcpStatus?(): Promise<UiMcpServer[]>
+  /**
+   * Adiciona um servidor MCP só nesta sessão do servidor (`mcp.add`,
+   * `POST /mcp`, T53). O mapa devolvido pelo servidor não é usado: quem
+   * chama relê `mcpStatus()`. Valores de cabeçalho são segredos: nunca são
+   * registados no canal de saída.
+   */
+  mcpAdd?(name: string, config: McpServerConfig): Promise<void>
+  /** Liga um servidor MCP (`mcp.connect`, `POST /mcp/{name}/connect`, T53). */
+  mcpConnect?(name: string): Promise<void>
+  /** Desliga um servidor MCP (`mcp.disconnect`, `POST /mcp/{name}/disconnect`, T53). */
+  mcpDisconnect?(name: string): Promise<void>
+  /**
+   * Autenticação OAuth de um servidor MCP (T53): `mcp.auth.authenticate` abre
+   * o navegador e espera pelo callback. Um servidor local/desativado responde
+   * 400 "does not support OAuth" (sonda T53).
+   */
+  mcpAuthAuthenticate?(name: string): Promise<void>
   /**
    * Modelos e limites de contexto de `config.providers` (SDK v1, uma só leitura
    * por ligação): a lista do seletor (T26) e a percentagem do cabeçalho (T15)

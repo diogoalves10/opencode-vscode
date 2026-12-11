@@ -117,6 +117,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.cycleEffort", () => provider.cycleEffort()),
     vscode.commands.registerCommand("opencodeChat.showAgents", () => provider.showAgents()),
     vscode.commands.registerCommand("opencodeChat.buildGraph", () => provider.buildGraph()),
+    vscode.commands.registerCommand("opencodeChat.manageMcp", () => provider.manageMcp()),
     vscode.commands.registerCommand("opencodeChat.openInEditor", () => panels.openInEditor()),
     vscode.commands.registerCommand("opencodeChat.moveConversationToEditor", () =>
       panels.moveSidebarConversationToEditor(),

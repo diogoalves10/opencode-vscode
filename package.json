@@ -103,6 +103,11 @@
         "icon": "$(graph)"
       },
       {
+        "command": "opencodeChat.manageMcp",
+        "title": "OpenCode: Gerir servidores MCP",
+        "icon": "$(plug)"
+      },
+      {
         "command": "opencodeChat.openInEditor",
         "title": "OpenCode: Abrir chat num separador",
         "icon": "$(open-preview)"

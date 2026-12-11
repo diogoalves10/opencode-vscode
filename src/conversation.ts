@@ -121,6 +121,22 @@ import {
   shouldQueueMessage,
   type QueuedSend,
 } from "./core/queue"
+import {
+  argvError,
+  isValidMcpName,
+  localMcpConfig,
+  mcpCanAuthenticate,
+  mcpCanConnect,
+  mcpCanDisconnect,
+  mcpHeaderNameError,
+  mcpNameError,
+  mcpProblemSummary,
+  mcpRemoteUrlError,
+  mergeMcpIntoProjectConfig,
+  parseProjectConfigOrEmpty,
+  remoteMcpConfig,
+  type McpServerConfig,
+} from "./core/mcp"
 import { parseShellInput, shellBubbleText } from "./core/shell"
 import {
   agentFileTemplate,
@@ -155,6 +171,7 @@ import type {
   UiAgentsList,
   UiBookmark,
   UiFileChange,
+  UiMcpServer,
   UiPart,
   UiTodo,
 } from "./protocol"
@@ -1588,6 +1605,384 @@ export class ConversationController implements vscode.Disposable {
     }
   }
 
+  // ---------- Servidores MCP (T53) ----------
+
+  /** Envia ao webview a fotografia actual dos servidores MCP (T53). */
+  private async postMcp(): Promise<void> {
+    if (this.disposed) return
+    const bridge = this.bridge
+    if (!bridge?.mcpStatus) return
+    try {
+      const servers = await bridge.mcpStatus()
+      if (this.disposed || this.bridge !== bridge) return
+      this.post({ type: "mcpChanged", servers, summary: mcpProblemSummary(servers) })
+    } catch (err) {
+      this.output.appendLine(`[chat] ler servidores MCP falhou: ${errorMessage(err)}`)
+    }
+  }
+
+  /** Comando `opencodeChat.manageMcp` / slash `/mcp` / clique na pílula (T53). */
+  async manageMcp(): Promise<void> {
+    await this.showMcpPanel()
+  }
+
+  /**
+   * Painel `/mcp` (T53): QuickPick criado à mão com botões por servidor
+   * (Ligar/Desligar/Autenticar/Ver ferramentas) e um item "Adicionar
+   * servidor…" no fim. Cada acção volta a abrir o painel com a fotografia
+   * nova; Esc fecha. O servidor `graphify` (T45) aparece como "gerido pela
+   * extensão" e sem botões de ligar/desligar.
+   */
+  private async showMcpPanel(): Promise<void> {
+    type McpPickItem = vscode.QuickPickItem & { serverName?: string; add?: boolean }
+    const connectButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("plug"), tooltip: "Ligar" }
+    const disconnectButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("unplug"), tooltip: "Desligar" }
+    const authButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("key"), tooltip: "Autenticar" }
+    const toolsButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("tools"), tooltip: "Ver ferramentas" }
+    let bridge: IOpencodeBridge | undefined
+    let servers: UiMcpServer[] = []
+    try {
+      await this.ensureConnected()
+      bridge = this.bridge
+      if (!bridge?.mcpStatus) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      servers = await bridge.mcpStatus()
+      if (this.bridge !== bridge) return
+    } catch (err) {
+      this.reportError(err, "listar servidores MCP falhou")
+      return
+    }
+    const picker = vscode.window.createQuickPick<McpPickItem>()
+    picker.title = "Servidores MCP"
+    picker.placeholder = "Enter num servidor mostra as acções; «Adicionar servidor…» regista um novo"
+    picker.matchOnDescription = true
+    picker.canSelectMany = false
+    const buttonsFor = (server: UiMcpServer): vscode.QuickInputButton[] => {
+      if (server.managed) return []
+      const buttons: vscode.QuickInputButton[] = []
+      if (mcpCanConnect(server)) buttons.push(connectButton)
+      if (mcpCanDisconnect(server)) buttons.push(disconnectButton)
+      if (mcpCanAuthenticate(server)) buttons.push(authButton)
+      buttons.push(toolsButton)
+      return buttons
+    }
+    picker.items = [
+      ...servers.map((server) => ({
+        label: server.name,
+        description: server.managed ? `${server.label} · gerido pela extensão` : server.label,
+        detail: server.error,
+        serverName: server.name,
+        buttons: buttonsFor(server),
+      })),
+      {
+        label: "$(add) Adicionar servidor…",
+        description: "Local ou remoto, só nesta sessão do servidor ou no projeto",
+        add: true,
+      },
+    ]
+    picker.onDidAccept(() => {
+      const selected = picker.selectedItems[0]
+      picker.hide()
+      if (!selected) return
+      if (selected.add) {
+        void this.addMcpServer()
+        return
+      }
+      if (selected.serverName) void this.mcpServerActions(selected.serverName)
+    })
+    picker.onDidTriggerItemButton((ev) => {
+      const item = ev.item
+      if (!item.serverName) return
+      const tooltip = ev.button.tooltip
+      picker.hide()
+      void (async () => {
+        try {
+          if (tooltip === connectButton.tooltip) await this.mcpConnect(item.serverName as string)
+          else if (tooltip === disconnectButton.tooltip) await this.mcpDisconnect(item.serverName as string)
+          else if (tooltip === authButton.tooltip) await this.mcpAuthenticate(item.serverName as string)
+          else if (tooltip === toolsButton.tooltip) await this.showMcpTools(item.serverName as string)
+        } catch (err) {
+          this.reportError(err, "acção no servidor MCP falhou")
+        }
+      })()
+    })
+    picker.onDidHide(() => picker.dispose())
+    picker.show()
+    // A pílula do compositor repinta-se com a mesma fotografia (T53).
+    this.post({ type: "mcpChanged", servers, summary: mcpProblemSummary(servers) })
+  }
+
+  /** Menu de acções de um servidor MCP (Enter no item do painel, T53). */
+  private async mcpServerActions(name: string): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge?.mcpStatus) return
+    let server: UiMcpServer | undefined
+    try {
+      server = (await bridge.mcpStatus()).find((s) => s.name === name)
+    } catch (err) {
+      this.reportError(err, "ler estado do servidor MCP falhou")
+      return
+    }
+    if (!server) {
+      this.post({ type: "error", message: `Servidor MCP não encontrado: ${name}` })
+      return
+    }
+    type ActionItem = vscode.QuickPickItem & { action: string }
+    const items: ActionItem[] = []
+    if (server.managed) {
+      items.push({ label: "$(info) Gerido pela extensão", description: "Não pode ser ligado/desligado aqui", action: "info" })
+    } else {
+      if (mcpCanConnect(server)) items.push({ label: "$(plug) Ligar", action: "connect" })
+      if (mcpCanDisconnect(server)) items.push({ label: "$(unplug) Desligar", action: "disconnect" })
+      if (mcpCanAuthenticate(server)) items.push({ label: "$(key) Autenticar", action: "auth" })
+    }
+    items.push({ label: "$(tools) Ver ferramentas", action: "tools" })
+    const pick = await vscode.window.showQuickPick(items, {
+      title: `MCP: ${server.name}`,
+      placeHolder: server.error ?? server.label,
+    })
+    if (!pick || pick.action === "info") return
+    try {
+      if (pick.action === "connect") await this.mcpConnect(name)
+      else if (pick.action === "disconnect") await this.mcpDisconnect(name)
+      else if (pick.action === "auth") await this.mcpAuthenticate(name)
+      else if (pick.action === "tools") await this.showMcpTools(name)
+    } catch (err) {
+      this.reportError(err, "acção no servidor MCP falhou")
+    }
+  }
+
+  /** Liga um servidor MCP e repinta painel+pílula (T53). */
+  private async mcpConnect(name: string): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge?.mcpConnect) throw new Error("Sem ligação ao servidor OpenCode.")
+    await bridge.mcpConnect(name)
+    await this.refreshMcpAfterAction()
+  }
+
+  /** Desliga um servidor MCP e repinta painel+pílula (T53). */
+  private async mcpDisconnect(name: string): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge?.mcpDisconnect) throw new Error("Sem ligação ao servidor OpenCode.")
+    await bridge.mcpDisconnect(name)
+    await this.refreshMcpAfterAction()
+  }
+
+  /**
+   * Autentica um servidor MCP (T53): o `auth.authenticate` do servidor abre o
+   * navegador e espera pelo login. Não se chama `auth.start` antes: criava um
+   * segundo pedido OAuth e uma segunda página, já sem validade.
+   */
+  private async mcpAuthenticate(name: string): Promise<void> {
+    const bridge = this.bridge
+    if (!bridge?.mcpAuthAuthenticate) throw new Error("Sem ligação ao servidor OpenCode.")
+    void vscode.window.showInformationMessage(
+      `A abrir a página de autenticação de "${name}" no navegador. Conclui o login lá; o estado actualiza-se sozinho.`,
+    )
+    await bridge.mcpAuthAuthenticate(name)
+    await this.refreshMcpAfterAction()
+  }
+
+  /** Ferramentas de um servidor MCP (T53): as do `/tools` com o prefixo `<servidor>_`. */
+  private async showMcpTools(name: string): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      const chosen = this.activeModelID ?? this.modelOptions()[0].modelID
+      const parsed = this.parseModel(chosen?.trim() || this.modelOptions()[0].modelID)
+      const effectiveAgent = this.effectiveAgentForSend(undefined)
+      const list = await bridge.listTools(parsed.providerID, parsed.modelID, effectiveAgent, this.permissionMode)
+      if (this.bridge !== bridge) return
+      const prefix = `${name}_`
+      const tools = list.tools.filter((t) => t.name.startsWith(prefix))
+      if (tools.length === 0) {
+        void vscode.window.showInformationMessage(`O OpenCode não indica as ferramentas do servidor MCP "${name}". Se ele estiver ligado, o agente pode usá-las na mesma.`)
+        return
+      }
+      const lines = tools.map((t) => {
+        const head = t.summary ? `${t.name} — ${t.summary}` : t.name
+        const params = t.parameters.length > 0 ? ` (${t.parameters.join(", ")})` : ""
+        return `${head}${params}`
+      })
+      const picker = vscode.window.createQuickPick<vscode.QuickPickItem>()
+      picker.title = `Ferramentas de ${name}`
+      picker.placeholder = `${tools.length} ferramenta(s) · ${list.modelID}`
+      picker.items = lines.map((label) => ({ label }))
+      picker.onDidAccept(() => picker.hide())
+      picker.onDidHide(() => picker.dispose())
+      picker.show()
+    } catch (err) {
+      this.reportError(err, "listar ferramentas do servidor MCP falhou")
+    }
+  }
+
+  /** Depois de uma acção do painel: nova fotografia na pílula e no painel (T53). */
+  private async refreshMcpAfterAction(): Promise<void> {
+    await this.postMcp()
+    await this.showMcpPanel()
+  }
+
+  /**
+   * Assistente "Adicionar servidor…" (T53): nome, tipo local (linha de
+   * comando, dividida com aspas respeitadas) ou remoto (URL + cabeçalho
+   * opcional — o valor é um segredo: nunca registado nem mostrado), e onde
+   * guardar: só nesta sessão do servidor (`mcp.add`) ou no projeto
+   * (`opencode.json`, preservando as outras chaves, depois oferece
+   * reiniciar). Nunca escreve a config global.
+   */
+  private async addMcpServer(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    const kindPick = await vscode.window.showQuickPick(
+      [
+        { label: "$(symbol-file) Local", description: "Comando a correr nesta máquina", serverKind: "local" as const },
+        { label: "$(globe) Remoto", description: "URL http/https (cabeçalho opcional)", serverKind: "remote" as const },
+      ],
+      { title: "Adicionar servidor MCP", placeHolder: "Tipo de servidor" },
+    )
+    if (!kindPick) return
+    const name = await vscode.window.showInputBox({
+      title: "Adicionar servidor MCP",
+      prompt: "Nome do servidor (letras, números, hífen e underscore)",
+      validateInput: (value) => mcpNameError(value),
+    })
+    if (name === undefined) return
+    const cleanName = name.trim()
+    if (!isValidMcpName(cleanName)) return
+    let config: McpServerConfig | undefined
+    if (kindPick.serverKind === "local") {
+      const commandLine = await vscode.window.showInputBox({
+        title: `MCP local: ${cleanName}`,
+        prompt: "Linha de comando (aspas agrupam argumentos com espaços)",
+        placeHolder: 'npx -y "@scope/pkg" --flag',
+        validateInput: (value) => argvError(value),
+      })
+      if (commandLine === undefined) return
+      config = localMcpConfig(commandLine)
+    } else {
+      const url = await vscode.window.showInputBox({
+        title: `MCP remoto: ${cleanName}`,
+        prompt: "URL do servidor remoto",
+        placeHolder: "https://exemplo.com/mcp",
+        validateInput: (value) => mcpRemoteUrlError(value),
+      })
+      if (url === undefined) return
+      const headerName = await vscode.window.showInputBox({
+        title: `MCP remoto: ${cleanName}`,
+        prompt: "Nome do cabeçalho (opcional; vazio = sem cabeçalho)",
+        placeHolder: "Authorization",
+        validateInput: (value) => mcpHeaderNameError(value),
+      })
+      if (headerName === undefined) return
+      let headerValue: string | undefined
+      if (headerName.trim() !== "") {
+        headerValue = await vscode.window.showInputBox({
+          title: `MCP remoto: ${cleanName}`,
+          prompt: "Valor do cabeçalho (segredo: não é mostrado nem registado)",
+          password: true,
+          validateInput: (value) => (value ? undefined : "Indica o valor do cabeçalho, ou volta atrás sem nome."),
+        })
+        if (headerValue === undefined) return
+      }
+      config = remoteMcpConfig(url, headerName.trim() === "" ? undefined : headerName, headerValue)
+    }
+    if (!config) return
+    const where = await vscode.window.showQuickPick(
+      [
+        { label: "$(plug) Só nesta sessão do servidor", description: "Adiciona já; perde-se ao reiniciar o servidor", where: "session" as const },
+        {
+          label: "$(file-code) No projeto (opencode.json)",
+          description: folder ? `${folder.name}/opencode.json` : "Sem pasta aberta",
+          where: "project" as const,
+        },
+      ],
+      { title: `Guardar "${cleanName}"`, placeHolder: "Onde guardar o servidor" },
+    )
+    if (!where) return
+    if (where.where === "project") {
+      if (!folder) {
+        this.post({ type: "error", message: "Abre uma pasta do projeto primeiro para guardar no opencode.json." })
+        return
+      }
+      // O opencode.json costuma ir para o git: um segredo nele tem de ser uma escolha.
+      if (config.type === "remote" && config.headers && !Object.values(config.headers).every((v) => /\{env:\w+\}/.test(v))) {
+        const ok = await vscode.window.showWarningMessage(
+          "O valor do cabeçalho vai ficar em texto simples no opencode.json do projeto. Se esse ficheiro for para o git, o segredo fica exposto. Em alternativa, usa {env:NOME_DA_VARIAVEL} como valor.",
+          { modal: true },
+          "Guardar mesmo assim",
+        )
+        if (ok !== "Guardar mesmo assim") return
+      }
+      await this.saveMcpToProject(folder.uri, cleanName, config)
+      return
+    }
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge?.mcpAdd) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      await bridge.mcpAdd(cleanName, config)
+      // O valor do cabeçalho nunca vai para o canal de saída (T53).
+      this.output.appendLine(`[chat] servidor MCP "${cleanName}" adicionado só nesta sessão do servidor`)
+      void vscode.window.showInformationMessage(`Servidor MCP "${cleanName}" adicionado.`)
+      await this.refreshMcpAfterAction()
+    } catch (err) {
+      this.reportError(err, "adicionar servidor MCP falhou")
+    }
+  }
+
+  /**
+   * Guarda um servidor MCP no `opencode.json` do projeto (T53): lê o ficheiro
+   * (ausente vale `{}`), funde a entrada `mcp` preservando as outras chaves
+   * e a formatação tanto quanto possível (mesma indentação), e oferece
+   * reiniciar o servidor. JSON inválido (comentários incluídos) aborta com
+   * erro em pt-PT — nunca escreve a config global.
+   */
+  private async saveMcpToProject(folderUri: vscode.Uri, name: string, config: McpServerConfig): Promise<void> {
+    const target = vscode.Uri.joinPath(folderUri, "opencode.json")
+    let text = ""
+    let exists = true
+    try {
+      text = new TextDecoder().decode(await vscode.workspace.fs.readFile(target))
+    } catch (err) {
+      if ((err as { code?: unknown })?.code === "FileNotFound") exists = false
+      else throw err
+    }
+    const parsed = parseProjectConfigOrEmpty(exists ? text : "")
+    if (!parsed) {
+      this.post({
+        type: "error",
+        message: "O opencode.json do projeto não é JSON válido (comentários não são aceites aqui). Corrige-o e tenta outra vez.",
+      })
+      return
+    }
+    const merged = mergeMcpIntoProjectConfig(parsed, name, config)
+    const indent = exists ? text.match(/\n([ \t]+)\S/)?.[1] ?? "  " : "  "
+    const content = JSON.stringify(merged, null, indent) + "\n"
+    try {
+      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(content))
+    } catch (err) {
+      this.reportError(err, "guardar servidor MCP no projeto falhou")
+      return
+    }
+    this.output.appendLine(`[chat] servidor MCP "${name}" guardado no opencode.json do projeto`)
+    const restart = await vscode.window.showInformationMessage(
+      `Servidor MCP "${name}" guardado em opencode.json.`,
+      "Reiniciar servidor",
+    )
+    if (restart === "Reiniciar servidor") {
+      await this.runtime.restart()
+      await this.postMcp()
+    }
+  }
+
   /**
    * Desliga este controlador (T42): subscriptions próprias (mensagens do
    * webview, contexto implícito) e a propriedade da sessão no registo.
@@ -1878,6 +2273,9 @@ export class ConversationController implements vscode.Disposable {
         return this.copyUserMessage(msg.messageID)
       case "toggleBookmark":
         return this.toggleBookmark(msg.messageID)
+      case "manageMcp":
+        // Clique na pílula MCP (T53): o mesmo painel do `/mcp`.
+        return this.showMcpPanel()
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
@@ -1922,6 +2320,8 @@ export class ConversationController implements vscode.Disposable {
       this.postQueue()
       // Pílula do grafo (T45): fotografia do disco, como os todos/alterações.
       void this.postGraph()
+      // Pílula MCP (T53): fotografia do servidor, como a do grafo.
+      void this.postMcp()
       // O editor activo pode ter mudado com a vista fechada: a sugestão
       // implícita repõe-se já (T21), mesmo que igual à anterior.
       this.refreshImplicitContext(true)
@@ -1957,6 +2357,8 @@ export class ConversationController implements vscode.Disposable {
     this.flushQueue()
     // Pílula do grafo (T45): fotografia do disco, também sem ligação ainda.
     void this.postGraph()
+    // Pílula MCP (T53): fotografia do servidor, também sem ligação ainda.
+    void this.postMcp()
     this.refreshImplicitContext(true)
   }
 
@@ -2613,6 +3015,8 @@ export class ConversationController implements vscode.Disposable {
     await this.resyncTodos(bridge, sid)
     await this.resyncChanges(bridge, sid)
     await this.resyncRedo(bridge, sid)
+    // Pílula MCP (T53): nova fotografia ao ressincronizar, como os todos.
+    void this.postMcp()
     // O agente pode ter terminado enquanto estávamos desligados: idle repõe
     // a fila ao caminho (a próxima mensagem em fila é enviada, T18).
     await this.drainQueue()
@@ -3681,6 +4085,9 @@ export class ConversationController implements vscode.Disposable {
       case "bookmarks":
         // `/bookmarks` (T50): local — lista os marcadores desta sessão.
         return this.showBookmarks()
+      case "mcp":
+        // `/mcp` (T53): local — painel de servidores MCP.
+        return this.showMcpPanel()
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
     }
@@ -3885,6 +4292,8 @@ export class ConversationController implements vscode.Disposable {
     this.agentsList = undefined
     this.agentsPromise = undefined
     void this.postAgentsList()
+    // Todas as conversas ouvem o evento; só a da sidebar pergunta, uma vez.
+    if (this.kind !== "sidebar") return
     const pick = await vscode.window.showInformationMessage(
       "Agente guardado. Reiniciar o servidor para o novo agente aparecer?",
       "Reiniciar servidor",

@@ -109,6 +109,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.controller.buildGraph()
   }
 
+  /** Comando/pílula MCP (T53): painel de servidores MCP da conversa da sidebar. */
+  manageMcp(): Promise<void> {
+    return this.controller.manageMcp()
+  }
+
   restart(): Promise<void> {
     return this.runtime.restart()
   }
