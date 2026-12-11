@@ -7,6 +7,8 @@
  * Só importa tipos do protocolo: um import de valor sem extensão não
  * resolveria quando o Node corre os testes `.ts` como ESM.
  */
+import type { ContextChip, UiMentionItem } from "../protocol"
+import { safeExternalUrl } from "./links.ts"
 
 /** Debounce (ms) entre parar de escrever a menção e pedir sugestões à extensão. */
 export const MENTION_DEBOUNCE_MS = 150
@@ -196,6 +198,301 @@ export function workspaceMentionResults(
     return a < b ? -1 : a > b ? 1 : 0
   })
   return out.slice(0, cap)
+}
+
+/**
+ * Lógica pura das menções ricas (T58): categorias depois dos ficheiros
+ * (pastas, símbolos, `@terminal`, `@problemas`, `@url:<https URL>`),
+ * caps e serialização de cada anexo — sem imports de `vscode`.
+ */
+
+/** Máximo de ficheiros anexados por uma pasta (T58), antes de cortar com aviso. */
+export const FOLDER_MAX_FILES = 50
+
+/** Máximo de bytes totais anexados por uma pasta (T58): 200 KB. */
+export const FOLDER_MAX_BYTES = 200 * 1024
+
+/** Máximo de linhas do terminal anexadas (T58): as últimas 200 linhas. */
+export const TERMINAL_MAX_LINES = 200
+
+/** Máximo de diagnósticos anexados (T58): 100 entradas. */
+export const PROBLEMS_MAX = 100
+
+/** Máximo de resultados de cada categoria no menu `@` (T58). */
+export const MENTION_CATEGORY_LIMIT = 10
+
+/** Palavra-chave do anexo imediato do terminal. */
+export const TERMINAL_MENTION = "terminal"
+
+/** Palavra-chave dos problemas do ficheiro activo (`@problemas`). */
+export const PROBLEMS_MENTION = "problemas"
+
+/** Sufixo que alarga os problemas ao workspace (`@problemas:todos`). */
+export const PROBLEMS_ALL_SUFFIX = ":todos"
+
+/** Prefixo do anexo de URL (`@url:<https URL>`). */
+export const URL_MENTION_PREFIX = "url:"
+
+/** Query normalizada para comparar com as palavras-chave (T58). */
+export function foldMentionQuery(query: string): string {
+  return query
+    .trim()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+}
+
+/**
+ * Classifica a query do `@` (T58): `terminal`/`problemas`/`problemas:todos`
+ * são anexos imediatos (sem consulta), `url:<https URL>` só fecha com um
+ * URL válido (nunca consultado), e o resto é pesquisa normal de ficheiros,
+ * pastas e símbolos. `problemas:todos` sem o sufixo exacto cai para
+ * pesquisa — só o `:todos` literal alarga ao workspace.
+ */
+export type MentionQueryKind =
+  | { kind: "terminal" }
+  | { kind: "problems"; scope: "workspace" | "active" }
+  | { kind: "url"; url: string }
+  | { kind: "search"; query: string }
+
+export function parseMentionQuery(query: unknown): MentionQueryKind {
+  const raw = typeof query === "string" ? query : ""
+  const folded = foldMentionQuery(raw)
+  if (folded === TERMINAL_MENTION) return { kind: "terminal" }
+  if (folded === PROBLEMS_MENTION) return { kind: "problems", scope: "active" }
+  if (folded === `${PROBLEMS_MENTION}${PROBLEMS_ALL_SUFFIX}`) return { kind: "problems", scope: "workspace" }
+  if (folded.startsWith(URL_MENTION_PREFIX)) {
+    const url = safeExternalUrl(raw.slice(raw.indexOf(":") + 1))
+    if (url) return { kind: "url", url }
+  }
+  return { kind: "search", query: raw.trim() }
+}
+
+/**
+ * Itens imediatos do menu `@` (T58): os anexos que não precisam de
+ * consulta nem de servidor. Com a query vazia mostram-se os três
+ * (`@terminal`, `@problemas`, `@problemas:todos`) para serem descoberta;
+ * a filtrar, só os que casam com o texto escrito.
+ */
+export function immediateMentionItems(query: string): UiMentionItem[] {
+  const folded = foldMentionQuery(query)
+  const all: UiMentionItem[] = [
+    { kind: "terminal", label: "@terminal", detail: "Saída recente do terminal activo" },
+    { kind: "problems", label: "@problemas", detail: "Diagnósticos do ficheiro activo" },
+    { kind: "problemsAll", label: "@problemas:todos", detail: "Diagnósticos de todo o workspace" },
+  ]
+  if (folded === "") return all
+  return all.filter((i) => foldMentionQuery(i.label.slice(1)).startsWith(folded) || foldMentionQuery(i.label.slice(1)).includes(folded))
+}
+
+/** Aviso em pt-PT quando o anexo de uma pasta corta ficheiros ou bytes (T58). */
+export function folderCapWarning(kept: number, totalFiles: number, keptBytes: number, totalBytes: number): string | undefined {
+  const filesCapped = totalFiles > kept
+  const bytesCapped = totalBytes > keptBytes
+  if (!filesCapped && !bytesCapped) return undefined
+  const bits: string[] = []
+  if (filesCapped) bits.push(`só os primeiros ${kept} de ${totalFiles} ficheiros`)
+  if (bytesCapped) bits.push("só os primeiros 200 KB")
+  return `Pasta grande: anexados ${bits.join(" e ")}.`
+}
+
+/**
+ * Serializa o anexo de uma pasta (T58): um part de texto com a lista dos
+ * caminhos dos ficheiros anexados (que já entram como file parts) e, quando
+ * para além do cap, o aviso em pt-PT. `files` chega já cortado pelo chamador.
+ */
+export function folderAttachmentText(folderLabel: string, files: readonly string[], warning?: string): string {
+  const list = files.length ? files.join("\n") : "(sem ficheiros legíveis)"
+  const head = `Pasta @${folderLabel} anexada com ${files.length} ${files.length === 1 ? "ficheiro" : "ficheiros"}:`
+  return warning ? `${head}\n${list}\nAviso: ${warning}` : `${head}\n${list}`
+}
+
+/** Texto do anexo de terminal (T58): cabeçalho + últimas linhas, aparado. */
+export function terminalAttachmentText(lines: readonly string[]): string {
+  const capped = lines.slice(-TERMINAL_MAX_LINES)
+  return `Saída do terminal (últimas ${capped.length} linhas):\n${capped.join("\n")}`
+}
+
+/** Diagnóstico em texto simples para o anexo de problemas (T58). */
+export interface ProblemDiag {
+  fileLabel: string
+  line: number
+  severity: string
+  message: string
+  source?: string
+  code?: string | number
+}
+
+/** Serializa os diagnósticos (T58): um por linha, cortado a `PROBLEMS_MAX`. */
+export function problemsAttachmentText(diags: readonly ProblemDiag[]): { text: string; kept: number; total: number; capped: boolean } {
+  const total = diags.length
+  const kept = diags.slice(0, PROBLEMS_MAX)
+  const lines = kept.map((d) => {
+    const bits = [`${d.fileLabel}:${d.line}`, d.severity, d.message]
+    if (d.source) bits.push(`(${d.source})`)
+    if (d.code !== undefined && d.code !== "") bits.push(`[${String(d.code)}]`)
+    return bits.join(" ")
+  })
+  const extra = total > kept.length ? `\n(+${total - kept.length} mais, cortado a ${PROBLEMS_MAX})` : ""
+  return { text: lines.join("\n") + extra, kept: kept.length, total, capped: total > kept.length }
+}
+
+/** Serializa o anexo de URL (T58): URL + instrução para o agente a ir buscar. Nunca buscada aqui. */
+export function urlAttachmentText(url: string): string {
+  return `URL para ires buscar e usares como contexto: ${url}\nUsa a tua ferramenta de busca/fetch para ler o conteúdo deste URL antes de responder.`
+}
+
+/**
+ * Rótulo pt-PT de um tipo de símbolo do LSP (kind numérico do servidor),
+ * para a linha do menu e para o chip. Desconhecido cai para "Símbolo".
+ */
+export function symbolKindLabel(kind: unknown): string {
+  const labels: Record<number, string> = {
+    1: "Ficheiro",
+    2: "Módulo",
+    3: "Namespace",
+    4: "Pacote",
+    5: "Classe",
+    6: "Método",
+    7: "Propriedade",
+    8: "Campo",
+    9: "Construtor",
+    10: "Enum",
+    11: "Interface",
+    12: "Função",
+    13: "Variável",
+    14: "Constante",
+    15: "Texto",
+    16: "Número",
+    17: "Booleano",
+    18: "Array",
+    19: "Objeto",
+    20: "Tecla",
+    21: "Nulo",
+    22: "Operador",
+    23: "Variável",
+    24: "Estrutura",
+    25: "Evento",
+    26: "Operador",
+  }
+  const n = typeof kind === "number" && Number.isFinite(kind) ? Math.floor(kind) : NaN
+  return labels[n] ?? "Símbolo"
+}
+
+/** Um símbolo cru do `find.symbols` do SDK v1, na forma que o núcleo consome. */
+export interface RawSymbol {
+  name: string
+  kind: number
+  location: { uri: string; range: { start: { line: number }; end: { line: number; character: number } } }
+  container?: string
+}
+
+/**
+ * Converte a resposta de `find.symbols` (SDK v1 `Symbol[]`) em itens do
+ * menu `@` (T58): nome, tipo em pt-PT e `ficheiro:linha` (ou container +
+ * ficheiro quando há). Entrada malformada ou duplicada cai; o resultado
+ * limita-se a `limit` (por omissão `MENTION_CATEGORY_LIMIT`).
+ */
+export function toSymbolMentionItems(raw: unknown, limit: number = MENTION_CATEGORY_LIMIT): UiMentionItem[] {
+  if (!Array.isArray(raw)) return []
+  const cap = Math.max(0, Math.floor(limit))
+  const seen = new Set<string>()
+  const out: UiMentionItem[] = []
+  for (const entry of raw) {
+    if (out.length >= cap) break
+    const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : undefined
+    const name = typeof rec?.name === "string" ? rec.name.trim() : ""
+    const loc = rec?.location && typeof rec.location === "object" ? (rec.location as Record<string, unknown>) : undefined
+    const uri = typeof loc?.uri === "string" ? loc.uri.trim() : ""
+    const range = loc?.range && typeof loc.range === "object" ? (loc.range as Record<string, unknown>) : undefined
+    const start = range?.start && typeof range.start === "object" ? (range.start as Record<string, unknown>) : undefined
+    const line0 = typeof start?.line === "number" && Number.isFinite(start.line) ? Math.max(0, Math.floor(start.line)) : 0
+    if (!name || !uri) continue
+    const kind = typeof rec?.kind === "number" ? rec.kind : 0
+    const kindLabel = symbolKindLabel(kind)
+    const container = typeof rec?.container === "string" && rec.container.trim() !== "" ? rec.container.trim() : undefined
+    const key = `${uri}:${line0}:${name}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const file = uri.replace(/\\/g, "/").replace(/^file:\/\//, "")
+    const line = line0 + 1
+    out.push({
+      kind: "symbol",
+      label: name,
+      detail: container ? `${kindLabel} em ${container} · ${file}` : `${kindLabel} · ${file}:${line}`,
+      value: file,
+      symbol: name,
+      line,
+      symbolKind: kindLabel,
+    })
+  }
+  return out
+}
+
+/**
+ * Converte a resposta de `find.files` com `dirs: "true"` (T58) em itens do
+ * menu `@`: ficheiros e pastas, marcados com `UiMentionItem.kind`. Uma
+ * pasta detecta-se pelo `/` final ou pela ausência de extensão no nome
+ * base — o servidor não distingue no array de strings.
+ */
+export function toFileFolderMentionItems(raw: unknown): UiMentionItem[] {
+  const paths = toMentionResults(raw, MENTION_MAX_RESULTS)
+  return paths.map((p) => {
+    const isDir = folderPathKind(p) === "folder"
+    return isDir
+      ? { kind: "folder" as const, label: p, detail: "Pasta", value: p }
+      : { kind: "file" as const, label: p, value: p }
+  })
+}
+
+function folderPathKind(p: string): "folder" | "file" {
+  if (p.endsWith("/")) return "folder"
+  const base = p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1)
+  return /\.[A-Za-z]\w{0,9}$/.test(base) ? "file" : "folder"
+}
+
+/** Junta as categorias do menu `@` (T58) por esta ordem: imediatos, ficheiros/pastas, símbolos. */
+export function mergeMentionItems(
+  immediate: readonly UiMentionItem[],
+  filesFolders: readonly UiMentionItem[],
+  symbols: readonly UiMentionItem[],
+): UiMentionItem[] {
+  const out: UiMentionItem[] = []
+  const seen = new Set<string>()
+  for (const item of [...immediate, ...filesFolders, ...symbols]) {
+    const key = `${item.kind}:${item.value ?? item.label}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+  }
+  return out
+}
+
+/** Projecção `files` de compatibilidade dos itens (T58). */
+export function mentionItemsToFiles(items: readonly UiMentionItem[]): string[] {
+  return items.filter((i) => i.kind === "file" && typeof i.value === "string").map((i) => i.value as string)
+}
+
+/** Ícone de categoria do chip (T58), em texto simples para o webview desenhar. */
+export function chipCategoryIcon(kind: ContextChip["kind"]): string {
+  switch (kind) {
+    case "folder":
+      return "🗂"
+    case "symbol":
+      return "ƒ"
+    case "terminal":
+      return ">_"
+    case "problems":
+      return "⚠"
+    case "url":
+      return "🔗"
+    case "image":
+      return "🖼"
+    case "selection":
+      return "✂"
+    default:
+      return "📄"
+  }
 }
 
 /**

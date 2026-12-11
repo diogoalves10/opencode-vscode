@@ -14,6 +14,7 @@ import type {
   SessionSummary,
   SlashCommandOption,
   UiMcpServer,
+  UiMentionItem,
   UiPart,
   UiSkillsList,
   UiTodo,
@@ -33,10 +34,28 @@ export interface ProviderCatalog {
   contextLimits: Record<string, number>
 }
 
-/** Parts aceites no prompt (subconjunto de TextPartInput / FilePartInput do SDK v1). */
+/**
+ * Parts aceites no prompt (subconjunto de TextPartInput / FilePartInput do
+ * SDK v1). A forma `file` alarga com `source` opcional (T58): o anexo de
+ * símbolo leva o `SymbolSource` do SDK v1 (`{text, type: "symbol", path,
+ * range, name, kind}`), projectando apenas essas chaves do `FilePartInput`.
+ */
 export type PromptPart =
   | { type: "text"; text: string }
-  | { type: "file"; mime: string; filename: string; url: string }
+  | {
+      type: "file"
+      mime: string
+      filename: string
+      url: string
+      source?: {
+        text: { value: string; start: number; end: number }
+        type: "symbol"
+        path: string
+        range: { start: { line: number; character: number }; end: { line: number; character: number } }
+        name: string
+        kind: number
+      }
+    }
 
 export interface PromptArgs {
   parts: PromptPart[]
@@ -228,6 +247,21 @@ export interface IOpencodeBridge extends vscode.Disposable {
   providerCatalog(): Promise<ProviderCatalog>
   /** Ficheiros do projeto que correspondem à query (`find.files` do SDK v1), no máximo 20 caminhos relativos. */
   findFiles(query: string): Promise<string[]>
+  /**
+   * Ficheiros e pastas do projeto que correspondem à query (T58):
+   * `find.files` do SDK v1 com `dirs: "true"` (`GET /find/file`), já
+   * convertidos para itens do menu `@` (ficheiros + pastas). Opcional na
+   * interface para os fakes de teste antigos continuarem válidos; o
+   * cliente real implementa-o sempre.
+   */
+  findFilesAndFolders?(query: string): Promise<UiMentionItem[]>
+  /**
+   * Símbolos do workspace que correspondem à query (T58): `find.symbols`
+   * do SDK v1 (`GET /find/symbol`), já convertidos para itens do menu `@`
+   * (nome, tipo em pt-PT, container quando conhecido e ficheiro). Opcional
+   * para os fakes antigos; o cliente real implementa-o sempre.
+   */
+  findSymbols?(query: string): Promise<UiMentionItem[]>
   /** `/compact`: resume a sessão com o modelo dado (`session.summarize`). */
   summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void>
   /** `/undo`: reverte a partir da mensagem dada (`session.revert`); repõe ficheiros do projeto inteiro. */

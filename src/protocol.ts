@@ -39,14 +39,43 @@ export interface ModelOption {
   images?: boolean
 }
 
-/** Peça de contexto anexada à próxima mensagem (seleção, ficheiro ou imagem). */
+/**
+ * Peça de contexto anexada à próxima mensagem (seleção, ficheiro, imagem ou
+ * menção mais rica do T58: pasta, símbolo, terminal, problemas ou URL).
+ * `kind` mantém as strings históricas e ganha as novas categorias.
+ */
 export interface ContextChip {
   id: string
   /** Texto curto mostrado no chip, ex.: "src/a.ts#L10-20". */
   label: string
-  kind: "selection" | "file" | "image"
+  kind: "selection" | "file" | "image" | "folder" | "symbol" | "terminal" | "problems" | "url"
   /** Só nas imagens (T51): `data:` URL da miniatura. */
   thumb?: string
+}
+
+/**
+ * Item do menu `@` (T58): uma categoria mais rica, já resolvida pela
+ * extensão. `file`/`folder` são caminhos relativos do workspace (a pasta é
+ * a categoria `folder`, escolhida com o anexo de pasta); `symbol` traz o
+ * nome, o tipo e a linha do servidor, com o caminho no `path`; `terminal`
+ * e `problems` são anexos imediatos sem consulta (escolher anexa já);
+ * `problemsAll` é a variante `@problemas:todos`. O webview mostra `label`
+ * e `detail`, guarda `value` para escolher e nunca monta caminhos.
+ */
+export interface UiMentionItem {
+  kind: "file" | "folder" | "symbol" | "terminal" | "problems" | "problemsAll"
+  /** Texto principal mostrado na linha. */
+  label: string
+  /** Segunda linha/subtítulo (ex.: container e ficheiro do símbolo); ausente sem detalhe. */
+  detail?: string
+  /** Valor opaco para a escolha: caminho do ficheiro/pasta/símbolo; ausente nos imediatos. */
+  value?: string
+  /** Só nos símbolos: nome do símbolo (a escolha revalida contra `find.symbols`). */
+  symbol?: string
+  /** Só nos símbolos: linha 1-based do servidor (0-based no `range`, +1 aqui). */
+  line?: number
+  /** Só nos símbolos: tipo em pt-PT ("Função", "Classe"…), quando conhecido. */
+  symbolKind?: string
 }
 
 /**
@@ -586,10 +615,35 @@ export type FromWebview =
    * Com a query vazia (logo após o `@`), a extensão lista ficheiros do workspace com `vscode.workspace.findFiles`
    * (até 50, com exclusão explícita das pastas pesadas e das chaves de `search.exclude` a `true`, ordenados por
    * profundidade e depois alfabeticamente) em vez de chamar o servidor (T33).
+   * T58: a mesma mensagem resolve as categorias novas (`parseMentionQuery` em
+   * `core/mentions.ts`): `terminal`/`problemas` imediatos, `url:<https URL>`
+   * fechado com Espaço/Enter (sem consulta), e texto normal passa a pesquisar
+   * ficheiros, pastas (`find.files` com `dirs: "true"`) e símbolos
+   * (`find.symbols`); a resposta carrega `items` e mantém `files` por
+   * compatibilidade com as vistas antigas.
    */
   | { type: "mentionQuery"; query: string }
   /** Ficheiro escolhido no menu `@`: vira chip de ficheiro (`fileToPart` na extensão, que valida o caminho). */
   | { type: "addFileChip"; path: string }
+  /**
+   * Item escolhido no menu `@` (T58), já resolvido: `file` anexa como
+   * `addFileChip`; `folder` anexa a lista de ficheiros da pasta (capped,
+   * com aviso em pt-PT quando cortada); `symbol` revalida o símbolo contra
+   * `find.symbols` e anexa o ficheiro com a linha; `terminal`/`problems`/
+   * `problemsAll` fotografam o estado actual na extensão. O webview só
+   * manda o item que a extensão lhe deu (value/symbol/line), nunca monta
+   * textos de prompt.
+   */
+  | {
+      type: "addMentionChip"
+      item: Pick<UiMentionItem, "kind" | "label" | "value" | "symbol" | "line" | "symbolKind">
+    }
+  /**
+   * URL escolhida no menu `@` (T58, `@url:<https URL>` fechado): a extensão
+   * valida com `safeExternalUrl` e anexa um chip de texto com instrução para
+   * o agente ir buscar o URL — nunca o busca ela própria.
+   */
+  | { type: "addUrlChip"; url: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
   /**
    * Resposta a uma pergunta do agente: `answers` tem uma lista de rótulos
@@ -976,8 +1030,12 @@ export type ToWebview =
   /**
    * Sugestões do menu `@` para a query pedida (caminhos relativos; o servidor dá no máximo 20 e a lista do
    * workspace para a query vazia até 50, dos quais o webview mostra os primeiros 20); o webview ignora respostas obsoletas.
+   * T58: `items` traz as categorias (ficheiros, pastas, símbolos e os
+   * anexos imediatos) e `files` fica como projecção dos caminhos de
+   * ficheiro dos `items` para vistas antigas. Sem `items` (vista antiga a
+   * falar com extensão antiga), o webview trata `files` como ficheiros.
    */
-  | { type: "mentionResults"; query: string; files: string[] }
+  | { type: "mentionResults"; query: string; files: string[]; items?: UiMentionItem[] }
   /**
    * Fotografia do grafo do projeto (T45): substitui a anterior, como os
    * `todos`/`contextUsage`. Vai no `init`/ressincronização e depois de

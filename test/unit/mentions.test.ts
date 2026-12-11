@@ -2,14 +2,32 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   buildWorkspaceMentionExcludeGlob,
+  chipCategoryIcon,
   EMPTY_MENTION_EXCLUDE_DIRS,
   EMPTY_MENTION_MAX_FILES,
+  FOLDER_MAX_BYTES,
+  FOLDER_MAX_FILES,
+  folderAttachmentText,
+  folderCapWarning,
+  immediateMentionItems,
   isEmptyMentionQuery,
+  MENTION_CATEGORY_LIMIT,
   MENTION_DEBOUNCE_MS,
   MENTION_MAX_RESULTS,
   mentionAtCursor,
+  mentionItemsToFiles,
+  mergeMentionItems,
+  parseMentionQuery,
+  PROBLEMS_MAX,
+  problemsAttachmentText,
   removeMentionFragment,
+  symbolKindLabel,
+  TERMINAL_MAX_LINES,
+  terminalAttachmentText,
+  toFileFolderMentionItems,
   toMentionResults,
+  toSymbolMentionItems,
+  urlAttachmentText,
   workspaceMentionResults,
 } from "../../src/core/mentions.ts"
 
@@ -211,4 +229,147 @@ test("workspaceMentionResults: ordena por profundidade e depois alfabeticamente,
     "root.ts",
     "src/a.ts",
   ])
+})
+
+// ---------- richer mentions (T58) ----------
+
+test("parseMentionQuery: immediates, problems scopes and url", () => {
+  assert.deepEqual(parseMentionQuery("terminal"), { kind: "terminal" })
+  assert.deepEqual(parseMentionQuery(" Terminal "), { kind: "terminal" })
+  assert.deepEqual(parseMentionQuery("problemas"), { kind: "problems", scope: "active" })
+  assert.deepEqual(parseMentionQuery("problemas:todos"), { kind: "problems", scope: "workspace" })
+  assert.deepEqual(parseMentionQuery("url:https://example.com/a"), { kind: "url", url: "https://example.com/a" })
+  assert.deepEqual(parseMentionQuery("url:http://example.com"), { kind: "url", url: "http://example.com/" })
+  // Invalid URL falls back to search (never fetched).
+  assert.equal(parseMentionQuery("url:ftp://example.com").kind, "search")
+  assert.deepEqual(parseMentionQuery("src/chat"), { kind: "search", query: "src/chat" })
+  assert.deepEqual(parseMentionQuery(undefined), { kind: "search", query: "" })
+})
+
+test("immediateMentionItems: empty shows all three, filter narrows", () => {
+  const all = immediateMentionItems("")
+  assert.deepEqual(
+    all.map((i) => i.kind),
+    ["terminal", "problems", "problemsAll"],
+  )
+  assert.deepEqual(
+    immediateMentionItems("term").map((i) => i.kind),
+    ["terminal"],
+  )
+  assert.deepEqual(
+    immediateMentionItems("prob").map((i) => i.kind),
+    ["problems", "problemsAll"],
+  )
+  assert.deepEqual(immediateMentionItems("xyz"), [])
+})
+
+test("folder caps: 50 files and 200 KB with pt-PT warning", () => {
+  assert.equal(FOLDER_MAX_FILES, 50)
+  assert.equal(FOLDER_MAX_BYTES, 200 * 1024)
+  assert.equal(folderCapWarning(3, 3, 100, 100), undefined)
+  const byFiles = folderCapWarning(50, 80, 100, 100)
+  assert.ok(byFiles && byFiles.includes("50 de 80"))
+  const byBytes = folderCapWarning(2, 2, 100, 300 * 1024)
+  assert.ok(byBytes && byBytes.includes("200 KB"))
+  const text = folderAttachmentText("src", ["src/a.ts", "src/b.ts"], byFiles)
+  assert.ok(text.includes("@src"))
+  assert.ok(text.includes("src/a.ts"))
+  assert.ok(text.includes("Aviso:"))
+})
+
+test("terminalAttachmentText keeps the last 200 lines", () => {
+  assert.equal(TERMINAL_MAX_LINES, 200)
+  const lines = Array.from({ length: 250 }, (_, i) => `linha ${i}`)
+  const text = terminalAttachmentText(lines)
+  assert.ok(text.includes("últimas 200 linhas"))
+  assert.ok(text.includes("linha 50"))
+  assert.ok(!text.includes("linha 49\n"))
+})
+
+test("problemsAttachmentText caps at 100 and formats lines", () => {
+  assert.equal(PROBLEMS_MAX, 100)
+  const diags = Array.from({ length: 120 }, (_, i) => ({
+    fileLabel: "src/a.ts",
+    line: i + 1,
+    severity: "Erro",
+    message: `falha ${i}`,
+  }))
+  const { text, kept, total, capped } = problemsAttachmentText(diags)
+  assert.equal(kept, 100)
+  assert.equal(total, 120)
+  assert.equal(capped, true)
+  assert.ok(text.startsWith("src/a.ts:1 Erro falha 0"))
+  assert.ok(text.includes("(+20 mais"))
+  const one = problemsAttachmentText([
+    { fileLabel: "src/b.ts", line: 3, severity: "Aviso", message: "x", source: "ts", code: 2304 },
+  ])
+  assert.ok(one.text.includes("(ts)"))
+  assert.ok(one.text.includes("[2304]"))
+  assert.equal(one.capped, false)
+})
+
+test("urlAttachmentText instructs the agent to fetch, without fetching", () => {
+  const text = urlAttachmentText("https://example.com/doc")
+  assert.ok(text.includes("https://example.com/doc"))
+  assert.ok(text.toLowerCase().includes("fetch"))
+})
+
+test("symbolKindLabel maps LSP kinds to pt-PT", () => {
+  assert.equal(symbolKindLabel(5), "Classe")
+  assert.equal(symbolKindLabel(12), "Função")
+  assert.equal(symbolKindLabel(999), "Símbolo")
+  assert.equal(symbolKindLabel("12"), "Símbolo")
+})
+
+test("toSymbolMentionItems converts find.symbols output", () => {
+  assert.equal(MENTION_CATEGORY_LIMIT, 10)
+  const out = toSymbolMentionItems([
+    {
+      name: "send",
+      kind: 12,
+      location: { uri: "file:///p/src/chatView.ts", range: { start: { line: 9 }, end: { line: 9, character: 3 } } },
+    },
+    {
+      name: "send",
+      kind: 12,
+      location: { uri: "file:///p/src/chatView.ts", range: { start: { line: 9 }, end: { line: 9, character: 3 } } },
+    },
+    { name: "", kind: 12, location: { uri: "file:///p/a.ts", range: { start: { line: 0 }, end: { line: 0, character: 1 } } } },
+    "lixo",
+    {
+      name: "Widget",
+      kind: 5,
+      container: "ui",
+      location: { uri: "file:///p/src/ui.ts", range: { start: { line: 4 }, end: { line: 4, character: 6 } } },
+    },
+  ])
+  assert.equal(out.length, 2)
+  assert.equal(out[0].kind, "symbol")
+  assert.equal(out[0].symbol, "send")
+  assert.equal(out[0].line, 10)
+  assert.equal(out[0].symbolKind, "Função")
+  assert.ok(out[0].detail?.includes("src/chatView.ts"))
+  assert.ok(out[1].detail?.includes("Classe"))
+  assert.ok(out[1].detail?.includes("ui"))
+  assert.deepEqual(toSymbolMentionItems(undefined), [])
+})
+
+test("toFileFolderMentionItems splits files and folders, merge dedupes", () => {
+  const items = toFileFolderMentionItems(["src/a.ts", "src", "docs/", "README.md", "../fora.ts"])
+  assert.deepEqual(
+    items.map((i) => i.kind),
+    ["file", "folder", "folder", "file"],
+  )
+  const merged = mergeMentionItems(items, items, [])
+  assert.equal(merged.length, 4)
+  assert.deepEqual(mentionItemsToFiles(items), ["src/a.ts", "README.md"])
+})
+
+test("chipCategoryIcon covers the new kinds", () => {
+  assert.equal(chipCategoryIcon("folder"), "🗂")
+  assert.equal(chipCategoryIcon("symbol"), "ƒ")
+  assert.equal(chipCategoryIcon("terminal"), ">_")
+  assert.equal(chipCategoryIcon("problems"), "⚠")
+  assert.equal(chipCategoryIcon("url"), "🔗")
+  assert.equal(chipCategoryIcon("file"), "📄")
 })

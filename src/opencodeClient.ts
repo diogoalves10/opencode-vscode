@@ -19,7 +19,7 @@ import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMcpServers } from "./core/mcp"
 import type { McpServerConfig } from "./core/mcp"
-import { toMentionResults } from "./core/mentions"
+import { toFileFolderMentionItems, toMentionResults, toSymbolMentionItems } from "./core/mentions"
 import { toQuestionRequest, toQuestionResolved } from "./core/questions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
@@ -318,6 +318,20 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.find.files({ query: { ...this.query, query, dirs: "false" } })
     if (res.error || !res.data) throw new Error(`Não foi possível procurar ficheiros: ${errText(res.error)}`)
     return toMentionResults(res.data)
+  }
+
+  async findFilesAndFolders(query: string) {
+    // T58: o mesmo `find.files` com `dirs: "true"` para incluir pastas.
+    const res = await this.client.find.files({ query: { ...this.query, query, dirs: "true" } })
+    if (res.error || !res.data) throw new Error(`Não foi possível procurar ficheiros: ${errText(res.error)}`)
+    return toFileFolderMentionItems(res.data)
+  }
+
+  async findSymbols(query: string) {
+    // T58: `find.symbols` do SDK v1 (GET /find/symbol): símbolos do workspace.
+    const res = await this.client.find.symbols({ query: { ...this.query, query } })
+    if (res.error || !res.data) throw new Error(`Não foi possível procurar símbolos: ${errText(res.error)}`)
+    return toSymbolMentionItems(res.data)
   }
 
   async summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void> {

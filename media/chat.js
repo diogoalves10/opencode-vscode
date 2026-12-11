@@ -46,6 +46,7 @@
     slashIndex: 0,
     slashDismissedFor: null,
     mentionResults: [],
+    mentionItems: [],
     mentionResultsQuery: null,
     mentionIndex: 0,
     mentionTimer: 0,
@@ -250,6 +251,47 @@
     let after = text.slice(fragment.end)
     if (after.startsWith(" ") && (before.endsWith(" ") || before === "")) after = after.slice(1)
     return before + after
+  }
+  // Menções ricas (T58; duplica src/core/mentions.ts): classificação da
+  // query e ícones de categoria — a extensão é a autoridade (resolve,
+  // valida e anexa); aqui só se mostra e se escolhe. `@url:<https URL>`
+  // fecha com Espaço/Enter e anexa por `addUrlChip`, sem consulta.
+  function foldMentionQueryJs(q) {
+    return String(q || "")
+      .trim()
+      .normalize("NFD")
+      .replace(/[̀-ͯ]/g, "")
+      .toLowerCase()
+  }
+  function parseMentionQueryJs(raw) {
+    const text = typeof raw === "string" ? raw : ""
+    const folded = foldMentionQueryJs(text)
+    if (folded === "terminal") return { kind: "terminal" }
+    if (folded === "problemas") return { kind: "problems", scope: "active" }
+    if (folded === "problemas:todos") return { kind: "problems", scope: "workspace" }
+    if (folded.startsWith("url:")) {
+      const url = text.slice(text.indexOf(":") + 1).trim()
+      if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) return { kind: "url", url }
+    }
+    return { kind: "search" }
+  }
+  function mentionKindIconJs(kind) {
+    if (kind === "folder") return "🗂"
+    if (kind === "symbol") return "ƒ"
+    if (kind === "terminal") return ">_"
+    if (kind === "problems" || kind === "problemsAll") return "⚠"
+    if (kind === "url") return "🔗"
+    return "📄"
+  }
+  function chipIconJs(kind) {
+    if (kind === "folder") return "🗂"
+    if (kind === "symbol") return "ƒ"
+    if (kind === "terminal") return ">_"
+    if (kind === "problems") return "⚠"
+    if (kind === "url") return "🔗"
+    if (kind === "image") return "🖼"
+    if (kind === "selection") return "✂"
+    return "📄"
   }
 
   // ---------- modos de permissão (duplica src/core/permissions.ts: JS puro sem imports) ----------
@@ -2551,6 +2593,7 @@
     clearMentionTimer()
     S.mentionPendingQuery = null
     S.mentionResults = []
+    S.mentionItems = []
     S.mentionResultsQuery = null
     S.mentionIndex = 0
     S.mentionDismissedFor = null
@@ -2570,6 +2613,7 @@
         // O @ desapareceu (apagado ou cursor fora dele): o próximo @ é novo.
         S.mentionDismissedFor = null
         S.mentionResults = []
+        S.mentionItems = []
         S.mentionResultsQuery = null
         S.mentionIndex = 0
       }
@@ -2593,8 +2637,14 @@
     }, MENTION_DEBOUNCE_MS)
     hideMentionMenu()
   }
+  // T58: itens ricos do menu (ficheiros, pastas, símbolos, imediatos) ou,
+  // sem `items` (extensão antiga), os caminhos de `files` como ficheiros.
+  function mentionRichItems() {
+    if (Array.isArray(S.mentionItems) && S.mentionItems.length) return S.mentionItems.slice(0, MENTION_MAX_RESULTS)
+    return (S.mentionResults || []).map((p) => ({ kind: "file", label: p, value: p }))
+  }
   function mentionItems() {
-    return S.mentionResults.slice(0, MENTION_MAX_RESULTS)
+    return mentionRichItems()
   }
   function renderMentionMenu() {
     const fragment = currentMention()
@@ -2608,28 +2658,70 @@
     if (S.mentionIndex < 0) S.mentionIndex = 0
     mentionMenu.textContent = ""
     if (!items.length) {
-      mentionMenu.append(h("div", "mention-empty", "Sem ficheiros correspondentes"))
+      mentionMenu.append(h("div", "mention-empty", "Sem correspondências"))
       mentionMenu.classList.remove("hidden")
       return
     }
-    items.forEach((path, i) => {
+    items.forEach((entry, i) => {
       const item = h("button", "mention-item" + (i === S.mentionIndex ? " active" : ""))
       item.type = "button"
       item.setAttribute("role", "option")
       item.setAttribute("aria-selected", String(i === S.mentionIndex))
-      item.dataset.filePath = path
-      item.append(h("span", "mention-path", path))
+      item.dataset.mentionIndex = String(i)
+      item.dataset.filePath = typeof entry.value === "string" ? entry.value : ""
+      const icon = h("span", "mention-icon", mentionKindIconJs(entry.kind || "file"))
+      icon.setAttribute("aria-hidden", "true")
+      item.append(icon)
+      const main = h("span", "mention-main")
+      main.append(h("span", "mention-path", entry.label || entry.value || ""))
+      if (entry.detail) main.append(h("span", "mention-detail", entry.detail))
+      item.append(main)
       mentionMenu.append(item)
     })
     mentionMenu.classList.remove("hidden")
   }
-  function chooseMention(path) {
+  function chooseMention(indexOrPath) {
     const fragment = currentMention()
     if (!fragment) return false
+    // @url:<https URL> fechado com Espaço/Enter anexa sem consulta.
+    const parsed = parseMentionQueryJs(fragment.query)
+    if (parsed.kind === "url") {
+      post({ type: "addUrlChip", url: parsed.url })
+      input.value = removeMentionFragment(input.value, fragment)
+      resetMention()
+      input.focus()
+      try {
+        input.setSelectionRange(fragment.start, fragment.start)
+      } catch (e) {}
+      autosize()
+      updateSend()
+      renderSlashMenu()
+      return true
+    }
     const items = mentionItems()
-    const file = path || items[Math.min(S.mentionIndex, items.length - 1)]
-    if (!file) return false
-    post({ type: "addFileChip", path: file })
+    let entry
+    if (typeof indexOrPath === "number") entry = items[indexOrPath]
+    else if (typeof indexOrPath === "string" && indexOrPath !== "") {
+      entry = items.find((it) => it.value === indexOrPath) || items[Math.min(S.mentionIndex, items.length - 1)]
+    } else entry = items[Math.min(S.mentionIndex, items.length - 1)]
+    if (!entry) return false
+    if (entry.kind === "file" && typeof entry.value === "string" && /^https?:\/\//i.test(entry.value)) {
+      post({ type: "addUrlChip", url: entry.value })
+    } else if (entry.kind === "file") {
+      post({ type: "addFileChip", path: entry.value || entry.label || "" })
+    } else {
+      post({
+        type: "addMentionChip",
+        item: {
+          kind: entry.kind,
+          label: entry.label,
+          value: entry.value,
+          symbol: entry.symbol,
+          line: entry.line,
+          symbolKind: entry.symbolKind,
+        },
+      })
+    }
     input.value = removeMentionFragment(input.value, fragment)
     resetMention()
     input.focus()
@@ -2648,7 +2740,8 @@
     const item = e.target.closest ? e.target.closest(".mention-item") : null
     if (!item) return
     e.preventDefault()
-    chooseMention(item.dataset.filePath || "")
+    const idx = Number(item.dataset.mentionIndex)
+    chooseMention(Number.isFinite(idx) ? idx : item.dataset.filePath || "")
   })
   function autosize() {
     input.style.height = "auto"
@@ -2725,10 +2818,30 @@
         renderMentionMenu()
         return
       }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault()
-        chooseMention()
-        return
+      if (e.key === "Enter" || e.key === "Tab" || e.key === " ") {
+        // T58: Espaço fecha `@url:<https URL>` (e escolhe o item activo).
+        const frag = currentMention()
+        const parsedUrl = frag ? parseMentionQueryJs(frag.query) : { kind: "search" }
+        if (e.key === " " && parsedUrl.kind !== "url") {
+          // Espaço normal segue para o texto; só fecha o URL.
+        } else {
+          e.preventDefault()
+          chooseMention()
+          return
+        }
+      }
+    }
+    // T58: `@url:` fechado com Espaço/Enter mesmo sem menu aberto (a query
+    // pode estar a ser escrita sem resposta ainda).
+    if ((e.key === " " || e.key === "Enter") && !e.shiftKey) {
+      const frag = currentMention()
+      if (frag) {
+        const parsedUrl = parseMentionQueryJs(frag.query)
+        if (parsedUrl.kind === "url") {
+          e.preventDefault()
+          chooseMention()
+          return
+        }
       }
     }
     const menuVisible = !slashMenu.classList.contains("hidden")
@@ -3220,6 +3333,11 @@
         img.alt = c.label
         p.title = c.label
         p.append(img)
+      } else {
+        // T58: ícone de categoria (pasta/símbolo/terminal/problemas/URL).
+        const icon = h("span", "chip-icon", chipIconJs(c.kind))
+        icon.setAttribute("aria-hidden", "true")
+        p.append(icon)
       }
       p.append(h("span", "chip-label", c.label))
       if (target === chipsRow) {
@@ -5487,6 +5605,20 @@
           0,
           MENTION_MAX_RESULTS,
         )
+        // T58: itens ricos quando a extensão os manda; senão `files` são ficheiros.
+        S.mentionItems = Array.isArray(m.items)
+          ? m.items
+              .filter((it) => it && typeof it === "object" && typeof it.kind === "string" && typeof it.label === "string")
+              .map((it) => ({
+                kind: it.kind,
+                label: it.label,
+                detail: typeof it.detail === "string" ? it.detail : undefined,
+                value: typeof it.value === "string" ? it.value : undefined,
+                symbol: typeof it.symbol === "string" ? it.symbol : undefined,
+                line: typeof it.line === "number" ? it.line : undefined,
+                symbolKind: typeof it.symbolKind === "string" ? it.symbolKind : undefined,
+              }))
+          : []
         S.mentionResultsQuery = query
         S.mentionPendingQuery = null
         S.mentionIndex = 0

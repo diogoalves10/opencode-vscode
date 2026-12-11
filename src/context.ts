@@ -7,6 +7,8 @@ import type { ContextChip } from "./protocol"
 export interface ChipWithPart {
   chip: ContextChip
   part: PromptPart
+  /** Parts extra do mesmo chip (T58: símbolo leva texto companheiro). */
+  extraParts?: PromptPart[]
 }
 
 const MAX_SELECTION_CHARS = 20 * 1024
@@ -82,5 +84,56 @@ export function fileToPart(uri: vscode.Uri): ChipWithPart {
   return {
     chip: { id: randomUUID(), label: filename, kind: "file" },
     part: { type: "file", mime: imageMimeOfPath(filename) ?? "text/plain", filename, url: uri.toString() },
+  }
+}
+
+/**
+ * Chip+parts de um símbolo do menu `@` (T58): o ficheiro como ficheiro
+ * (com a linha no rótulo) e o `SymbolSource` do SDK v1 na part, mais um
+ * part de texto com a referência `@ficheiro#L<linha>` para o histórico.
+ * Quem resolveu o símbolo contra o servidor é a extensão; aqui só se
+ * monta a forma pronta a enviar.
+ */
+export function symbolToParts(input: {
+  uri: vscode.Uri
+  name: string
+  line: number
+  kindLabel?: string
+  range?: { start: { line: number; character: number }; end: { line: number; character: number } }
+  kind?: number
+}): { chip: ContextChip; parts: PromptPart[] } {
+  const filename = relativePath(input.uri)
+  const line = Math.max(1, Math.floor(input.line) || 1)
+  const label = `${filename}#L${line}`
+  const kindLabel = input.kindLabel && input.kindLabel !== "" ? input.kindLabel : "Símbolo"
+  const range = input.range ?? { start: { line: line - 1, character: 0 }, end: { line: line - 1, character: 0 } }
+  const value = input.name
+  return {
+    chip: { id: randomUUID(), label: `${label} · ${value}`, kind: "symbol" },
+    parts: [
+      {
+        type: "file",
+        mime: imageMimeOfPath(filename) ?? "text/plain",
+        filename,
+        url: input.uri.toString(),
+        source: {
+          text: { value: `@${label}`, start: 0, end: 0 },
+          type: "symbol",
+          path: filename,
+          range,
+          name: value,
+          kind: typeof input.kind === "number" ? input.kind : 0,
+        },
+      },
+      { type: "text", text: `@${label}\nSímbolo ${kindLabel}: ${value} em ${filename}:${line}` },
+    ],
+  }
+}
+
+/** Chip+part de texto simples (T58: terminal, problemas, URL, manifesto de pasta). */
+export function textToPart(label: string, text: string, kind: ContextChip["kind"]): ChipWithPart {
+  return {
+    chip: { id: randomUUID(), label, kind },
+    part: { type: "text", text },
   }
 }

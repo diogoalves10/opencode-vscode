@@ -455,7 +455,16 @@ pre.err { color: var(--vscode-errorForeground); }
   font-family: var(--vscode-editor-font-family, monospace);
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.mention-icon { flex: none; width: 1.4em; text-align: center; color: var(--vscode-descriptionForeground); }
+.mention-item.active .mention-icon { color: inherit; opacity: 0.85; }
+.mention-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.mention-detail {
+  color: var(--vscode-descriptionForeground); font-size: 0.9em;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mention-item.active .mention-detail { color: inherit; opacity: 0.85; }
 .mention-empty { color: var(--vscode-descriptionForeground); padding: 3px 6px; }
+.chip-icon { flex: none; font-size: 0.9em; }
 
 /* lista de tarefas (acima do input) */
 .todos {

@@ -21,7 +21,15 @@ import type {
   PromptPart,
   ProviderCatalog,
 } from "./bridgeTypes"
-import { fileToPart, implicitCandidateForEditor, selectionToPart, type ChipWithPart } from "./context"
+import {
+  fileToPart,
+  implicitCandidateForEditor,
+  relativePath,
+  selectionToPart,
+  symbolToParts,
+  textToPart,
+  type ChipWithPart,
+} from "./context"
 import { realPathResolver } from "./fsPaths"
 import { imagesOfParts, toImageAttachment } from "./core/attachments"
 import {
@@ -113,9 +121,25 @@ import {
 import {
   buildWorkspaceMentionExcludeGlob,
   EMPTY_MENTION_MAX_FILES,
+  FOLDER_MAX_BYTES,
+  folderAttachmentText,
+  folderCapWarning,
+  immediateMentionItems,
   isEmptyMentionQuery,
+  mentionItemsToFiles,
+  mergeMentionItems,
+  parseMentionQuery,
+  problemsAttachmentText,
+  symbolKindLabel,
+  TERMINAL_MAX_LINES,
+  terminalAttachmentText,
+  toFileFolderMentionItems,
+  toSymbolMentionItems,
+  urlAttachmentText,
   workspaceMentionResults,
+  type ProblemDiag,
 } from "./core/mentions"
+import { normalizeDiagnostics, type DiagnosticLike } from "./core/codeActions"
 import { hasDirtyDocument, isFileNotFoundError, isInsideFolders, parseFileRef } from "./core/paths"
 import {
   autoReply,
@@ -272,6 +296,12 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+/** Remove sequências ANSI de uma linha de saída do terminal (T58). */
+function stripAnsi(line: string): string {
+  // eslint-disable-next-line no-control-regex
+  return line.replace(/\x1b\[[0-9;:]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, "")
+}
+
 /**
  * É o erro `session.error` de um abort (T55): o servidor 1.19.6 emite
  * `MessageAbortedError` ("Aborted") quando uma volta é parada, seguido de um
@@ -374,6 +404,10 @@ export class ConversationController implements vscode.Disposable {
   private disposed = false
   private queue: ToWebview[] = []
   private chips = new Map<string, ChipWithPart>()
+  /** Saída recente dos terminais (T58): vive na runtime (uma subscrição só). */
+  private get terminalLines(): Map<vscode.Terminal, string[]> {
+    return this.runtime.terminalLines
+  }
   /**
    * Chips de contexto de cada bolha do utilizador desta vista (T54):
    * fotografia `{messageID -> chips}` no envio ao vivo/normal, para o
@@ -2379,6 +2413,10 @@ export class ConversationController implements vscode.Disposable {
         return this.mentionQuery(msg.query)
       case "addFileChip":
         return this.addFileChip(msg.path)
+      case "addMentionChip":
+        return this.addMentionChip(msg.item)
+      case "addUrlChip":
+        return this.addUrlChip(msg.url)
       case "permissionReply":
         return this.permissionReply(msg.sessionID, msg.permissionID, msg.response)
       case "questionReply":
@@ -2772,6 +2810,26 @@ export class ConversationController implements vscode.Disposable {
    * erro visível por tecla.
    */
   private async mentionQuery(query: string): Promise<void> {
+    const parsed = parseMentionQuery(query)
+    // T58: imediatos e URL não consultam o servidor — a resposta sai já.
+    if (parsed.kind === "terminal" || parsed.kind === "problems") {
+      this.post({
+        type: "mentionResults",
+        query,
+        files: [],
+        items: immediateMentionItems(query),
+      })
+      return
+    }
+    if (parsed.kind === "url") {
+      this.post({
+        type: "mentionResults",
+        query,
+        files: [],
+        items: [{ kind: "file", label: parsed.url, value: parsed.url, detail: "URL" }],
+      })
+      return
+    }
     if (isEmptyMentionQuery(query)) {
       try {
         const folders = vscode.workspace.workspaceFolders ?? []
@@ -2784,25 +2842,37 @@ export class ConversationController implements vscode.Disposable {
           EMPTY_MENTION_MAX_FILES,
           process.platform,
         )
-        this.post({ type: "mentionResults", query, files })
+        const items = mergeMentionItems(
+          immediateMentionItems(query),
+          files.map((f) => ({ kind: "file" as const, label: f, value: f })),
+          [],
+        )
+        this.post({ type: "mentionResults", query, files: mentionItemsToFiles(items), items })
       } catch (err) {
         this.output.appendLine(`[chat] listar ficheiros do workspace falhou: ${errorMessage(err)}`)
-        this.post({ type: "mentionResults", query, files: [] })
+        this.post({ type: "mentionResults", query, files: [], items: immediateMentionItems(query) })
       }
       return
     }
     const bridge = this.bridge
     if (!bridge) {
-      this.post({ type: "mentionResults", query, files: [] })
+      this.post({ type: "mentionResults", query, files: [], items: immediateMentionItems(query) })
       return
     }
     try {
-      const files = await bridge.findFiles(query)
+      const [filesFolders, symbols] = await Promise.all([
+        bridge.findFilesAndFolders
+          ? bridge.findFilesAndFolders(query)
+          : bridge.findFiles(query).then((files) => toFileFolderMentionItems(files)),
+        bridge.findSymbols ? bridge.findSymbols(query) : Promise.resolve([]),
+      ])
       if (this.bridge !== bridge) return
-      this.post({ type: "mentionResults", query, files })
+      const items = mergeMentionItems(immediateMentionItems(query), filesFolders, symbols)
+      this.post({ type: "mentionResults", query, files: mentionItemsToFiles(items), items })
     } catch (err) {
       this.output.appendLine(`[chat] procurar ficheiros falhou: ${errorMessage(err)}`)
-      if (this.bridge === bridge) this.post({ type: "mentionResults", query, files: [] })
+      if (this.bridge === bridge)
+        this.post({ type: "mentionResults", query, files: [], items: immediateMentionItems(query) })
     }
   }
 
@@ -3071,6 +3141,341 @@ export class ConversationController implements vscode.Disposable {
     this.chips.set(item.chip.id, item)
     this.postChips()
     this.refreshImplicitContext()
+  }
+
+  /** Item escolhido no menu `@` (T58): despacha por categoria já resolvida. */
+  private async addMentionChip(item: {
+    kind: string
+    label?: string
+    value?: string
+    symbol?: string
+    line?: number
+    symbolKind?: string
+  }): Promise<void> {
+    if (!item || typeof item !== "object") return
+    switch (item.kind) {
+      case "file":
+        if (typeof item.value === "string" && item.value) await this.addFileChip(item.value)
+        return
+      case "folder":
+        if (typeof item.value === "string" && item.value) await this.addFolderChip(item.value)
+        return
+      case "symbol":
+        await this.addSymbolChip(item)
+        return
+      case "terminal":
+        await this.addTerminalChip()
+        return
+      case "problems":
+        await this.addProblemsChip(false)
+        return
+      case "problemsAll":
+        await this.addProblemsChip(true)
+        return
+      default:
+        this.post({ type: "error", message: "Menção desconhecida." })
+        return
+    }
+  }
+
+  /** URL escolhida (`@url:<https URL>`, T58): valida e anexa como texto; nunca busca. */
+  private addUrlChip(raw: string): void {
+    const url = safeExternalUrl(typeof raw === "string" ? raw : "")
+    if (!url) {
+      this.post({ type: "error", message: "URL inválido: usa um endereço https://… ou http://…" })
+      return
+    }
+    const already = [...this.chips.values()].some((c) => c.chip.kind === "url" && c.chip.label === url)
+    if (already) return
+    const item = textToPart(url, urlAttachmentText(url), "url")
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+  }
+
+  /**
+   * Pasta escolhida (T58): lista os ficheiros dentro, corta a 50 ficheiros
+   * e 200 KB totais (com aviso em pt-PT), e anexa cada um como file part
+   * mais o manifesto de texto. Reutiliza o glob de exclusão da query vazia.
+   */
+  private async addFolderChip(raw: string): Promise<void> {
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return
+    const p = parseFileRef(raw).path.replace(/\/+$/, "")
+    if (p === "") return
+    const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+      realPathResolver,
+    )
+    if (!inside) {
+      this.post({ type: "error", message: "Caminho fora do projeto." })
+      return
+    }
+    let stat: vscode.FileStat
+    try {
+      stat = await vscode.workspace.fs.stat(target)
+    } catch {
+      this.post({ type: "error", message: `Pasta não encontrada: ${p}` })
+      return
+    }
+    if ((stat.type & vscode.FileType.Directory) === 0) {
+      await this.addFileChip(p)
+      return
+    }
+    const dup = [...this.chips.values()].some((c) => c.chip.kind === "folder" && c.chip.label === p)
+    if (dup) return
+    const searchExclude = vscode.workspace.getConfiguration("search").get("exclude")
+    const exclude = buildWorkspaceMentionExcludeGlob(searchExclude)
+    const pattern = new vscode.RelativePattern(target, "**/*")
+    let uris: vscode.Uri[] = []
+    try {
+      uris = await vscode.workspace.findFiles(pattern, exclude, 500)
+    } catch (err) {
+      this.output.appendLine(`[chat] listar pasta falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: "Não foi possível ler a pasta." })
+      return
+    }
+    const rows: { rel: string; size: number; uri: vscode.Uri }[] = []
+    for (const uri of uris) {
+      if (uri.scheme !== "file") continue
+      let size = 0
+      try {
+        size = (await vscode.workspace.fs.stat(uri)).size ?? 0
+      } catch {
+        continue
+      }
+      rows.push({ rel: relativePath(uri), size, uri })
+    }
+    rows.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
+    const kept: { rel: string; size: number; uri: vscode.Uri }[] = []
+    let bytes = 0
+    for (const row of rows) {
+      if (kept.length >= 50) break
+      if (bytes + row.size > FOLDER_MAX_BYTES && kept.length > 0) break
+      kept.push(row)
+      bytes += row.size
+    }
+    const totalBytes = rows.reduce((n, r) => n + r.size, 0)
+    const warning = folderCapWarning(kept.length, rows.length, bytes, totalBytes)
+    const files = kept.map((k) => k.rel)
+    const text = folderAttachmentText(p, files, warning)
+    const manifest = textToPart(p, text, "folder")
+    this.chips.set(manifest.chip.id, manifest)
+    for (const row of kept) {
+      const item = fileToPart(row.uri)
+      this.chips.set(item.chip.id, item)
+    }
+    this.postChips()
+    if (warning) this.post({ type: "error", message: warning })
+  }
+
+  /** Símbolo escolhido (T58): revalida contra `find.symbols` e anexa ficheiro + texto. */
+  private async addSymbolChip(item: {
+    value?: string
+    symbol?: string
+    line?: number
+    symbolKind?: string
+  }): Promise<void> {
+    const name = typeof item.symbol === "string" ? item.symbol.trim() : ""
+    const filePath = typeof item.value === "string" ? item.value.trim() : ""
+    if (!name || !filePath) {
+      this.post({ type: "error", message: "Símbolo inválido." })
+      return
+    }
+    const folders = vscode.workspace.workspaceFolders
+    const folder = folders?.[0]
+    if (!folders || !folder) return
+    const bridge = this.bridge
+    let resolved: { uri: vscode.Uri; range?: { start: { line: number; character: number }; end: { line: number; character: number } }; kindLabel?: string; kind?: number } | undefined
+    if (bridge?.findSymbols) {
+      try {
+        const items = await bridge.findSymbols(name)
+        const hit = items.find(
+          (i) => i.symbol === name && (i.value === filePath || i.label === name),
+        )
+        if (hit) {
+          const target = path.isAbsolute(filePath)
+            ? vscode.Uri.file(filePath)
+            : vscode.Uri.joinPath(folder.uri, filePath)
+          resolved = {
+            uri: target,
+            kindLabel: hit.symbolKind,
+            kind: undefined,
+          }
+          const line = typeof item.line === "number" && item.line > 0 ? item.line : hit.line ?? 1
+          resolved.range = {
+            start: { line: Math.max(0, line - 1), character: 0 },
+            end: { line: Math.max(0, line - 1), character: 0 },
+          }
+        }
+      } catch (err) {
+        this.output.appendLine(`[chat] revalidar símbolo falhou: ${errorMessage(err)}`)
+      }
+    }
+    if (!resolved) {
+      const target = path.isAbsolute(filePath)
+        ? vscode.Uri.file(filePath)
+        : vscode.Uri.joinPath(folder.uri, filePath)
+      const inside = isInsideFolders(
+        target.fsPath,
+        folders.map((f) => f.uri.fsPath),
+        process.platform,
+        realPathResolver,
+      )
+      if (!inside) {
+        this.post({ type: "error", message: "Caminho fora do projeto." })
+        return
+      }
+      try {
+        await vscode.workspace.fs.stat(target)
+      } catch {
+        this.post({ type: "error", message: `Ficheiro não encontrado: ${filePath}` })
+        return
+      }
+      const line = typeof item.line === "number" && item.line > 0 ? item.line : 1
+      resolved = {
+        uri: target,
+        kindLabel: item.symbolKind ?? symbolKindLabel(0),
+        range: { start: { line: line - 1, character: 0 }, end: { line: line - 1, character: 0 } },
+      }
+    }
+    const line = typeof item.line === "number" && item.line > 0 ? item.line : resolved.range ? resolved.range.start.line + 1 : 1
+    const built = symbolToParts({
+      uri: resolved.uri,
+      name,
+      line,
+      kindLabel: resolved.kindLabel,
+      range: resolved.range,
+      kind: resolved.kind,
+    })
+    const already = [...this.chips.values()].some((c) => c.chip.label === built.chip.label)
+    if (already) return
+    const item2: ChipWithPart = {
+      chip: built.chip,
+      part: built.parts[0],
+      ...(built.parts[1] ? { extraParts: [built.parts[1]] } : {}),
+    }
+    this.chips.set(item2.chip.id, item2)
+    this.postChips()
+  }
+
+  /**
+   * `@terminal` (T58): últimas 200 linhas da saída recente do terminal
+   * activo (shell integration), ou a selecção do terminal quando existe.
+   * Sem nenhum dos dois, aviso em pt-PT e nada anexa.
+   */
+  private async addTerminalChip(): Promise<void> {
+    const active = vscode.window.activeTerminal ?? vscode.window.terminals[vscode.window.terminals.length - 1]
+    if (active) {
+      const lines = this.terminalLines.get(active) ?? []
+      if (lines.length) {
+        const text = terminalAttachmentText(lines)
+        const label = active.name && active.name !== "" ? `@terminal · ${active.name}` : "@terminal"
+        const item = textToPart(label, text, "terminal")
+        this.chips.set(item.chip.id, item)
+        this.postChips()
+        return
+      }
+    }
+    // Sem saída capturada: a selecção do terminal (quando o utilizador a fez).
+    const sel = (vscode.window as unknown as { activeTerminalSelection?: { value?: string } }).activeTerminalSelection
+    const selected = sel && typeof sel.value === "string" ? sel.value.trim() : ""
+    if (selected) {
+      const item = textToPart("@terminal", `Selecção do terminal:\n${selected}`, "terminal")
+      this.chips.set(item.chip.id, item)
+      this.postChips()
+      return
+    }
+    this.post({
+      type: "error",
+      message:
+        "Sem saída recente do terminal para anexar. Corre um comando no terminal (com integração de shell activa) e tenta outra vez.",
+    })
+  }
+
+  /** `@problemas` / `@problemas:todos` (T58): diagnósticos do ficheiro activo ou do workspace. */
+  private async addProblemsChip(all: boolean): Promise<void> {
+    const diags = this.collectDiagnostics(all)
+    if (!diags.length) {
+      this.post({
+        type: "error",
+        message: all
+          ? "Não há problemas no workspace."
+          : "Não há problemas no ficheiro activo.",
+      })
+      return
+    }
+    const { text } = problemsAttachmentText(diags)
+    const label = all ? "@problemas:todos" : "@problemas"
+    const item = textToPart(label, text, "problems")
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+  }
+
+  private collectDiagnostics(all: boolean): ProblemDiag[] {
+    const severityLabel = (sev: vscode.DiagnosticSeverity | undefined): string => {
+      switch (sev) {
+        case vscode.DiagnosticSeverity.Error:
+          return "Erro"
+        case vscode.DiagnosticSeverity.Warning:
+          return "Aviso"
+        case vscode.DiagnosticSeverity.Information:
+          return "Informação"
+        case vscode.DiagnosticSeverity.Hint:
+          return "Dica"
+        default:
+          return "Aviso"
+      }
+    }
+    const toProblem = (uri: vscode.Uri, d: vscode.Diagnostic): ProblemDiag | undefined => {
+      const fileLabel = relativePath(uri)
+      const norm = normalizeDiagnostics([
+        {
+          message: d.message,
+          range: {
+            startLine: d.range.start.line,
+            startCharacter: d.range.start.character,
+            endLine: d.range.end.line,
+            endCharacter: d.range.end.character,
+          },
+          severity: severityLabel(d.severity),
+          source: d.source,
+          code: typeof d.code === "string" || typeof d.code === "number" ? d.code : undefined,
+        } satisfies DiagnosticLike,
+      ])[0]
+      if (!norm) return undefined
+      return {
+        fileLabel,
+        line: norm.range.startLine + 1,
+        severity: norm.severity ?? "Aviso",
+        message: norm.message,
+        ...(norm.source ? { source: norm.source } : {}),
+        ...(norm.code !== undefined ? { code: norm.code } : {}),
+      }
+    }
+    const out: ProblemDiag[] = []
+    if (all) {
+      for (const [uri, list] of vscode.languages.getDiagnostics()) {
+        if (uri.scheme !== "file") continue
+        for (const d of list) {
+          const p = toProblem(uri, d)
+          if (p) out.push(p)
+        }
+      }
+    } else {
+      const editor = vscode.window.activeTextEditor
+      if (!editor || editor.document.uri.scheme !== "file") return []
+      const list = vscode.languages.getDiagnostics(editor.document.uri)
+      for (const d of list) {
+        const p = toProblem(editor.document.uri, d)
+        if (p) out.push(p)
+      }
+    }
+    out.sort((a, b) => (a.fileLabel === b.fileLabel ? a.line - b.line : a.fileLabel < b.fileLabel ? -1 : 1))
+    return out
   }
 
   /** `"provider/modelo"` do input, com o provider configurado como reserva. */
@@ -4292,8 +4697,12 @@ export class ConversationController implements vscode.Disposable {
       const sid = this.sessionID
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
       const items = [...this.chips.values()]
-      // Só com imagens (T51) não vai part de texto vazia.
-      const parts: PromptPart[] = [...items.map((i) => i.part), ...(text ? [{ type: "text" as const, text }] : [])]
+      // Só com imagens (T51) não vai part de texto vazia. T58: as parts
+      // extra de um chip (símbolo) entram logo a seguir à sua part.
+      const parts: PromptPart[] = [
+        ...items.flatMap((i) => [i.part, ...(i.extraParts ?? [])]),
+        ...(text ? [{ type: "text" as const, text }] : []),
+      ]
       if (parts.length === 0) return
       // Esforço do modelo do envio, resolvido já (T41): se a mensagem ficar
       // em fila (T18), leva a variante captada aqui, não a do modelo activo
@@ -6566,6 +6975,14 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * bridge e o `traces`.
    */
   readonly graphBuilder: GraphBuilder
+  /**
+   * Saída recente por terminal (T58, `@terminal`): uma só subscrição por
+   * runtime (nunca por conversa — o aviso de listeners workspace duplicados).
+   * Só com shell integration activo é que há saída para ler; sem ela, o
+   * anexo cai para a selecção do terminal quando existe.
+   */
+  readonly terminalLines = new Map<vscode.Terminal, string[]>()
+  private readonly termStartSub: vscode.Disposable
   private readonly exitSub: vscode.Disposable
   private readonly terminalCloseSub: vscode.Disposable
   private disposed = false
@@ -6597,8 +7014,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         })
       }
     })
+    this.terminalLines = new Map()
+    this.termStartSub = vscode.window.onDidStartTerminalShellExecution((event) => {
+      void this.captureTerminalExecution(event.terminal, event.execution)
+    })
     this.terminalCloseSub = vscode.window.onDidCloseTerminal((terminal) => {
       if (terminal === this.codeTerminal) this.codeTerminal = undefined
+      this.terminalLines.delete(terminal)
     })
     // Decorações/CodeLens (T38) agregadas: o gestor pinta a união das
     // conversas e cada clique volta ao controlador dono do ficheiro.
@@ -6617,6 +7039,26 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       },
       vscode.Uri.joinPath(this.context.extensionUri, "media", "removed.svg"),
     )
+  }
+
+  /** Lê a saída de um comando do terminal (T58) e guarda as últimas linhas. */
+  private async captureTerminalExecution(
+    terminal: vscode.Terminal,
+    execution: vscode.TerminalShellExecution,
+  ): Promise<void> {
+    try {
+      let buf = ""
+      for await (const data of execution.read()) buf += data
+      const lines = buf.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")
+      // O último elemento vazio (newline final) não é uma linha de saída.
+      if (lines.length && lines[lines.length - 1] === "") lines.pop()
+      const clean = lines.map((l) => stripAnsi(l)).filter((l) => l !== "")
+      if (!clean.length) return
+      const prev = this.terminalLines.get(terminal) ?? []
+      this.terminalLines.set(terminal, [...prev, ...clean].slice(-TERMINAL_MAX_LINES))
+    } catch {
+      // Sem leitura possível: o anexo cai para a selecção do terminal.
+    }
   }
 
   /** Cria e regista um controlador (sidebar ou separador) nesta runtime. */
@@ -6930,6 +7372,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     for (const c of [...this.controllers.values()]) c.dispose()
     this.exitSub.dispose()
     this.editorChanges.dispose()
+    this.termStartSub.dispose()
     this.terminalCloseSub.dispose()
     this.beforeEmitter.dispose()
     this.bridge?.dispose()
