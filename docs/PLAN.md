@@ -318,6 +318,14 @@ This repo will be published on GitHub under MIT.
 - Do not commit. Report in `harness/runs/P02.md` grouped: fixed / must still be done by the history rewrite / fine.
 - **Accepted when:** gates pass; a case-insensitive grep for the owner's first name over tracked files outside `harness/` returns nothing.
 
+### P03 Public commit messages (read-only except one JSON file)
+- Input: `harness/runs/first-parent.txt` (`<short sha>|<subject>`, oldest first, the first-parent history of `main`).
+- Output: `harness/runs/P03-plan.json`: `{"commits": [["<short sha>", "<message or skip>"], ...]}` with **every** sha from the input, same order.
+- Each kept message: English Conventional Commits subject (`type(scope): imperative summary`, max 72 chars, no trailing period, no task ids like T12 in the subject). Use `git show --stat <sha>` to see what changed and pick the type: `feat`, `fix`, `test`, `docs`, `chore`, `refactor`, `build`. Scope from the area changed (`chat`, `permissions`, `sessions`, `composer`, `editor`, `scm`, `e2e`, `harness`, `release`...). Add a short body (wrapped at 72) only when the why is not obvious.
+- Mark as `"skip"` commits that only update progress files or fix a typo in the plan; their changes fold into the next kept commit. Plan commits that add a new phase or task may stay as `docs(plan): ...`. The **last** commit must be kept.
+- No personal data in messages (no user names, paths, private repo names, model or proxy alias names).
+- Do not change any other file. **Accepted when:** the JSON parses and covers every input sha exactly once.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45)`
