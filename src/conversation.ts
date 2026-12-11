@@ -160,9 +160,21 @@ import {
   cleanMaxSessions,
   cleanRenameTitle,
   forkTitle,
-  sessionListItems,
-  sessionsToPrune,
 } from "./core/sessions"
+import {
+  SESSION_META_KEY,
+  cleanAutoArchiveDays,
+  cleanSessionMeta,
+  cleanSessionRetention,
+  mergeSessionMeta,
+  pruneSessionMeta,
+  sessionPickRows,
+  sessionsToAutoArchive,
+  sessionsToRetain,
+  withSessionMeta,
+  type OrganizedSession,
+  type SessionMeta,
+} from "./core/sessionOrganize"
 import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
 import { TracesServer } from "./traces"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
@@ -298,6 +310,16 @@ function sleep(ms: number): Promise<void> {
 /** `opencodeChat.maxSessions`: sessões guardadas e mostradas (0 = sem limite). */
 function maxSessionsSetting(): number {
   return cleanMaxSessions(vscode.workspace.getConfiguration("opencodeChat").get("maxSessions"))
+}
+
+/** `opencodeChat.sessionRetention` (T57): arquivar (omissão) ou apagar além do limite. */
+function sessionRetentionSetting(): "archive" | "delete" {
+  return cleanSessionRetention(vscode.workspace.getConfiguration("opencodeChat").get("sessionRetention"))
+}
+
+/** `opencodeChat.autoArchiveDays` (T57): arquivar sessões sem atividade há N dias (0 = desligado). */
+function autoArchiveDaysSetting(): number {
+  return cleanAutoArchiveDays(vscode.workspace.getConfiguration("opencodeChat").get("autoArchiveDays"))
 }
 
 /** Espera máxima pela resposta da sessão temporária da mensagem de commit (T25). */
@@ -1253,7 +1275,10 @@ export class ConversationController implements vscode.Disposable {
 
   /**
    * QuickPick de sessões (comando "Sessões" e botão homónimo): Enter retoma a
-   * sessão escolhida; o botão de apagar de cada item pede confirmação e apaga.
+   * sessão escolhida. Organizado (T57) com separadores Fixadas/Recentes e o
+   * item "Mostrar arquivadas (N)"; cada item tem botões de fixar/desfixar,
+   * arquivar/desarquivar, mudar o nome e apagar (este com confirmação).
+   * A pesquisa é o filtro incorporado do QuickPick (por título e data).
    */
   async showSessions(): Promise<void> {
     try {
@@ -1266,36 +1291,116 @@ export class ConversationController implements vscode.Disposable {
         void vscode.window.showInformationMessage("Não há sessões para mostrar.")
         return
       }
-      type SessionPickItem = vscode.QuickPickItem & { sessionID: string }
-      const deleteButton: vscode.QuickInputButton = {
-        iconPath: new vscode.ThemeIcon("trash"),
-        tooltip: "Apagar sessão",
+      // Limpeza dos metadados de sessões já apagadas no servidor (T57).
+      const existing = new Set(sessions.map((s) => s.id))
+      const keptMeta = pruneSessionMeta(this.runtime.sessionMeta, existing)
+      if (JSON.stringify(keptMeta) !== JSON.stringify(this.runtime.sessionMeta)) {
+        this.runtime.persistSessionMeta(keptMeta)
+      }
+      const organized = mergeSessionMeta(sessions, this.runtime.sessionMeta)
+      type SessionPickItem = vscode.QuickPickItem & { sessionID: string; showArchivedItem?: boolean }
+      type SessionRowItem = vscode.QuickPickItem & { sessionID: string }
+      const pinButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("pin"),
+        tooltip: "Fixar sessão",
+      }
+      const unpinButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("pin-filled"),
+        tooltip: "Desafixar sessão",
+      }
+      const archiveButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("archive"),
+        tooltip: "Arquivar sessão",
+      }
+      const unarchiveButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("unarchive"),
+        tooltip: "Desarquivar sessão",
       }
       const renameButton: vscode.QuickInputButton = {
         iconPath: new vscode.ThemeIcon("pencil"),
         tooltip: "Mudar o nome da sessão",
       }
+      const deleteButton: vscode.QuickInputButton = {
+        iconPath: new vscode.ThemeIcon("trash"),
+        tooltip: "Apagar sessão",
+      }
+      const byID = new Map<string, OrganizedSession>(organized.map((s) => [s.id, s]))
+      const buildItems = (showArchived: boolean): SessionPickItem[] => {
+        const rows = sessionPickRows(organized, {
+          activeSessionID: this.sessionID,
+          showArchived,
+        })
+        const items: SessionPickItem[] = []
+        for (const row of rows) {
+          if (row.kind === "separator") {
+            items.push({
+              label: row.label,
+              kind: vscode.QuickPickItemKind.Separator,
+              sessionID: "",
+            })
+            continue
+          }
+          if (row.sessionID === "") {
+            items.push({
+              label: row.label,
+              description: row.description,
+              sessionID: "",
+              showArchivedItem: true,
+            })
+            continue
+          }
+          const s = byID.get(row.sessionID)
+          const buttons: vscode.QuickInputButton[] = []
+          if (s && !s.archived) buttons.push(s.pinned ? unpinButton : pinButton)
+          if (s) buttons.push(s.archived ? unarchiveButton : archiveButton)
+          buttons.push(renameButton, deleteButton)
+          items.push({
+            label: row.label,
+            description: row.description,
+            detail: row.detail,
+            sessionID: row.sessionID,
+            buttons,
+          })
+        }
+        return items
+      }
       const picker = vscode.window.createQuickPick<SessionPickItem>()
       picker.title = "Sessões"
-      picker.placeholder = "Escolhe uma sessão para retomar, ou muda o nome/apaga com os ícones"
+      picker.placeholder = "Escolhe uma sessão para retomar; procura pelo nome ou usa os ícones para fixar/arquivar/renomear/apagar"
       picker.matchOnDescription = true
-      const max = maxSessionsSetting()
-      const entries = sessionListItems(sessions, this.sessionID)
-      picker.items = (max > 0 ? entries.slice(0, max) : entries).map((entry) => ({
-        label: entry.label,
-        description: entry.description,
-        detail: entry.detail,
-        sessionID: entry.sessionID,
-        buttons: [renameButton, deleteButton],
-      }))
+      picker.items = buildItems(false)
       picker.onDidAccept(() => {
         const selected = picker.selectedItems[0]
+        if (!selected) return
+        if (selected.showArchivedItem) {
+          picker.items = buildItems(true)
+          return
+        }
         picker.hide()
-        if (selected) void this.switchSession(selected.sessionID)
+        if (selected.sessionID) void this.switchSession(selected.sessionID)
       })
       picker.onDidTriggerItemButton((ev) => {
-        const item = ev.item
-        if (ev.button.tooltip === renameButton.tooltip) {
+        const item = ev.item as SessionRowItem
+        const tooltip = ev.button.tooltip
+        if (tooltip === pinButton.tooltip || tooltip === unpinButton.tooltip) {
+          picker.hide()
+          const s = byID.get(item.sessionID)
+          this.runtime.setSessionMeta(item.sessionID, { pinned: !(s?.pinned ?? false) })
+          void vscode.window.showInformationMessage(
+            s?.pinned ? "Sessão desafixada." : "Sessão fixada.",
+          )
+          return
+        }
+        if (tooltip === archiveButton.tooltip || tooltip === unarchiveButton.tooltip) {
+          picker.hide()
+          const s = byID.get(item.sessionID)
+          this.runtime.setSessionMeta(item.sessionID, { archived: !(s?.archived ?? false) })
+          void vscode.window.showInformationMessage(
+            s?.archived ? "Sessão desarquivada." : "Sessão arquivada.",
+          )
+          return
+        }
+        if (tooltip === renameButton.tooltip) {
           picker.hide()
           void (async () => {
             const entered = await vscode.window.showInputBox({
@@ -1309,7 +1414,7 @@ export class ConversationController implements vscode.Disposable {
           })()
           return
         }
-        if (ev.button.tooltip !== deleteButton.tooltip) return
+        if (tooltip !== deleteButton.tooltip) return
         picker.hide()
         void this.deleteSession(item.sessionID, item.label).then((deleted) => {
           if (deleted) void vscode.window.showInformationMessage("Sessão apagada.")
@@ -1383,6 +1488,10 @@ export class ConversationController implements vscode.Disposable {
       if (confirm !== "Apagar") return false
       const wasActive = this.sessionID === sessionID
       await bridge.deleteSession(sessionID)
+      // T57: apaga também os metadados de cliente desta sessão.
+      const restMeta = { ...this.runtime.sessionMeta }
+      delete restMeta[sessionID]
+      this.runtime.persistSessionMeta(restMeta)
       this.runtime.notifySessionDeleted(sessionID, this)
       if (this.bridge !== bridge) return true
       if (wasActive) {
@@ -6415,6 +6524,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   effortByModel: Record<string, string>
   /** Marcadores por sessão (T50), persistidos no `workspaceState`. */
   bookmarks: Bookmark[] = []
+  /** Organização das sessões (T57): fixadas/arquivadas por id, persistida no `workspaceState`. */
+  sessionMeta: Record<string, SessionMeta> = {}
   /** Decorações/CodeLens do editor (T38): um só gestor para todas as conversas. */
   readonly editorChanges: EditorChangesManager
   /** Avisos de mudança dos documentos virtuais (T20/T24). */
@@ -6472,6 +6583,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     // Marcadores por sessão (T50): mesma guarda partilhada que os esforços.
     this.bookmarks = cleanBookmarks(this.context.workspaceState.get(BOOKMARKS_KEY))
+    // Organização das sessões (T57): metadados do cliente por id de sessão.
+    this.sessionMeta = cleanSessionMeta(this.context.workspaceState.get(SESSION_META_KEY))
     this.exitSub = server.onUnexpectedExit((detail) => {
       this.output.appendLine(`[chat] servidor terminou: ${detail}`)
       this.disposeBridge()
@@ -6629,30 +6742,74 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
 
   /**
    * Guarda só as `opencodeChat.maxSessions` sessões mais recentes do projeto
-   * (5 por omissão; 0 desliga): apaga as restantes no servidor. As sessões
-   * abertas numa conversa (sidebar ou separador) nunca são apagadas.
-   * Serializada; qualquer falha fica só no log.
+   * (5 por omissão; 0 desliga). Por omissão (T57, `sessionRetention:
+   * "archive"`) as que ficam além do limite são arquivadas só no cliente —
+   * nunca apagadas no servidor; com `"delete"` mantém-se o comportamento
+   * antigo de apagar as restantes no servidor. As sessões abertas numa
+   * conversa (sidebar ou separador) e as fixadas nunca são retidas.
+   * O arquivamento automático por inatividade (`autoArchiveDays`) corre
+   * na mesma passagem. Serializada; qualquer falha fica só no log.
    */
   pruneOldSessions(): void {
     const run = async (): Promise<void> => {
       const bridge = this.bridge
       if (!bridge || this.disposed) return
       const keep = maxSessionsSetting()
-      if (keep <= 0) return
       const open = this.registry
         .ids()
         .map((id) => this.registry.sessionOf(id))
         .filter((sid): sid is string => sid !== undefined)
       const sessions = await bridge.listSessions()
       if (this.bridge !== bridge || this.disposed) return
-      for (const sid of sessionsToPrune(sessions, keep, open)) {
-        // Pode ter sido aberta entretanto: volta a confirmar antes de apagar.
-        if (this.bridge !== bridge || this.disposed || this.registry.ownerOf(sid) !== undefined) continue
-        try {
-          await bridge.deleteSession(sid)
-          this.output.appendLine(`[chat] sessão antiga apagada (limite de ${keep}): ${sid}`)
-        } catch (err) {
-          this.output.appendLine(`[chat] apagar sessão antiga ${sid} falhou: ${errorMessage(err)}`)
+      // Metadados de sessões que já não existem no servidor: limpeza (T57).
+      const keptMeta = pruneSessionMeta(this.sessionMeta, sessions.map((s) => s.id))
+      if (JSON.stringify(keptMeta) !== JSON.stringify(this.sessionMeta)) {
+        this.sessionMeta = keptMeta
+        void this.context.workspaceState.update(SESSION_META_KEY, keptMeta)
+      }
+      const organized = mergeSessionMeta(sessions, this.sessionMeta)
+      if (keep > 0) {
+        if (sessionRetentionSetting() === "delete") {
+          // Comportamento antigo (T10): apaga no servidor as que excedem.
+          // As fixadas entram na lista via `sessionsToRetain` (nunca retidas).
+          for (const sid of sessionsToRetain(organized, keep, open)) {
+            // Pode ter sido aberta entretanto: volta a confirmar antes de apagar.
+            if (this.bridge !== bridge || this.disposed || this.registry.ownerOf(sid) !== undefined) continue
+            try {
+              await bridge.deleteSession(sid)
+              this.output.appendLine(`[chat] sessão antiga apagada (limite de ${keep}): ${sid}`)
+            } catch (err) {
+              this.output.appendLine(`[chat] apagar sessão antiga ${sid} falhou: ${errorMessage(err)}`)
+            }
+          }
+        } else {
+          // T57 por omissão: arquiva só no cliente, nunca apaga no servidor.
+          const toArchive = sessionsToRetain(organized, keep, open)
+          if (toArchive.length > 0 && this.bridge === bridge && !this.disposed) {
+            for (const sid of toArchive) {
+              if (this.registry.ownerOf(sid) !== undefined) continue
+              this.sessionMeta = withSessionMeta(this.sessionMeta, sid, { archived: true, pinned: false })
+            }
+            void this.context.workspaceState.update(SESSION_META_KEY, this.sessionMeta)
+            this.output.appendLine(
+              `[chat] ${toArchive.length} sessão(ões) antiga(s) arquivada(s) no cliente (limite de ${keep}): ${toArchive.join(", ")}`,
+            )
+          }
+        }
+      }
+      // Arquivamento automático por inatividade (T57), se ligado.
+      const autoDays = autoArchiveDaysSetting()
+      if (autoDays > 0 && this.bridge === bridge && !this.disposed) {
+        const toAuto = sessionsToAutoArchive(organized, autoDays, open)
+        if (toAuto.length > 0) {
+          for (const sid of toAuto) {
+            if (this.registry.ownerOf(sid) !== undefined) continue
+            this.sessionMeta = withSessionMeta(this.sessionMeta, sid, { archived: true, pinned: false })
+          }
+          void this.context.workspaceState.update(SESSION_META_KEY, this.sessionMeta)
+          this.output.appendLine(
+            `[chat] ${toAuto.length} sessão(ões) arquivada(s) por inatividade (${autoDays} dia(s)): ${toAuto.join(", ")}`,
+          )
         }
       }
     }
@@ -6678,6 +6835,33 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   persistEffortMap(next: Record<string, string>): void {
     this.effortByModel = next
     void this.context.workspaceState.update(EFFORT_BY_MODEL_KEY, next)
+  }
+
+  /** Guarda os metadados de organização das sessões (T57) no `workspaceState`. */
+  persistSessionMeta(next: Record<string, SessionMeta>): void {
+    this.sessionMeta = cleanSessionMeta(next)
+    void this.context.workspaceState.update(SESSION_META_KEY, this.sessionMeta)
+  }
+
+  /**
+   * Aplica uma alteração de organização (T57) a uma sessão: fixar/desfixar,
+   * arquivar/desarquivar. Arquivar tira a fixação (uma arquivada não fica
+   * nas Fixadas); desfixar/desarquivar só mexe nessa chave. Ids de sessões
+   * que já não existem no servidor são limpos na próxima lista.
+   */
+  setSessionMeta(
+    sessionID: string,
+    patch: SessionMeta,
+  ): Record<string, SessionMeta> {
+    const sym = typeof sessionID === "string" ? sessionID.trim() : ""
+    if (!sym) return this.sessionMeta
+    let nextPatch = patch
+    if (patch.archived === true) {
+      nextPatch = { ...patch, pinned: false }
+    }
+    const next = withSessionMeta(this.sessionMeta, sym, nextPatch)
+    this.persistSessionMeta(next)
+    return this.sessionMeta
   }
 
   /** Título de uma sessão no servidor, para os títulos dos separadores. */

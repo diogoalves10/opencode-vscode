@@ -64,9 +64,9 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 
 ### Sessões
 
-- Os botões **Nova** e **Sessões** no cabeçalho, e os comandos `OpenCode: Nova sessão` e `OpenCode: Sessões`, criam uma sessão nova ou abrem a lista de sessões (título e data) num `QuickPick`; **Enter** retoma a sessão escolhida e o ícone de apagar de cada item apaga a sessão, com confirmação.
+- Os botões **Nova** e **Sessões** no cabeçalho, e os comandos `OpenCode: Nova sessão` e `OpenCode: Sessões`, criam uma sessão nova ou abrem a lista de sessões (título e data) num `QuickPick`; **Enter** retoma a sessão escolhida e os ícones de cada item permitem fixar/desfixar, arquivar/desarquivar, mudar o nome e apagar (com confirmação). A lista vem organizada em **Fixadas** e **Recentes** (as fixadas sempre primeiro), procura pelo título/data no filtro, e as arquivadas ficam atrás do item «Mostrar arquivadas (N)».
 - A sessão ativa é guardada e reposta ao reabrir o VS Code, com o respetivo histórico.
-- Só ficam guardadas as últimas 5 sessões do projeto (`opencodeChat.maxSessions`; `0` = sem limite). Ao criar ou retomar uma sessão, as mais antigas são apagadas do OpenCode, sem confirmação; as abertas numa conversa nunca são apagadas. A lista mostra no máximo esse número.
+- Só ficam visíveis as últimas 5 sessões do projeto (`opencodeChat.maxSessions`; `0` = sem limite). Por omissão (`opencodeChat.sessionRetention`: `"archive"`) as mais antigas além do limite são **arquivadas só nesta extensão** — nada é apagado no servidor; com `"delete"` voltam a ser apagadas do OpenCode, como antes. As sessões fixadas e as abertas numa conversa nunca são retidas. Com `opencodeChat.autoArchiveDays` (em dias; `0` = desligado) as sessões sem atividade são arquivadas automaticamente.
 
 ### Chat num separador do editor
 

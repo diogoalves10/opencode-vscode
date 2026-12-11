@@ -309,7 +309,22 @@
           "type": "number",
           "default": 5,
           "minimum": 0,
-          "description": "Número de sessões guardadas neste projeto. Ao criar ou retomar uma sessão, as mais antigas além deste limite são apagadas do OpenCode (também deixam de aparecer no CLI). As sessões abertas numa conversa nunca são apagadas. A lista de Sessões mostra no máximo este número. 0 = sem limite."
+          "description": "Número de sessões guardadas neste projeto. Ao criar ou retomar uma sessão, as mais antigas além deste limite são arquivadas só nesta extensão (por omissão) ou apagadas do OpenCode se `opencodeChat.sessionRetention` for \"delete\". As sessões fixadas e as abertas numa conversa nunca são retidas. 0 = sem limite."
+        },
+        "opencodeChat.sessionRetention": {
+          "type": "string",
+          "enum": [
+            "archive",
+            "delete"
+          ],
+          "default": "archive",
+          "description": "O que fazer às sessões além de `opencodeChat.maxSessions`: \"archive\" (omissão) arquiva-as só nesta extensão, sem apagar nada no servidor; \"delete\" apaga-as no servidor, como antes. Sessões fixadas e abertas nunca são afetadas."
+        },
+        "opencodeChat.autoArchiveDays": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Arquiva automaticamente (só nesta extensão) as sessões sem atividade há pelo menos este número de dias. 0 = desligado (omissão). Sessões fixadas e abertas nunca são arquivadas."
         },
         "opencodeChat.implicitContext": {
           "type": "boolean",
