@@ -4,6 +4,10 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Enviar com o agente a trabalhar: além de pôr na fila, "Orientar" (Ctrl+Enter) entrega a mensagem a meio da volta e "Parar e enviar" (Ctrl+Shift+Enter) pára a volta e envia já; a fila continua depois. Cada item da fila tem "Enviar agora" e "Editar" e pode ser arrastado para outra posição.
+- Revisão do plano: no modo Plan, o plano abre como documento Markdown editável (`/review-plan`). "Implementar" usa o texto editado e repõe o modo de permissão anterior; "Enviar feedback" manda as alterações e os comentários; "Rejeitar" fecha a revisão.
+- Organização das sessões: fixar, arquivar e procurar na lista. As sessões para lá de `opencodeChat.maxSessions` passam a ser arquivadas em vez de apagadas (`opencodeChat.sessionRetention: "delete"` repõe o comportamento antigo) e `opencodeChat.autoArchiveDays` arquiva as inativas.
+- Mais contexto no `@`: pastas (até 50 ficheiros e 200 KB), símbolos do projeto, `@terminal`, `@problemas` e `@url:`.
 - Agentes personalizados: pílula `Agente:` na barra do compositor para escolher qualquer agente primário do OpenCode (guardado por conversa), comando `/agents` com todos os agentes configurados e "Criar agente…" para `.opencode/agent/<nome>.md`. `opencodeChat.defaultAgent` passa a aceitar qualquer nome. Os subagentes do projeto também ficam sem a tool `question`.
 - Servidores MCP: `/mcp` e o comando `OpenCode: Gerir servidores MCP` mostram o estado de cada servidor e permitem ligar, desligar, autenticar e adicionar (só nesta sessão do servidor ou no `opencode.json` do projeto). Uma pílula avisa quando algum falhou ou precisa de autenticação.
 - Editar e reenviar: "Editar" numa mensagem anterior repõe conversa e ficheiros desse ponto e envia o texto corrigido.
@@ -17,7 +21,7 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 - Correção: o botão "Agentes" abria um separador do Browser vazio no VS Code com o Browser integrado (1.150). A extensão passa a usar `simpleBrowser.api.open`, que entrega o URL do agent-traces em texto ao novo Browser e continua a funcionar com o Simple Browser antigo.
 
 - Correção: os pedidos de permissão dos subagentes (sessões filhas da tool `task`) eram descartados e o subagente ficava parado para sempre (ex.: leituras fora do workspace, `external_directory`). Agora chegam à conversa que os lançou, com o nome do subagente, e os subagentes herdam as permissões da conversa: o modo atual e cada "Permitir sempre" para o mesmo tipo e padrões.
-- Limite de sessões: só ficam guardadas as últimas 5 do projeto (nova definição `opencodeChat.maxSessions`, `0` desliga). As mais antigas são apagadas no servidor ao criar ou retomar uma sessão; as abertas numa conversa ficam sempre. A lista de Sessões mostra no máximo esse número.
+- Limite de sessões: só ficam guardadas as últimas 5 do projeto (nova definição `opencodeChat.maxSessions`, `0` desliga). As mais antigas saem da lista ao criar ou retomar uma sessão; as abertas numa conversa ficam sempre. A lista de Sessões mostra no máximo esse número.
 - Novo comando local `/skills`: lista no chat, num bloco colapsável como o do `/tools`, as skills carregadas pelo servidor (`GET /skill`), com origem (projeto, global ou incorporada), descrição e ficheiro.
 - Barra do compositor: as pílulas mostram o que são (`Modelo:`, `Esforço:`, `Modo:`; escondidos abaixo de 470px) e o esforço deixa o `⚡`. A pílula do modo abre um menu para escolher o modo em vez de alternar a cada clique; o `Shift+Tab` continua a alternar.
 

@@ -71,6 +71,8 @@ export function registerTestCommands(
     vscode.commands.registerCommand("opencodeChat._test.questions", () => {
       return provider.controller.testQuestionState()
     }),
+    // Fila, chips, modo, plano e histórico da conversa da sidebar (T55-T58).
+    vscode.commands.registerCommand("opencodeChat._test.state", () => provider.controller.testState()),
     // T46: mensagem como se viesse do webview da sidebar (ex.: questionReply).
     vscode.commands.registerCommand("opencodeChat._test.webviewMessage", (msg?: unknown) => {
       if (!msg || typeof msg !== "object" || typeof (msg as { type?: unknown }).type !== "string") {

@@ -72,6 +72,7 @@ test("planDocumentName: plan-<curto>.md a partir do id da sessão", () => {
   assert.equal(planDocumentName(""), "plan-sessao.md")
   assert.equal(planDocumentName(undefined), "plan-sessao.md")
   assert.equal(planDocumentName("ses_"), "plan-sessao.md")
+  assert.equal(planDocumentName("ses_0123456789", "msg_abcdef123456"), "plan-01234567-123456.md")
 })
 
 test("planDocumentText / stripPlanDocumentHeader: cabeçalho sai e volta", () => {

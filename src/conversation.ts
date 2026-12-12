@@ -219,6 +219,7 @@ import type {
   UiFileChange,
   UiMcpServer,
   UiPart,
+  UiMentionItem,
   UiPlanReview,
   UiTodo,
 } from "./protocol"
@@ -296,10 +297,13 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/** Remove sequências ANSI de uma linha de saída do terminal (T58). */
-function stripAnsi(line: string): string {
+/** Caracteres guardados da saída de cada terminal (T58); só a cauda interessa. */
+const TERMINAL_RAW_MAX = 128 * 1024
+
+/** Remove sequências ANSI da saída do terminal (T58). */
+function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex
-  return line.replace(/\x1b\[[0-9;:]*[A-Za-z]/g, "").replace(/\x1b\][^\x07]*(\x07|\x1b\\)/g, "")
+  return text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;:?]*[A-Za-z]/g, "")
 }
 
 /**
@@ -308,7 +312,7 @@ function stripAnsi(line: string): string {
  * `idle`. Ver o comentário em `onEvent` sobre a pausa da fila neste caso.
  */
 function isAbortError(ev: BridgeEvent): boolean {
-  return ev.kind === "error" && ev.message.includes("MessageAbortedError")
+  return ev.kind === "error" && ev.aborted === true
 }
 
 /**
@@ -405,8 +409,8 @@ export class ConversationController implements vscode.Disposable {
   private queue: ToWebview[] = []
   private chips = new Map<string, ChipWithPart>()
   /** Saída recente dos terminais (T58): vive na runtime (uma subscrição só). */
-  private get terminalLines(): Map<vscode.Terminal, string[]> {
-    return this.runtime.terminalLines
+  private terminalOutputLines(terminal: vscode.Terminal): string[] {
+    return this.runtime.terminalOutputLines(terminal)
   }
   /**
    * Chips de contexto de cada bolha do utilizador desta vista (T54):
@@ -651,6 +655,18 @@ export class ConversationController implements vscode.Disposable {
    * e não relê-lo do documento — é o que permite o diff do feedback sem
    * depender de o untitled ainda estar aberto.
    */
+  /** Acorda o "Parar e enviar" (T55) quando a volta parada chega a `idle`. */
+  private abortHandoff: (() => void) | undefined
+  /**
+   * Até quando ignorar um `idle` sem `busy` a seguir a um envio. O servidor
+   * repete o `idle` no fim de cada volta; um repetido que chegue já com a
+   * mensagem seguinte entregue dava-a como acabada e drenava outra.
+   */
+  private staleIdleUntil = 0
+  /** Turno de plano rejeitado (T56): a barra dele não volta a aparecer. */
+  private rejectedPlanID: string | undefined
+  /** Modo de permissão antes de entrar no Plan (T56), reposto ao implementar. */
+  private modeBeforePlan: PermissionMode = "ask"
   private planReviewState:
     | { messageID: string; originalText: string; opened: boolean }
     | undefined
@@ -1100,6 +1116,34 @@ export class ConversationController implements vscode.Disposable {
       throw new Error("Sem ligação ao servidor OpenCode (ver o canal de saída do OpenCode).")
     }
     return { running: this.server.running, sessionID: sid }
+  }
+
+  /** Estado da conversa para a suite de integração: fila, chips, modo, plano e histórico. */
+  async testState(): Promise<{
+    busy: boolean
+    paused: boolean
+    queue: string[]
+    chips: { label: string; kind: string; parts: number }[]
+    mode: PermissionMode
+    plan?: string
+    terminals: string[][]
+    history: { role: string; text: string }[]
+  }> {
+    const history = this.bridge && this.sessionID ? await this.bridge.history(this.sessionID) : []
+    return {
+      busy: this.busy,
+      paused: this.messageQueue.paused,
+      queue: this.messageQueue.list().map((m) => m.id),
+      chips: [...this.chips.values()].map((c) => ({
+        label: c.chip.label,
+        kind: c.chip.kind,
+        parts: 1 + (c.extraParts?.length ?? 0),
+      })),
+      mode: this.permissionMode,
+      ...(this.planReviewState ? { plan: this.planReviewState.messageID } : {}),
+      terminals: vscode.window.terminals.map((t) => this.terminalOutputLines(t)),
+      history: history.map((m) => ({ role: m.role, text: JSON.stringify(m) })),
+    }
   }
 
   /**
@@ -2391,6 +2435,7 @@ export class ConversationController implements vscode.Disposable {
           this.messageQueue.clear()
           this.postQueue()
         }
+        this.staleIdleUntil = 0
         if (this.bridge && this.sessionID) await this.bridge.abort(this.sessionID)
         return
       case "newSession":
@@ -2475,10 +2520,10 @@ export class ConversationController implements vscode.Disposable {
         return this.openPlanReview(msg.messageID)
       case "implementPlan":
         // "Implementar" (T56): sai do Plan e envia o texto do documento.
-        return this.implementPlan(msg.messageID, msg.text, msg.modelID, msg.agent)
+        return this.implementPlan(msg.messageID, msg.modelID, msg.agent)
       case "sendPlanFeedback":
         // "Enviar feedback" (T56): fica no Plan e envia diff + comentários.
-        return this.sendPlanFeedback(msg.messageID, msg.text, msg.modelID, msg.agent)
+        return this.sendPlanFeedback(msg.messageID, msg.modelID, msg.agent)
       case "rejectPlan":
         // "Rejeitar" (T56): fica no Plan e fecha a barra.
         return this.rejectPlan(msg.messageID)
@@ -2864,7 +2909,7 @@ export class ConversationController implements vscode.Disposable {
         bridge.findFilesAndFolders
           ? bridge.findFilesAndFolders(query)
           : bridge.findFiles(query).then((files) => toFileFolderMentionItems(files)),
-        bridge.findSymbols ? bridge.findSymbols(query) : Promise.resolve([]),
+        this.searchSymbols(query),
       ])
       if (this.bridge !== bridge) return
       const items = mergeMentionItems(immediateMentionItems(query), filesFolders, symbols)
@@ -3254,7 +3299,8 @@ export class ConversationController implements vscode.Disposable {
     let bytes = 0
     for (const row of rows) {
       if (kept.length >= 50) break
-      if (bytes + row.size > FOLDER_MAX_BYTES && kept.length > 0) break
+      // Um ficheiro grande fica de fora; os mais pequenos a seguir ainda cabem.
+      if (bytes + row.size > FOLDER_MAX_BYTES) continue
       kept.push(row)
       bytes += row.size
     }
@@ -3263,16 +3309,60 @@ export class ConversationController implements vscode.Disposable {
     const files = kept.map((k) => k.rel)
     const text = folderAttachmentText(p, files, warning)
     const manifest = textToPart(p, text, "folder")
-    this.chips.set(manifest.chip.id, manifest)
-    for (const row of kept) {
-      const item = fileToPart(row.uri)
-      this.chips.set(item.chip.id, item)
-    }
+    // Um só chip para a pasta: remover o chip tira também os ficheiros.
+    this.chips.set(manifest.chip.id, {
+      ...manifest,
+      extraParts: kept.map((row) => fileToPart(row.uri).part),
+    })
     this.postChips()
     if (warning) this.post({ type: "error", message: warning })
   }
 
-  /** Símbolo escolhido (T58): revalida contra `find.symbols` e anexa ficheiro + texto. */
+  /**
+   * Símbolos do workspace para o menu `@` (T58), pelos serviços de
+   * linguagem do VS Code: o `GET /find/symbol` do servidor 1.19.6 devolve
+   * sempre uma lista vazia. Só símbolos dentro do projeto; uma procura
+   * lenta ou falhada não atrasa os ficheiros do menu.
+   */
+  private async searchSymbols(query: string): Promise<UiMentionItem[]> {
+    if (query.trim().length < 2) return []
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const found = await Promise.race([
+        Promise.resolve(
+          vscode.commands.executeCommand<vscode.SymbolInformation[]>(
+            "vscode.executeWorkspaceSymbolProvider",
+            query,
+          ),
+        ),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 1500)
+        }),
+      ])
+      const raw = (found ?? [])
+        .filter(
+          (s) =>
+            s.location.uri.scheme === "file" &&
+            vscode.workspace.getWorkspaceFolder(s.location.uri) !== undefined &&
+            !/[\\/]node_modules[\\/]/.test(s.location.uri.fsPath),
+        )
+        .map((s) => ({
+          name: s.name.replace(/\(\)$/, ""),
+          // `SymbolKind` começa em 0 no VS Code e em 1 no LSP.
+          kind: s.kind + 1,
+          container: s.containerName,
+          location: { uri: relativePath(s.location.uri), range: s.location.range },
+        }))
+      return toSymbolMentionItems(raw)
+    } catch (err) {
+      this.output.appendLine(`[chat] procurar símbolos falhou: ${errorMessage(err)}`)
+      return []
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  /** Símbolo escolhido (T58): valida o caminho e anexa ficheiro + texto. */
   private async addSymbolChip(item: {
     value?: string
     symbol?: string
@@ -3288,68 +3378,33 @@ export class ConversationController implements vscode.Disposable {
     const folders = vscode.workspace.workspaceFolders
     const folder = folders?.[0]
     if (!folders || !folder) return
-    const bridge = this.bridge
-    let resolved: { uri: vscode.Uri; range?: { start: { line: number; character: number }; end: { line: number; character: number } }; kindLabel?: string; kind?: number } | undefined
-    if (bridge?.findSymbols) {
-      try {
-        const items = await bridge.findSymbols(name)
-        const hit = items.find(
-          (i) => i.symbol === name && (i.value === filePath || i.label === name),
-        )
-        if (hit) {
-          const target = path.isAbsolute(filePath)
-            ? vscode.Uri.file(filePath)
-            : vscode.Uri.joinPath(folder.uri, filePath)
-          resolved = {
-            uri: target,
-            kindLabel: hit.symbolKind,
-            kind: undefined,
-          }
-          const line = typeof item.line === "number" && item.line > 0 ? item.line : hit.line ?? 1
-          resolved.range = {
-            start: { line: Math.max(0, line - 1), character: 0 },
-            end: { line: Math.max(0, line - 1), character: 0 },
-          }
-        }
-      } catch (err) {
-        this.output.appendLine(`[chat] revalidar símbolo falhou: ${errorMessage(err)}`)
-      }
+    // O caminho vem do webview: a guarda do projecto corre sempre.
+    const target = path.isAbsolute(filePath)
+      ? vscode.Uri.file(filePath)
+      : vscode.Uri.joinPath(folder.uri, filePath)
+    const inside = isInsideFolders(
+      target.fsPath,
+      folders.map((f) => f.uri.fsPath),
+      process.platform,
+      realPathResolver,
+    )
+    if (!inside) {
+      this.post({ type: "error", message: "Caminho fora do projeto." })
+      return
     }
-    if (!resolved) {
-      const target = path.isAbsolute(filePath)
-        ? vscode.Uri.file(filePath)
-        : vscode.Uri.joinPath(folder.uri, filePath)
-      const inside = isInsideFolders(
-        target.fsPath,
-        folders.map((f) => f.uri.fsPath),
-        process.platform,
-        realPathResolver,
-      )
-      if (!inside) {
-        this.post({ type: "error", message: "Caminho fora do projeto." })
-        return
-      }
-      try {
-        await vscode.workspace.fs.stat(target)
-      } catch {
-        this.post({ type: "error", message: `Ficheiro não encontrado: ${filePath}` })
-        return
-      }
-      const line = typeof item.line === "number" && item.line > 0 ? item.line : 1
-      resolved = {
-        uri: target,
-        kindLabel: item.symbolKind ?? symbolKindLabel(0),
-        range: { start: { line: line - 1, character: 0 }, end: { line: line - 1, character: 0 } },
-      }
+    try {
+      await vscode.workspace.fs.stat(target)
+    } catch {
+      this.post({ type: "error", message: `Ficheiro não encontrado: ${filePath}` })
+      return
     }
-    const line = typeof item.line === "number" && item.line > 0 ? item.line : resolved.range ? resolved.range.start.line + 1 : 1
+    const line = typeof item.line === "number" && item.line > 0 ? Math.floor(item.line) : 1
     const built = symbolToParts({
-      uri: resolved.uri,
+      uri: target,
       name,
       line,
-      kindLabel: resolved.kindLabel,
-      range: resolved.range,
-      kind: resolved.kind,
+      kindLabel: item.symbolKind ?? symbolKindLabel(0),
+      range: { start: { line: line - 1, character: 0 }, end: { line: line - 1, character: 0 } },
     })
     const already = [...this.chips.values()].some((c) => c.chip.label === built.chip.label)
     if (already) return
@@ -3370,7 +3425,7 @@ export class ConversationController implements vscode.Disposable {
   private async addTerminalChip(): Promise<void> {
     const active = vscode.window.activeTerminal ?? vscode.window.terminals[vscode.window.terminals.length - 1]
     if (active) {
-      const lines = this.terminalLines.get(active) ?? []
+      const lines = this.terminalOutputLines(active)
       if (lines.length) {
         const text = terminalAttachmentText(lines)
         const label = active.name && active.name !== "" ? `@terminal · ${active.name}` : "@terminal"
@@ -3895,30 +3950,44 @@ export class ConversationController implements vscode.Disposable {
       }
       this.planReviewState = { messageID: turn.messageID, originalText: turn.text, opened: true }
       this.postPlanReview()
-      await this.showPlanDocument(turn.text)
+      await this.showPlanDocument(turn.text, turn.messageID)
     } catch (err) {
       this.reportError(err, "abrir plano falhou")
     }
   }
 
   /** Documento untitled do plano, beside do chat; já aberto, só foca. */
-  private async showPlanDocument(planText: string): Promise<void> {
-    const name = planDocumentName(this.sessionID)
-    const existing = vscode.workspace.textDocuments.find(
-      (d) => d.isUntitled && d.fileName === name,
-    )
-    if (existing) {
-      await vscode.window.showTextDocument(existing, { preview: false, viewColumn: vscode.ViewColumn.Beside })
-      await this.focusConversation()
-      return
+  private async showPlanDocument(planText: string, messageID: string): Promise<void> {
+    const uri = this.planDocumentUri(messageID)
+    const doc = this.openPlanDocument(messageID) ?? (await vscode.workspace.openTextDocument(uri))
+    if (doc.getText() === "") {
+      const edit = new vscode.WorkspaceEdit()
+      edit.insert(uri, new vscode.Position(0, 0), planDocumentText(planText))
+      await vscode.workspace.applyEdit(edit)
     }
-    const doc = await vscode.workspace.openTextDocument({
-      language: "markdown",
-      content: planDocumentText(planText),
+    if (doc.languageId !== "markdown") await vscode.languages.setTextDocumentLanguage(doc, "markdown")
+    // Já visível, foca-o onde está em vez de abrir outra coluna.
+    const shown = vscode.window.visibleTextEditors.find((e) => e.document === doc)
+    await vscode.window.showTextDocument(doc, {
+      preview: false,
+      viewColumn: shown?.viewColumn ?? vscode.ViewColumn.Beside,
     })
-    await vscode.languages.setTextDocumentLanguage(doc, "markdown")
-    await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.Beside })
     await this.focusConversation()
+  }
+
+  /** Documento untitled de um turno de plano: um por turno, com nome estável. */
+  private planDocumentUri(messageID: string): vscode.Uri {
+    return vscode.Uri.from({ scheme: "untitled", path: planDocumentName(this.sessionID, messageID) })
+  }
+
+  private openPlanDocument(messageID: string): vscode.TextDocument | undefined {
+    const wanted = this.planDocumentUri(messageID).toString()
+    return vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === wanted)
+  }
+
+  /** Texto do plano a usar: o documento editado, se estiver aberto, ou o original. */
+  private planTextForAction(turn: { messageID: string; text: string }): string {
+    return this.openPlanDocument(turn.messageID)?.getText() ?? turn.text
   }
 
   /**
@@ -3931,14 +4000,13 @@ export class ConversationController implements vscode.Disposable {
    */
   private async implementPlan(
     messageID: string,
-    text: string,
     modelID: string,
     agent: AgentName,
   ): Promise<void> {
     try {
       const turn = await this.planTurnForAction(messageID)
       if (!turn) return
-      const prompt = buildImplementPrompt(text)
+      const prompt = buildImplementPrompt(this.planTextForAction(turn))
       if (!prompt) {
         this.post({
           type: "error",
@@ -3946,7 +4014,7 @@ export class ConversationController implements vscode.Disposable {
         })
         return
       }
-      if (this.permissionMode === "plan") this.setPermissionMode("ask")
+      if (this.permissionMode === "plan") this.setPermissionMode(this.modeBeforePlan)
       this.planReviewState = undefined
       this.postPlanReview()
       await this.sendPromptText(prompt, modelID, this.effectiveAgentForSend(agent))
@@ -3962,14 +4030,13 @@ export class ConversationController implements vscode.Disposable {
    */
   private async sendPlanFeedback(
     messageID: string,
-    text: string,
     modelID: string,
     agent: AgentName,
   ): Promise<void> {
     try {
       const turn = await this.planTurnForAction(messageID)
       if (!turn) return
-      const prompt = buildFeedbackPrompt(turn.text, text)
+      const prompt = buildFeedbackPrompt(turn.text, this.planTextForAction(turn))
       if (!prompt) {
         this.post({
           type: "error",
@@ -3996,6 +4063,7 @@ export class ConversationController implements vscode.Disposable {
     try {
       const turn = await this.planTurnForAction(messageID)
       if (!turn) return
+      this.rejectedPlanID = turn.messageID
       this.planReviewState = undefined
       this.postPlanReview()
     } catch (err) {
@@ -4104,7 +4172,7 @@ export class ConversationController implements vscode.Disposable {
     if (this.permissionMode !== "plan" && this.liveTurnAgent !== "plan") return
     try {
       const turn = await this.lastPlanTurnOfHistory()
-      if (!turn) return
+      if (!turn || turn.messageID === this.rejectedPlanID || this.busy) return
       this.planReviewState = {
         messageID: turn.messageID,
         originalText: turn.text,
@@ -4129,7 +4197,7 @@ export class ConversationController implements vscode.Disposable {
     }
     try {
       const turn = await this.lastPlanTurnOfHistory()
-      if (!turn) return
+      if (!turn || turn.messageID === this.rejectedPlanID || this.busy) return
       this.planReviewState = {
         messageID: turn.messageID,
         originalText: turn.text,
@@ -4673,6 +4741,7 @@ export class ConversationController implements vscode.Disposable {
    */
   private setPermissionMode(mode: PermissionMode): void {
     const previous = this.permissionMode
+    if (mode === "plan" && previous !== "plan") this.modeBeforePlan = previous
     this.permissionMode = mode
     this.output.appendLine(`[chat] modo de permissão: ${mode}`)
     this.post({ type: "modeChanged", mode })
@@ -4721,6 +4790,7 @@ export class ConversationController implements vscode.Disposable {
         ...(sendVariant ? { variant: sendVariant } : {}),
         chips: items.map((i) => i.chip),
         parts,
+        chipParts: items.map((i) => ({ ...i })),
       }
       // Enviar à mão retoma a fila pausada por um erro (revisão T18): a pausa
       // levanta já. A mensagem nova não salta ninguém — com fila à frente
@@ -4738,10 +4808,17 @@ export class ConversationController implements vscode.Disposable {
       // `stopAndSend` continua a valer; idle, tudo é envio directo abaixo.
       const resolvedDelivery = resolveSendDelivery(delivery, this.busy, this.messageQueue.size)
       if (resolvedDelivery === "stopAndSend") {
-        try {
-          await bridge.abort(sid)
-        } catch (err) {
-          this.output.appendLine(`[chat] abort antes de "Parar e enviar" falhou: ${errorMessage(err)}`)
+        // Entrega directa, à frente da fila: a fila só volta a drenar no
+        // `idle` desta mensagem. Se o abort falhar, a volta continua e a
+        // mensagem segue o caminho normal abaixo (fica em fila).
+        if (await this.abortAndWaitIdle(bridge, sid)) {
+          if (this.bridge !== bridge || this.sessionID !== sid) return
+          await this.deliverPrompt(bridge, sid, entry)
+          for (const i of items) this.chips.delete(i.chip.id)
+          this.postChips()
+          this.refreshImplicitContext()
+          this.post({ type: "redoAvailable", available: false })
+          return
         }
       } else if (resolvedDelivery === "steer") {
         // Entrega directa a meio da volta: sem tocar na fila (está vazia,
@@ -4784,8 +4861,7 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "redoAvailable", available: false })
     } catch (err) {
       this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
-      this.post({ type: "error", message: errorMessage(err) })
-      this.post({ type: "status", state: "error", message: errorMessage(err) })
+      this.postSendError(err)
     }
   }
 
@@ -4862,6 +4938,11 @@ export class ConversationController implements vscode.Disposable {
    */
   private async deliverPrompt(bridge: IOpencodeBridge, sid: string, entry: QueuedSend): Promise<void> {
     const tempID = randomUUID()
+    // A meio de uma volta (T55) uma falha só diz respeito a esta mensagem:
+    // a volta que estava a correr continua e o estado dela é reposto.
+    const steering = this.busy
+    const previousVariant = this.liveTurnVariant
+    const previousAgent = this.liveTurnAgent
     this.pendingUserMessages.add(tempID, sid)
     // Primeira mensagem da sessão: o tempo da pílula começa já (T35), antes
     // de a bolha chegar ao webview.
@@ -4870,6 +4951,11 @@ export class ConversationController implements vscode.Disposable {
     this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
     this.busy = true
     this.post({ type: "status", state: "busy" })
+    // A conversa avançou: a barra do plano anterior (T56) sai.
+    if (this.planReviewState) {
+      this.planReviewState = undefined
+      this.postPlanReview()
+    }
     const inlineWaitID = entry.inlineFileCandidates
       ? this.inlineDiff.start(sid, entry.inlineFileCandidates)
       : undefined
@@ -4894,6 +4980,7 @@ export class ConversationController implements vscode.Disposable {
           modelID: parsed.modelID,
         })
       } else {
+        this.staleIdleUntil = Date.now() + 5000
         await bridge.prompt(sid, {
           parts: entry.parts,
           providerID: parsed.providerID,
@@ -4903,13 +4990,53 @@ export class ConversationController implements vscode.Disposable {
         })
       }
     } catch (err) {
-      this.liveTurnVariant = undefined
-      this.liveTurnAgent = undefined
+      this.staleIdleUntil = 0
+      // Se a volta anterior acabou entretanto, `busy` já está a `false`.
+      const stillRunning = steering && this.busy
+      this.liveTurnVariant = stillRunning ? previousVariant : undefined
+      this.liveTurnAgent = stillRunning ? previousAgent : undefined
       this.pendingUserMessages.discard(tempID)
       if (inlineWaitID !== undefined) this.inlineDiff.cancel(inlineWaitID)
-      this.busy = false
+      this.busy = stillRunning
       throw err
     }
+  }
+
+  /**
+   * Pára a volta actual e espera pelo `idle` dela ("Parar e enviar", T55).
+   * Sem a espera, o `idle` tardio do abort marcava a volta nova como
+   * acabada e drenava a fila por cima dela. Devolve `false` quando o abort
+   * falhou (a volta continua). O limite de 5 s cobre um `idle` que não
+   * chegue: o servidor aceita o prompt logo a seguir ao abort.
+   */
+  private async abortAndWaitIdle(bridge: IOpencodeBridge, sid: string): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const idle = new Promise<void>((resolve) => {
+      this.abortHandoff = resolve
+      timer = setTimeout(resolve, 5000)
+    })
+    this.staleIdleUntil = 0
+    try {
+      await bridge.abort(sid)
+      await idle
+      return true
+    } catch (err) {
+      this.output.appendLine(`[chat] abort antes de "Parar e enviar" falhou: ${errorMessage(err)}`)
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
+      this.abortHandoff = undefined
+    }
+  }
+
+  /** Erro de um envio: mostra-o e, se a volta anterior continua, repõe "a trabalhar". */
+  private postSendError(err: unknown): void {
+    this.post({ type: "error", message: errorMessage(err) })
+    this.post(
+      this.busy
+        ? { type: "status", state: "busy" }
+        : { type: "status", state: "error", message: errorMessage(err) },
+    )
   }
 
   /**
@@ -4920,21 +5047,38 @@ export class ConversationController implements vscode.Disposable {
    * ou removido) não faz nada.
    */
   private async sendQueuedNow(id: string): Promise<void> {
-    const entry = this.messageQueue.take(id)
-    if (!entry) return
-    this.postQueue()
-    if (this.messageQueue.paused) this.messageQueue.resume()
+    const queued = this.messageQueue.get(id)
+    if (!queued) return
+    // O servidor recusa `shell` a meio de uma volta (`SessionBusyError`).
+    if (this.busy && queued.shellCommand !== undefined) {
+      this.post({
+        type: "error",
+        message: "Um comando de shell só corre quando o agente acabar. Fica em fila.",
+      })
+      return
+    }
+    let taken: { entry: QueuedSend; index: number } | undefined
     try {
       await this.ensureConnected()
       const bridge = this.bridge
       const sid = this.sessionID
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
+      const index = this.messageQueue.indexOf(id)
+      const entry = this.messageQueue.take(id)
+      if (!entry) return
+      taken = { entry, index }
+      if (this.messageQueue.paused) this.messageQueue.resume()
+      this.postQueue()
       await this.deliverPrompt(bridge, sid, entry)
       this.post({ type: "redoAvailable", available: false })
     } catch (err) {
       this.output.appendLine(`[chat] envio imediato da fila falhou: ${errorMessage(err)}`)
-      this.post({ type: "error", message: errorMessage(err) })
-      this.post({ type: "status", state: "error", message: errorMessage(err) })
+      // A mensagem não saiu: volta ao lugar dela, com a fila em pausa.
+      if (taken && this.messageQueue.restore(taken.entry, taken.index)) {
+        if (!this.busy) this.messageQueue.pause()
+        this.postQueue()
+      }
+      this.postSendError(err)
     }
   }
 
@@ -4949,18 +5093,8 @@ export class ConversationController implements vscode.Disposable {
     const entry = this.messageQueue.take(id)
     if (!entry) return
     this.postQueue()
-    // As parts da fotografia seguem a ordem dos chips (ficheiro/imagem →
-    // part `file`, selecção → part `text`): casa-se por ordem e tipo, para
-    // o chip voltar com a part exacta com que foi enfileirado.
-    const fileParts = entry.parts.filter((p) => p.type === "file")
-    const textParts = entry.parts.filter((p) => p.type === "text")
-    let fileIdx = 0
-    let textIdx = 0
-    for (const chip of entry.chips) {
-      const part =
-        chip.kind === "selection" ? textParts[textIdx++] : fileParts[fileIdx++]
-      if (!part) continue
-      this.chips.set(chip.id, { chip: { ...chip }, part })
+    for (const item of entry.chipParts ?? []) {
+      this.chips.set(item.chip.id, { ...item, chip: { ...item.chip } })
     }
     this.postChips()
     this.post({ type: "queuedEdit", text: entry.text, chips: entry.chips.map((c) => ({ ...c })) })
@@ -6758,7 +6892,10 @@ export class ConversationController implements vscode.Disposable {
       (ev.kind === "questionResolved" && this.questions.has(ev.questionID))
     // Eventos sem sessão só valem enquanto está ocupado.
     if (!subagentResolution && (sid === undefined ? !this.busy : sid !== this.sessionID)) return
+    if (ev.kind === "error" && !isAbortError(ev)) this.staleIdleUntil = 0
     if (ev.kind === "status") {
+      if (ev.state === "busy") this.staleIdleUntil = 0
+      else if (Date.now() < this.staleIdleUntil) return
       this.busy = ev.state === "busy"
       this.setServerActivity(ev.state === "busy" ? "busy" : "ready")
     }
@@ -6768,25 +6905,17 @@ export class ConversationController implements vscode.Disposable {
     // mensagem seguinte para o mesmo modelo esgotado. A decisão é pura
     // (`shouldPauseQueueOnError`); aqui só se aplica. O webview fica a saber
     // com o `queueChanged` que vem a seguir ao erro mostrado.
-    // O abort do "Parar e enviar" (T55) também faz o servidor emitir um
-    // `session.error` com `MessageAbortedError` e um `idle` a seguir: nesse
-    // `idle` a fila não pode drenar a mensagem seguinte por cima do envio
-    // novo que o próprio "Parar e enviar" acabou de entregar (a volta dele
-    // é a que está a correr). Por isso o erro de abort pausa a fila tal como
-    // o de quota, e o retomar é o dreno normal quando a volta nova acaba
-    // (`resume` no próximo `send` à mão, ou o `idle` dela com a pausa
-    // levantada pelo `sendQueuedNow`/dreno). Na prática: pausar aqui impede
-    // o dreno duplicado; a fila retoma no `idle` a sério da volta nova
-    // porque o `send` do "Parar e enviar" já levantou a pausa ao enviar.
+    // Um abort nunca pausa: o "Parar" já limpou a fila, e no "Parar e
+    // enviar" (T55) ela continua sozinha no `idle` da mensagem nova.
     const pausesQueue =
       ev.kind === "error" &&
-      (shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError }) ||
-        isAbortError(ev))
-    if (pausesQueue) {
-      this.messageQueue.pause()
-      // A volta que este erro cancelou não abre diff nenhum no fim (T22):
-      // a espera mais antiga desta sessão cai já, antes do `idle` a seguir.
-      if (ev.kind === "error" && ev.sessionID) this.inlineDiff.dropOldest(ev.sessionID)
+      !ev.aborted &&
+      shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError })
+    if (pausesQueue) this.messageQueue.pause()
+    // A volta que este erro cancelou não abre diff nenhum no fim (T22):
+    // a espera mais antiga desta sessão cai já, antes do `idle` a seguir.
+    if (ev.kind === "error" && ev.sessionID && (pausesQueue || (ev.aborted && ev.sessionError))) {
+      this.inlineDiff.dropOldest(ev.sessionID)
     }
     this.forward(ev)
     if (pausesQueue) this.postQueue()
@@ -6802,9 +6931,11 @@ export class ConversationController implements vscode.Disposable {
       // Fim de um turno Plan com texto (T56): mostra a barra de revisão
       // com o plano acabado de chegar — antes do dreno, para o próximo
       // envio não apagar o estado por baixo da leitura do histórico.
-      void this.notePlanTurnFinished()
+      const handoff = this.abortHandoff
+      if (!handoff) void this.notePlanTurnFinished()
       this.liveTurnAgent = undefined
-      void this.drainQueue()
+      if (handoff) handoff()
+      else void this.drainQueue()
     }
   }
 
@@ -6981,7 +7112,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * Só com shell integration activo é que há saída para ler; sem ela, o
    * anexo cai para a selecção do terminal quando existe.
    */
-  readonly terminalLines = new Map<vscode.Terminal, string[]>()
+  private readonly terminalRaw = new Map<vscode.Terminal, string>()
   private readonly termStartSub: vscode.Disposable
   private readonly exitSub: vscode.Disposable
   private readonly terminalCloseSub: vscode.Disposable
@@ -7014,13 +7145,12 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         })
       }
     })
-    this.terminalLines = new Map()
     this.termStartSub = vscode.window.onDidStartTerminalShellExecution((event) => {
       void this.captureTerminalExecution(event.terminal, event.execution)
     })
     this.terminalCloseSub = vscode.window.onDidCloseTerminal((terminal) => {
       if (terminal === this.codeTerminal) this.codeTerminal = undefined
-      this.terminalLines.delete(terminal)
+      this.terminalRaw.delete(terminal)
     })
     // Decorações/CodeLens (T38) agregadas: o gestor pinta a união das
     // conversas e cada clique volta ao controlador dono do ficheiro.
@@ -7041,21 +7171,32 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     )
   }
 
+  /** Últimas linhas da saída capturada de um terminal (T58), sem sequências ANSI. */
+  terminalOutputLines(terminal: vscode.Terminal): string[] {
+    return stripAnsi(this.terminalRaw.get(terminal) ?? "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .split("\n")
+      .filter((l) => l.trim() !== "")
+      .slice(-TERMINAL_MAX_LINES)
+  }
+
   /** Lê a saída de um comando do terminal (T58) e guarda as últimas linhas. */
   private async captureTerminalExecution(
     terminal: vscode.Terminal,
     execution: vscode.TerminalShellExecution,
   ): Promise<void> {
     try {
-      let buf = ""
-      for await (const data of execution.read()) buf += data
-      const lines = buf.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")
-      // O último elemento vazio (newline final) não é uma linha de saída.
-      if (lines.length && lines[lines.length - 1] === "") lines.pop()
-      const clean = lines.map((l) => stripAnsi(l)).filter((l) => l !== "")
-      if (!clean.length) return
-      const prev = this.terminalLines.get(terminal) ?? []
-      this.terminalLines.set(terminal, [...prev, ...clean].slice(-TERMINAL_MAX_LINES))
+      // Guarda ao ritmo da leitura e só a cauda: um servidor de
+      // desenvolvimento não acaba nunca e a saída dele já serve a meio.
+      for await (const data of execution.read()) {
+        if (this.disposed) return
+        const raw = (this.terminalRaw.get(terminal) ?? "") + data
+        this.terminalRaw.set(
+          terminal,
+          raw.length > TERMINAL_RAW_MAX * 2 ? raw.slice(-TERMINAL_RAW_MAX) : raw,
+        )
+      }
     } catch {
       // Sem leitura possível: o anexo cai para a selecção do terminal.
     }
@@ -7300,6 +7441,10 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     let nextPatch = patch
     if (patch.archived === true) {
       nextPatch = { ...patch, pinned: false }
+    } else if (patch.archived === false) {
+      // Desarquivada à mão conta como usada agora: sem isto a limpeza
+      // seguinte voltava a arquivá-la.
+      nextPatch = { ...patch, restoredAt: Date.now() }
     }
     const next = withSessionMeta(this.sessionMeta, sym, nextPatch)
     this.persistSessionMeta(next)

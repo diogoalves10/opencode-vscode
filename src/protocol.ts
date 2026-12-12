@@ -628,8 +628,8 @@ export type FromWebview =
   /**
    * Item escolhido no menu `@` (T58), já resolvido: `file` anexa como
    * `addFileChip`; `folder` anexa a lista de ficheiros da pasta (capped,
-   * com aviso em pt-PT quando cortada); `symbol` revalida o símbolo contra
-   * `find.symbols` e anexa o ficheiro com a linha; `terminal`/`problems`/
+   * com aviso em pt-PT quando cortada); `symbol` valida que o caminho é do
+   * projeto e anexa o ficheiro com a linha; `terminal`/`problems`/
    * `problemsAll` fotografam o estado actual na extensão. O webview só
    * manda o item que a extensão lhe deu (value/symbol/line), nunca monta
    * textos de prompt.
@@ -822,8 +822,8 @@ export type FromWebview =
     * extensão nunca lê o editor por baixo.
     */
    | { type: "openPlanReview"; messageID: string }
-   | { type: "implementPlan"; messageID: string; text: string; modelID: string; agent: AgentName }
-   | { type: "sendPlanFeedback"; messageID: string; text: string; modelID: string; agent: AgentName }
+   | { type: "implementPlan"; messageID: string; modelID: string; agent: AgentName }
+   | { type: "sendPlanFeedback"; messageID: string; modelID: string; agent: AgentName }
    | { type: "rejectPlan"; messageID: string }
 
 /**

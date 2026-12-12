@@ -19,7 +19,7 @@ import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMcpServers } from "./core/mcp"
 import type { McpServerConfig } from "./core/mcp"
-import { toFileFolderMentionItems, toMentionResults, toSymbolMentionItems } from "./core/mentions"
+import { toFileFolderMentionItems, toMentionResults } from "./core/mentions"
 import { toQuestionRequest, toQuestionResolved } from "./core/questions"
 import { revertMessageIDOf, sliceBeforeRevert, toProjectSlashCommands } from "./core/slash"
 import { toSessionSummaries, toSessionSummary } from "./core/sessions"
@@ -49,6 +49,11 @@ import type {
 } from "./protocol"
 
 const BACKOFF_MS = [1000, 2000, 5000]
+
+/** Uma volta parada chega como `MessageAbortedError`, na sessão e na mensagem. */
+function isAbortedError(err: unknown): boolean {
+  return (err as { name?: unknown } | undefined)?.name === "MessageAbortedError"
+}
 
 export class OpencodeBridge implements IOpencodeBridge {
   private readonly client: OpencodeClient
@@ -325,13 +330,6 @@ export class OpencodeBridge implements IOpencodeBridge {
     const res = await this.client.find.files({ query: { ...this.query, query, dirs: "true" } })
     if (res.error || !res.data) throw new Error(`Não foi possível procurar ficheiros: ${errText(res.error)}`)
     return toFileFolderMentionItems(res.data)
-  }
-
-  async findSymbols(query: string) {
-    // T58: `find.symbols` do SDK v1 (GET /find/symbol): símbolos do workspace.
-    const res = await this.client.find.symbols({ query: { ...this.query, query } })
-    if (res.error || !res.data) throw new Error(`Não foi possível procurar símbolos: ${errText(res.error)}`)
-    return toSymbolMentionItems(res.data)
   }
 
   async summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void> {
@@ -933,6 +931,7 @@ export class OpencodeBridge implements IOpencodeBridge {
             sessionID: info.sessionID,
             message,
             errorKind: classifyRetry(message),
+            ...(isAbortedError(err) ? { aborted: true } : {}),
           })
         }
         return out
@@ -1059,6 +1058,7 @@ export class OpencodeBridge implements IOpencodeBridge {
             message,
             errorKind: classifyRetry(message),
             sessionError: true,
+            ...(isAbortedError(ev.properties.error) ? { aborted: true } : {}),
           },
         ]
       }

@@ -92,14 +92,16 @@ export function lastPlanTurn(
  * Nome do documento untitled do plano: `plan-<curto>.md`, onde `<curto>`
  * são os primeiros 8 caracteres alfanuméricos do id da sessão (sem o
  * prefixo `ses_` quando ele existe). Id vazio ou ilegível cai para
- * `plan-sessao.md`.
+ * `plan-sessao.md`. Com `messageID`, junta os últimos 6 caracteres dele:
+ * cada plano da sessão tem o seu documento.
  */
-export function planDocumentName(sessionID: unknown): string {
+export function planDocumentName(sessionID: unknown, messageID?: unknown): string {
   const raw = typeof sessionID === "string" ? sessionID.trim() : ""
   const withoutPrefix = raw.replace(/^ses_/i, "")
   const alnum = withoutPrefix.replace(/[^0-9a-zA-Z]/g, "")
   const short = alnum.slice(0, 8) || "sessao"
-  return `plan-${short}.md`
+  const turn = typeof messageID === "string" ? messageID.replace(/[^0-9a-zA-Z]/g, "").slice(-6) : ""
+  return turn ? `plan-${short}-${turn}.md` : `plan-${short}.md`
 }
 
 /**

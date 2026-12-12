@@ -264,3 +264,15 @@ test("sessionsToAutoArchive: inativas há pelo menos N dias; fixadas/abertas/arq
   assert.deepEqual(sessionsToAutoArchive(list, -1, [], now), [])
   assert.deepEqual(sessionsToAutoArchive([], 30, [], now), [])
 })
+
+test("desarquivada à mão não volta a ser arquivada pela limpeza seguinte", () => {
+  const day = 86_400_000
+  const now = 100 * day
+  const list = [1, 2, 3].map((n) => summary(`s${n}`, `s${n}`, n * day))
+  let meta = withSessionMeta({}, "s1", { archived: true })
+  meta = withSessionMeta(meta, "s1", { archived: false, restoredAt: now })
+  const organized = mergeSessionMeta(list, meta)
+  assert.deepEqual(sessionsToRetain(organized, 2), ["s2"])
+  assert.deepEqual(sessionsToAutoArchive(organized, 30, [], now), ["s2", "s3"])
+  assert.equal(withSessionMeta(meta, "s1", { archived: true }).s1.restoredAt, undefined)
+})

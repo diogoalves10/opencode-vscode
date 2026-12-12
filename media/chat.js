@@ -4009,7 +4009,7 @@
       feedbackBtn.type = "button"
       feedbackBtn.title = "Enviar as alterações e os comentários do documento ao agente, para rever o plano"
       feedbackBtn.addEventListener("click", () =>
-        post({ type: "sendPlanFeedback", messageID: review.messageID, text: "", modelID: S.model, agent: S.agent || "build" }),
+        post({ type: "sendPlanFeedback", messageID: review.messageID, modelID: S.model, agent: S.agent || "build" }),
       )
       bar.append(feedbackBtn)
     }
@@ -4017,7 +4017,7 @@
     implementBtn.type = "button"
     implementBtn.title = "Sair do Plan e implementar o plano do documento"
     implementBtn.addEventListener("click", () =>
-      post({ type: "implementPlan", messageID: review.messageID, text: "", modelID: S.model, agent: S.agent || "build" }),
+      post({ type: "implementPlan", messageID: review.messageID, modelID: S.model, agent: S.agent || "build" }),
     )
     const rejectBtn = h("button", "btn danger plan-review-btn", "Rejeitar")
     rejectBtn.type = "button"
@@ -5556,8 +5556,12 @@
         // "Editar" de um item em fila (T55): o texto volta ao input e os
         // chips voltam como chips normais (a extensão já os repôs no seu
         // mapa; aqui só se pinta o texto — os chips chegam no `chips` a
-        // seguir). O rascunho actual do input é substituído.
-        input.value = typeof m.text === "string" ? m.text : ""
+        // seguir). Um rascunho já escrito no input fica a seguir ao texto.
+        {
+          const text = typeof m.text === "string" ? m.text : ""
+          const draft = S.shellMode || text.startsWith("! ") ? "" : input.value.trim()
+          input.value = draft ? (text ? text + "\n\n" + draft : draft) : text
+        }
         if (input.value.startsWith("! ")) {
           // Item de shell (T48): volta em modo shell com o comando limpo.
           applyShellMode(true)

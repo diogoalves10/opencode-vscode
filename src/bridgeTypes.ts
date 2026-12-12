@@ -143,6 +143,8 @@ export type BridgeEvent =
       message: string
       errorKind?: "quota" | "rate" | "other"
       sessionError?: boolean
+      /** A volta foi parada (`MessageAbortedError`): não é uma falha (T55). */
+      aborted?: boolean
     }
   | { kind: "disconnected" }
   /** Primeiro evento recebido depois de uma (re)ligação: o controlador deve ressincronizar. */
@@ -255,13 +257,6 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * cliente real implementa-o sempre.
    */
   findFilesAndFolders?(query: string): Promise<UiMentionItem[]>
-  /**
-   * Símbolos do workspace que correspondem à query (T58): `find.symbols`
-   * do SDK v1 (`GET /find/symbol`), já convertidos para itens do menu `@`
-   * (nome, tipo em pt-PT, container quando conhecido e ficheiro). Opcional
-   * para os fakes antigos; o cliente real implementa-o sempre.
-   */
-  findSymbols?(query: string): Promise<UiMentionItem[]>
   /** `/compact`: resume a sessão com o modelo dado (`session.summarize`). */
   summarizeSession(sessionID: string, providerID: string, modelID: string): Promise<void>
   /** `/undo`: reverte a partir da mensagem dada (`session.revert`); repõe ficheiros do projeto inteiro. */

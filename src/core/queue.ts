@@ -47,6 +47,12 @@ export interface QueuedSend {
   chips: ContextChip[]
   parts: QueuedPromptPart[]
   /**
+   * Os mesmos chips com as parts de cada um (T55), para "Editar" os devolver
+   * ao compositor exactamente como estavam: um chip pode ter mais do que uma
+   * part (símbolo, pasta). Só na extensão.
+   */
+  chipParts?: { chip: ContextChip; part: QueuedPromptPart; extraParts?: QueuedPromptPart[] }[]
+  /**
    * Candidatos de caminho do alvo quando a mensagem vem do chat inline
    * (T22): só na extensão, nunca para o webview (`toQueuedMessage` não o
    * projeta) — é com eles que, ao entregar a mensagem, se regista a espera
@@ -224,7 +230,9 @@ export class MessageQueue {
    */
   enqueue(entry: QueuedSend): boolean {
     if (!entry || !entry.id || !entry.sessionID) return false
-    if (typeof entry.text !== "string" || entry.text.trim() === "") return false
+    if (typeof entry.text !== "string") return false
+    // Sem texto só entra quando leva anexos (ex.: só uma imagem, T51).
+    if (entry.text.trim() === "" && entry.chips.length === 0) return false
     if (this.sessionID === undefined) this.sessionID = entry.sessionID
     if (entry.sessionID !== this.sessionID) return false
     if (this.items.some((e) => e.id === entry.id)) return false
@@ -274,6 +282,19 @@ export class MessageQueue {
     const idx = this.items.findIndex((e) => e.id === id)
     if (idx < 0) return undefined
     return this.items.splice(idx, 1)[0]
+  }
+
+  /**
+   * Devolve à fila, na posição dada, uma mensagem tirada com `take` cujo
+   * envio falhou (T55). Não faz nada se a sessão mudou entretanto ou se o
+   * id já lá está.
+   */
+  restore(entry: QueuedSend, index: number): boolean {
+    if (entry.sessionID !== this.sessionID) return false
+    if (this.items.some((e) => e.id === entry.id)) return false
+    const at = Math.max(0, Math.min(Math.trunc(index) || 0, this.items.length))
+    this.items.splice(at, 0, entry)
+    return true
   }
 
   /**

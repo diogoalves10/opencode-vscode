@@ -389,3 +389,22 @@ test("MessageQueue.get/indexOf: consulta sem tirar (decisão antes de entregar)"
   assert.equal(queue.indexOf("inexistente"), -1)
   assert.equal(queue.size, 2)
 })
+
+test("restore devolve à posição original uma mensagem cujo envio falhou", () => {
+  const q = new MessageQueue()
+  for (const id of ["a", "b", "c"]) q.enqueue(entry(id))
+  const taken = q.take("b")
+  assert.ok(taken)
+  assert.equal(q.restore(taken, 1), true)
+  assert.deepEqual(q.list().map((m) => m.id), ["a", "b", "c"])
+  assert.equal(q.restore(taken, 1), false)
+  q.setSession("outra")
+  assert.equal(q.restore(taken, 0), false)
+})
+
+test("enqueue aceita só anexos sem texto, mas não uma mensagem vazia", () => {
+  const q = new MessageQueue()
+  assert.equal(q.enqueue(entry("vazia", { text: "", chips: [] })), false)
+  const chip = { id: "c1", label: "imagem.png", kind: "image" as const }
+  assert.equal(q.enqueue(entry("imagem", { text: "", chips: [chip] })), true)
+})

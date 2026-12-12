@@ -330,6 +330,8 @@ This repo will be published on GitHub under MIT.
 
 Goal: the chat offers the union of the Claude Code and GitHub Copilot Chat features. Source of truth for the gap list: `harness/runs/R01.md` (gap numbers G1–G26 below refer to its table). Where both products have the feature with different shapes, take the union of behaviours (e.g. Copilot's Queue/Steer/Stop-and-send plus Claude Code's deliver-after-tool-calls). Rules for every task: UI text pt-PT, code/comments/tests in English for new files (existing files keep their language), pure logic in `src/core/` with `node --test` unit tests, no new runtime dependencies, text-only rendering (no `innerHTML` with server or user text), real-server probes only in a temp folder outside git.
 
+Status (2026-12-12): T47–T58 merged, reviewed and installed. Next: T59 and T60, then wave 4 (T61–T72).
+
 Waves (each wave is planned in detail before it is dispatched):
 - Wave 1 (backend ready, small): T47 fork + rename (G7), T48 `!` shell mode (G5), T49 find in conversation + prompt navigation (G9), T50 response copy/export/bookmarks (G22).
 - Wave 2: T51 image attachments (G4), T52 custom primary agents picker + `/agents` (G2), T53 MCP management panel `/mcp` (G1), T54 edit a previous request and resend (G8).

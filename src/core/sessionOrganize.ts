@@ -20,6 +20,8 @@ export interface SessionMeta {
   archived?: boolean
   pinned?: boolean
   group?: string
+  /** Quando foi desarquivada à mão (ms): conta como actividade na retenção. */
+  restoredAt?: number
 }
 
 /** Chave em `workspaceState` dos metadados de organização das sessões. */
@@ -30,6 +32,13 @@ export interface OrganizedSession extends SessionSummary {
   archived: boolean
   pinned: boolean
   group?: string
+  restoredAt?: number
+}
+
+/** Última actividade para a retenção: o uso ou o desarquivar à mão. */
+function retentionTime(s: OrganizedSession): number {
+  const at = Number.isFinite(s.updatedAt) && s.updatedAt > 0 ? s.updatedAt : 0
+  return at === 0 ? at : Math.max(at, s.restoredAt ?? 0)
 }
 
 /** Uma linha do QuickPick: separador de secção ou sessão concreta. */
@@ -81,7 +90,10 @@ export function cleanSessionMeta(raw: unknown): Record<string, SessionMeta> {
     if (meta.pinned === true) clean.pinned = true
     const group = cleanGroup(meta.group)
     if (group) clean.group = group
-    if (clean.archived || clean.pinned || clean.group) out[id] = clean
+    if (!clean.archived && typeof meta.restoredAt === "number" && meta.restoredAt > 0) {
+      clean.restoredAt = meta.restoredAt
+    }
+    if (clean.archived || clean.pinned || clean.group || clean.restoredAt) out[id] = clean
   }
   return out
 }
@@ -114,7 +126,9 @@ export function withSessionMeta(
     if (group) next.group = group
     else delete next.group
   }
-  if (next.archived || next.pinned || next.group) out[id] = next
+  if (typeof patch.restoredAt === "number" && patch.restoredAt > 0) next.restoredAt = patch.restoredAt
+  if (next.archived) delete next.restoredAt
+  if (next.archived || next.pinned || next.group || next.restoredAt) out[id] = next
   else delete out[id]
   return out
 }
@@ -158,6 +172,7 @@ export function mergeSessionMeta(
       pinned: m.pinned === true && m.archived !== true,
     }
     if (m.group) merged.group = m.group
+    if (m.restoredAt) merged.restoredAt = m.restoredAt
     return merged
   })
 }
@@ -294,7 +309,7 @@ export function sessionsToRetain(
       visible.filter((s) => guarded.has(s.id) || s.pinned).length,
   )
   let slots = slots0
-  const ordered = sortOrganized(visible)
+  const ordered = sortOrganized(visible.map((s) => ({ ...s, updatedAt: retentionTime(s) })))
   const out: string[] = []
   for (const s of ordered) {
     if (guarded.has(s.id) || s.pinned) continue
@@ -334,7 +349,7 @@ export function sessionsToAutoArchive(
   const out: string[] = []
   for (const s of sessions) {
     if (!s || s.archived || s.pinned || guarded.has(s.id)) continue
-    const at = Number.isFinite(s.updatedAt) && s.updatedAt > 0 ? s.updatedAt : 0
+    const at = retentionTime(s)
     if (at === 0 || at > cutoff) continue
     out.push(s.id)
   }

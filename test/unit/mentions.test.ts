@@ -355,14 +355,24 @@ test("toSymbolMentionItems converts find.symbols output", () => {
 })
 
 test("toFileFolderMentionItems splits files and folders, merge dedupes", () => {
-  const items = toFileFolderMentionItems(["src/a.ts", "src", "docs/", "README.md", "../fora.ts"])
+  const items = toFileFolderMentionItems(["src/a.ts", "src\\", "docs/", "README.md", "Makefile", "../fora.ts"])
   assert.deepEqual(
     items.map((i) => i.kind),
-    ["file", "folder", "folder", "file"],
+    ["file", "folder", "folder", "file", "file"],
   )
   const merged = mergeMentionItems(items, items, [])
-  assert.equal(merged.length, 4)
-  assert.deepEqual(mentionItemsToFiles(items), ["src/a.ts", "README.md"])
+  assert.equal(merged.length, 5)
+  assert.deepEqual(mentionItemsToFiles(items), ["src/a.ts", "README.md", "Makefile"])
+})
+
+test("mergeMentionItems keeps several symbols of the same file", () => {
+  const at = (name: string, line: number) => ({
+    name,
+    kind: 12,
+    location: { uri: "src/a.ts", range: { start: { line } } },
+  })
+  const symbols = toSymbolMentionItems([at("um", 0), at("dois", 4)])
+  assert.equal(mergeMentionItems([], [], [...symbols, ...symbols]).length, 2)
 })
 
 test("chipCategoryIcon covers the new kinds", () => {

@@ -432,8 +432,7 @@ export function toSymbolMentionItems(raw: unknown, limit: number = MENTION_CATEG
 /**
  * Converte a resposta de `find.files` com `dirs: "true"` (T58) em itens do
  * menu `@`: ficheiros e pastas, marcados com `UiMentionItem.kind`. Uma
- * pasta detecta-se pelo `/` final ou pela ausência de extensão no nome
- * base — o servidor não distingue no array de strings.
+ * pasta detecta-se pelo separador final que o servidor lhe põe.
  */
 export function toFileFolderMentionItems(raw: unknown): UiMentionItem[] {
   const paths = toMentionResults(raw, MENTION_MAX_RESULTS)
@@ -446,9 +445,9 @@ export function toFileFolderMentionItems(raw: unknown): UiMentionItem[] {
 }
 
 function folderPathKind(p: string): "folder" | "file" {
-  if (p.endsWith("/")) return "folder"
-  const base = p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1)
-  return /\.[A-Za-z]\w{0,9}$/.test(base) ? "file" : "folder"
+  // O servidor marca as pastas com o separador no fim (sonda 1.19.6);
+  // sem ele é ficheiro, mesmo sem extensão (Makefile, LICENSE).
+  return p.endsWith("/") ? "folder" : "file"
 }
 
 /** Junta as categorias do menu `@` (T58) por esta ordem: imediatos, ficheiros/pastas, símbolos. */
@@ -460,7 +459,11 @@ export function mergeMentionItems(
   const out: UiMentionItem[] = []
   const seen = new Set<string>()
   for (const item of [...immediate, ...filesFolders, ...symbols]) {
-    const key = `${item.kind}:${item.value ?? item.label}`
+    // Vários símbolos do mesmo ficheiro partilham o `value` (o caminho).
+    const key =
+      item.kind === "symbol"
+        ? `symbol:${item.value}:${item.symbol}:${item.line}`
+        : `${item.kind}:${item.value ?? item.label}`
     if (seen.has(key)) continue
     seen.add(key)
     out.push(item)
