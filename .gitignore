@@ -5,3 +5,4 @@ dist/
 harness/.tmp/
 harness/runs/*.json
 harness/runs/*.log
+harness/runs/*-console.txt
