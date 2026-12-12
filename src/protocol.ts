@@ -455,6 +455,18 @@ export interface UiPlanReview {
   opened: boolean
 }
 
+// T59: side questions `/btw` — dissociable side card above the composer.
+/** Snapshot of the side-question card (T59): question, streamed answer text, state and auto-reject note. */
+export interface UiSideQuestion {
+  state: "busy" | "done" | "error"
+  question: string
+  text: string
+  reasoning?: string
+  error?: string
+  /** Set when the fork asked for a permission/question that was auto-rejected (read-only plan agent). */
+  autoRejected?: string
+}
+
 export interface PermissionRequest {
   id: string
   sessionID: string
@@ -541,6 +553,13 @@ export type FromWebview =
    * lista atual em `agentsChanged` sem trocar nada.
    */
   | { type: "setAgent"; agent?: string }
+  /**
+   * Clique na pílula do estilo de saída da barra do compositor (T70): a
+   * extensão abre o mesmo QuickPick do `/output-style` e confirma a escolha
+   * com `outputStyleChanged`. A pílula só aparece com estilo ≠ "Padrão"; a
+   * escolha vive na extensão (por sessão, em `workspaceState`).
+   */
+  | { type: "pickOutputStyle" }
   /**
    * Acção "Criar agente…" do bloco `/agents` (T52): a extensão pede o nome
    * num InputBox, abre (cria se faltar) `.opencode/agent/<nome>.md` com o
@@ -668,6 +687,18 @@ export type FromWebview =
    * desta sessão antes de chamar o servidor.
    */
   | { type: "revertToMessage"; messageID: string }
+  // T64: checkpoint variants from the rewind menu ("Voltar a este ponto" opens it):
+  // codeAndConversation posts revertToMessage above (unchanged); conversationOnly
+  // forks at the message and switches to the fork (files untouched); codeOnly
+  // undoes the file changes from that message onward (conversation kept, modal
+  // confirmation listing the files); summarizeFromHere forks, summarizes the fork
+  // with the current model and switches to it. The extension validates the id
+  // against the active session history and the variant before doing anything.
+  | {
+      type: "checkpointVariant"
+      messageID: string
+      variant: "conversationOnly" | "codeOnly" | "summarizeFromHere"
+    }
   /**
    * Botão "Ramificar aqui" de uma mensagem do utilizador (T47):
    * `session.fork` a partir dessa mensagem (exclusivo: o ramo fica com o
@@ -781,6 +812,13 @@ export type FromWebview =
    * antes de abrir.
    */
   | { type: "showSubagentTrace"; sessionID: string }
+  // T63: "Parar" de uma tarefa (botão na linha da tool task / lista do
+  // `/tasks`). `sessionID` é a sessão filha; a extensão valida-a contra
+  // os subagentes a correr desta conversa antes de abortar.
+  | { type: "stopTask"; sessionID: string }
+  // T63: clique na pílula "N tarefas" do compositor: a extensão abre o
+  // mesmo QuickPick do comando slash `/tasks`.
+  | { type: "openTasks" }
   /**
    * Clique na pílula do grafo (T45): sem grafo gera (extract + cluster-only)
    * e reinicia o servidor para o MCP ser apanhado; com grafo desactualizado
@@ -829,6 +867,8 @@ export type FromWebview =
    | { type: "implementPlan"; messageID: string; modelID: string; agent: AgentName }
    | { type: "sendPlanFeedback"; messageID: string; modelID: string; agent: AgentName }
    | { type: "rejectPlan"; messageID: string }
+   // T59: dismiss the side-question card; the extension deletes the fork.
+   | { type: "dismissSideQuestion" }
 
 /**
  * Estado do grafo do projeto (T45) para a pílula da barra do compositor,
@@ -849,6 +889,25 @@ export interface UiGraphState {
 }
 
 // ---------- Extensão -> Webview ----------
+// T63: resumo de uma tarefa em execução para a pílula "N tarefas" do
+// compositor e para a lista do `/tasks` (a lista completa e os botões
+// vivem na extensão; aqui só viaja a fotografia).
+export interface UiRunningTask {
+  kind: "subagent" | "bash"
+  /** Part da tool na sessão pai (o bloco a focar com "Ver"). */
+  partID: string
+  /** Mensagem dona da part. */
+  messageID: string
+  /** Título de uma linha (subagente ou comando bash), já limpo. */
+  title: string
+  /** Sessão filha, só nos subagentes com ligação conhecida já validada. */
+  sessionID?: string
+  /** Epoch (ms) em que a tarefa foi vista a correr pela primeira vez. */
+  startedAt?: number
+  /** Só subagentes com sessão conhecida: o único "Parar" que o servidor aceita. */
+  canStop: boolean
+}
+
 export type ToWebview =
   | {
       type: "init"
@@ -985,6 +1044,20 @@ export type ToWebview =
    */
   | { type: "scrollToMessage"; messageID: string }
   /**
+   * T63: tarefas em execução desta conversa (subagentes a correr e bash a
+   * correr), fotografia completa que substitui a anterior — alimenta a
+   * pílula "N tarefas" (escondida com a lista vazia) e os tempos da lista
+   * do `/tasks`. Vem do histórico reposto, das parts ao vivo e do
+   * temporizador de um minuto do webview (que só repinta textos).
+   */
+  | { type: "runningTasks"; tasks: UiRunningTask[] }
+  /**
+   * T63: rola o chat até ao bloco da part indicada (o "Ver" de uma tarefa
+   * da lista do `/tasks`): o webview expande a linha da tool e faz scroll
+   * até ela. Sem bloco visível, é ignorada.
+   */
+  | { type: "scrollToPart"; partID: string }
+  /**
    * Resultado local do `/tools` (T39): a lista de ferramentas do modelo
    * activo, para o bloco colapsável no fim do chat. Não é uma part nem uma
    * mensagem do servidor — cada invocação acrescenta um bloco novo.
@@ -1021,6 +1094,13 @@ export type ToWebview =
    * item original ficam na extensão — é o compositor actual que reenvia.
    */
   | { type: "queuedEdit"; text: string; chips: ContextChip[] }
+  /**
+   * Texto devolvido ao compositor quando uma nota de memória rápida (`#`,
+   * T66) não foi guardada (cancelamento ou falha de escrita): o webview
+   * repõe `text` no input SÓ se ele ainda estiver vazio, para o texto do
+   * utilizador nunca se perder nem pisar um rascunho novo.
+   */
+  | { type: "restoreDraft"; text: string }
   /** Tokens da última resposta contra o limite do modelo e custo acumulado da sessão (T15); substitui o anterior. */
   | { type: "contextUsage"; usage: ContextUsage }
   | { type: "chips"; chips: ContextChip[] }
@@ -1080,4 +1160,26 @@ export type ToWebview =
     * a extensão também a regista no canal de saída.
     */
    | { type: "noticeRow"; level: "info" | "warning"; text: string }
+   /**
+    * Cartão de pergunta lateral (T59, `/btw`): fotografia completa da
+    * resposta em streaming no fork; substitui a anterior. Ausente/`null`
+    * esconde o cartão (a mensagem `sideQuestion` com `card: null` fecha-o).
+    */
+   | { type: "sideQuestion"; card: UiSideQuestion | null }
+   /**
+    * Estilo de saída activo desta sessão (T70): id estável (`default`,
+    * `concise`, `explanatory`, `learning`, `custom:<ficheiro>`) e rótulo
+    * pt-PT já resolvido pela extensão (nome do ficheiro de estilo ou o
+    * incorporado). Substitui o anterior, como os `todos`/`bookmarks`; vai
+    * no `init`/ressincronização e depois de cada escolha. A pílula do
+    * compositor só aparece com estilo ≠ "Padrão" (`id !== "default"`).
+    */
+   | { type: "outputStyleChanged"; styleID: string; label: string }
+   /**
+    * Linha de estado personalizada (T70): primeira linha da saída do comando
+    * `opencodeChat.statusLine.command`, já limpa (ANSI fora, máx. 120
+    * caracteres) pela extensão — aqui só texto. Substitui a anterior;
+    * vazia/espaços escondem a linha na barra do compositor.
+    */
+   | { type: "statusLine"; text: string }
    | { type: "error"; message: string }

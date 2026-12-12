@@ -33,7 +33,12 @@ export type SlashKind =
   | "bookmarks"
   | "mcp"
   | "hooks"
+  | "memory"
   | "review-plan"
+  | "btw" // T59: side question
+  // T63: /tasks lists running subagents and bash tools (local only).
+  | "tasks"
+  | "output-style"
   | "command"
   | "unknown"
 
@@ -66,7 +71,12 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   bookmarks: "bookmarks",
   mcp: "mcp",
   hooks: "hooks",
+  memory: "memory",
   "review-plan": "review-plan",
+  btw: "btw", // T59: side question
+  // T63
+  tasks: "tasks",
+  "output-style": "output-style",
 }
 
 /** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
@@ -91,7 +101,13 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
   { name: "mcp", description: "Gerir servidores MCP", source: "builtin" },
   { name: "hooks", description: "Ver hooks do ciclo de vida", source: "builtin" },
+  { name: "memory", description: "Memória e regras do projeto", source: "builtin" },
   { name: "review-plan", description: "Rever plano", source: "builtin" },
+  // T59: side question (fork + plan agent, card above the composer)
+  { name: "btw", description: "Pergunta lateral sem entrar na conversa", source: "builtin" },
+  // T63
+  { name: "tasks", description: "Tarefas em execução", source: "builtin" },
+  { name: "output-style", description: "Escolher o estilo de saída", source: "builtin" },
 ]
 
 const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"

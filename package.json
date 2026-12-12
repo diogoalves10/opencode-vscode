@@ -136,6 +136,11 @@
         "command": "opencodeChat.nextCodeBlock",
         "title": "OpenCode: Bloco de código seguinte",
         "icon": "$(code)"
+      },
+      {
+        "command": "opencodeChat.newWorktreeConversation",
+        "title": "OpenCode: Nova conversa numa worktree",
+        "icon": "$(git-branch)"
       }
     ],
     "menus": {
@@ -174,6 +179,11 @@
         },
         {
           "command": "opencodeChat.showSessions",
+          "when": "view == opencodeChat.view",
+          "group": "navigation"
+        },
+        {
+          "command": "opencodeChat.newWorktreeConversation",
           "when": "view == opencodeChat.view",
           "group": "navigation"
         }
@@ -326,6 +336,11 @@
           "minimum": 0,
           "description": "Arquiva automaticamente (só nesta extensão) as sessões sem atividade há pelo menos este número de dias. 0 = desligado (omissão). Sessões fixadas e abertas nunca são arquivadas."
         },
+        "opencodeChat.notifyOnFinish": {
+          "type": "boolean",
+          "default": true,
+          "description": "Avisar com uma notificação \"Concluído: <título>\" quando uma conversa que não está visível acaba uma volta. \"Abrir\" na notificação mostra essa conversa. Uma notificação por volta; parar a volta com Parar/Esc não avisa."
+        },
         "opencodeChat.implicitContext": {
           "type": "boolean",
           "default": true,
@@ -352,8 +367,23 @@
           "type": "string",
           "default": "~\\.graphify\\venv\\Scripts\\graphify.exe",
           "description": "Caminho do executável do graphify (venv própria). Vazio (\"\") = procurar \"graphify\" no PATH. O servidor MCP usado é o graphify-mcp.exe ao lado deste executável."
+        },
+        "opencodeChat.statusLine.command": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Comando da linha de estado personalizada (T70), corrido no fim de cada turno e quando o modelo ou a sessão muda. Recebe um JSON no stdin (modelo, agente, modo, sessão, contexto %, custo, cwd, ramo git) e a primeira linha da saída (sem ANSI, máx. 120 caracteres) aparece na barra do compositor. Vazio = sem linha de estado. 2 s de limite."
         }
       }
+    }
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Não suportada em workspaces não confiáveis: o servidor OpenCode executa comandos e ferramentas de ficheiro.",
+      "restrictedConfigurations": [
+        "opencodeChat.statusLine.command"
+      ]
     }
   },
   "scripts": {

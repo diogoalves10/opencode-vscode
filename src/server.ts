@@ -36,7 +36,20 @@ export class OpencodeServer implements IOpencodeServer {
   /** Processo que o próprio stop() está a terminar (saída esperada). */
   private readonly stopping = new WeakSet<ChildProcess>()
 
-  constructor(private readonly output: vscode.OutputChannel) {}
+  /**
+   * T67: `explicitPort` pins this server to one port (a worktree server
+   * gets a free port allocated by the extension). Without it, the main
+   * server keeps reading `opencodeChat.port` exactly as before.
+   */
+  constructor(
+    private readonly output: vscode.OutputChannel,
+    private readonly explicitPort?: number,
+  ) {}
+
+  /** T67: the fixed port of this server, when one was given at construction. */
+  get fixedPort(): number | undefined {
+    return this.explicitPort
+  }
 
   get running(): boolean {
     return this.proc !== undefined && this.proc.exitCode === null && this.started !== undefined
@@ -61,7 +74,9 @@ export class OpencodeServer implements IOpencodeServer {
   private async doStart(cwd: string): Promise<Started> {
     const cfg = vscode.workspace.getConfiguration("opencodeChat")
     const binary = cfg.get<string>("binaryPath", "opencode") || "opencode"
-    const port = cfg.get<number>("port", 4096)
+    // T67: an explicit port (worktree servers) wins; the main server
+    // keeps reading the setting (4096) as before.
+    const port = this.explicitPort ?? cfg.get<number>("port", 4096)
 
     if (await portInUse(port)) {
       throw new Error(

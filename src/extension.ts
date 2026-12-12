@@ -23,6 +23,9 @@ import { realPathResolver } from "./fsPaths"
 import { OpencodeBridge } from "./opencodeClient"
 import { OpencodeServer } from "./server"
 import { registerTestCommands } from "./testCommands"
+import { queueModalAnswers } from "./testHooks"
+// T67: conversas isoladas em worktrees (servidor dedicado por worktree).
+import { WorktreeManager } from "./worktrees"
 
 /**
  * `true` só no bundle de integração: é substituído pelo `define` do
@@ -33,6 +36,8 @@ import { registerTestCommands } from "./testCommands"
 declare const __OPENCODE_TEST__: boolean
 
 let server: OpencodeServer | undefined
+// T67: gestor das worktrees (servidores dedicados); parado no deactivate.
+let worktrees: WorktreeManager | undefined
 
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("OpenCode Chat")
@@ -59,6 +64,15 @@ export function activate(context: vscode.ExtensionContext): void {
   )
   const provider = new ChatViewProvider(runtime, context)
   const panels = new ChatPanelManager(runtime, context)
+  // T67: conversas em worktrees — um `OpencodeServer` dedicado por
+  // worktree (porta livre) e um segundo `ChatRuntime` com a raiz da
+  // worktree como cwd; entra nas subscrições para parar tudo no fim.
+  worktrees = new WorktreeManager({
+    context,
+    output,
+    mainRuntime: runtime,
+    makeBridge: (baseUrl, password, directory) => new OpencodeBridge(baseUrl, password, directory, output),
+  })
   // Servidor do agent-traces (T44): vive na runtime (o botão "Agentes" das
   // conversas usa-o) e entra nas subscrições para parar, no deactivate, só
   // o processo que esta extensão arrancou.
@@ -71,6 +85,9 @@ export function activate(context: vscode.ExtensionContext): void {
     provider,
     panels,
     statusBar,
+    // T67: os servidores de worktree param com a extensão (dispose
+    // abaixo + `stopAllServers` no deactivate).
+    worktrees,
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
@@ -119,6 +136,11 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.buildGraph", () => provider.buildGraph()),
     vscode.commands.registerCommand("opencodeChat.manageMcp", () => provider.manageMcp()),
     vscode.commands.registerCommand("opencodeChat.openInEditor", () => panels.openInEditor()),
+    // T67: nova conversa isolada numa worktree (ramo novo + servidor
+    // dedicado + separador do editor).
+    vscode.commands.registerCommand("opencodeChat.newWorktreeConversation", (branch?: unknown) =>
+      worktrees?.newWorktreeConversation(branch),
+    ),
     vscode.commands.registerCommand("opencodeChat.moveConversationToEditor", () =>
       panels.moveSidebarConversationToEditor(),
     ),
@@ -161,6 +183,15 @@ export function activate(context: vscode.ExtensionContext): void {
   const testRegistrar = __OPENCODE_TEST__ ? registerTestCommands : undefined
   if (testRegistrar && process.env.OPENCODE_CHAT_TEST === "1") {
     testRegistrar(provider, runtime, panels, context)
+    // T67: worktrees abertas (raiz, porta, servidor a correr) para a suite.
+    context.subscriptions.push(
+      vscode.commands.registerCommand("opencodeChat._test.worktrees", () => worktrees?.testSnapshot() ?? []),
+      vscode.commands.registerCommand("opencodeChat._test.worktreeSend", (args?: { text?: unknown; modelID?: unknown }) =>
+        worktrees?.testSendPrompt(String(args?.text ?? ""), String(args?.modelID ?? "")),
+      ),
+      // Respostas para os próximos diálogos modais (`showModal`), por ordem.
+      vscode.commands.registerCommand("opencodeChat._test.modalAnswers", (answers?: unknown) => queueModalAnswers(answers)),
+    )
   }
 }
 
@@ -529,5 +560,10 @@ export async function deactivate(): Promise<void> {
   // T44: para também o servidor do agent-traces se foi esta extensão que o
   // arrancou (o gestor está nas subscrições da runtime; aqui só o explicitamos
   // para a ordem ser clara — o `dispose` dele é o mesmo `stop`).
+  // T59: os forks de pergunta lateral são apagados no dispose de cada
+  // conversa (runtime nas subscrições) e os esquecidos na activação seguinte.
+  // T67: TODOS os servidores de worktree param aqui (e no dispose das
+  // subscrições) — nenhum `opencode serve` fica a correr após fechar.
+  await worktrees?.stopAllServers()
   await server?.stop()
 }

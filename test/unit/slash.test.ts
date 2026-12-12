@@ -337,6 +337,25 @@ test("parseSlash: /rename tem espécie rename, com e sem argumentos", () => {
   assert.deepEqual(parseSlash("/rename  Nome novo  "), { name: "rename", args: "Nome novo", kind: "rename" })
 })
 
+test("parseSlash: /btw é incorporado com a pergunta nos argumentos (T59)", () => {
+  assert.deepEqual(parseSlash("/btw"), { name: "btw", args: "", kind: "btw" })
+  assert.deepEqual(parseSlash("/btw porque falhou o teste?"), {
+    name: "btw",
+    args: "porque falhou o teste?",
+    kind: "btw",
+  })
+  assert.deepEqual(parseSlash("/BTW pergunta\nsegunda linha"), {
+    name: "BTW",
+    args: "pergunta\nsegunda linha",
+    kind: "btw",
+  })
+  assert.deepEqual(BUILTIN_SLASH_COMMANDS.find((c) => c.name === "btw"), {
+    name: "btw",
+    description: "Pergunta lateral sem entrar na conversa",
+    source: "builtin",
+  })
+})
+
 test("toProjectSlashCommands: fork/rename do projeto não colidem com os incorporados", () => {
   const project = toProjectSlashCommands([
     { name: "fork", description: "do projeto" },

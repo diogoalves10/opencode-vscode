@@ -70,6 +70,13 @@ export interface PromptArgs {
    * cast estreito e documentado, sem mudar para o SDK v2.
    */
   variant?: string
+  /**
+   * Instruções de estilo de saída (T70): texto do estilo activo da sessão,
+   * enviado como campo `system` do corpo (`SessionPromptData.body.system`
+   * do SDK v1, verificado). Só presente quando o estilo não é o "Padrão" —
+   * nunca uma string vazia.
+   */
+  system?: string
 }
 
 /** Argumentos de um comando do projeto (`session.command` do SDK v1). */
@@ -118,6 +125,12 @@ export type BridgeEvent =
   /** `question.replied` (com `answers`) ou `question.rejected` (sem). */
   | { kind: "questionResolved"; sessionID?: string; questionID: string; answers?: string[][] }
   | { kind: "status"; sessionID: string; state: "busy" | "idle" }
+  /**
+   * The server compacted the session by itself (`session.compacted`, SDK v1):
+   * the conversation was summarised and text sent earlier (e.g. rule parts)
+   * left the context, so per-session "already sent" records must be cleared.
+   */
+  | { kind: "compacted"; sessionID: string }
   /** Lista completa de tarefas do agente (`todo.updated`), já convertida; substitui a anterior. */
   | { kind: "todos"; sessionID: string; todos: UiTodo[] }
   /**
@@ -154,6 +167,11 @@ export type BridgeEvent =
 export interface IOpencodeServer extends vscode.Disposable {
   /** Arranca (ou reutiliza) o servidor com `cwd` como projeto. Resolve quando /global/health responde. */
   start(cwd: string): Promise<{ baseUrl: string; password: string }>
+  /**
+   * T67: porta fixa dada na construção (servidores de worktree);
+   * `undefined` no servidor principal, que lê `opencodeChat.port`.
+   */
+  readonly fixedPort?: number
   stop(): Promise<void>
   readonly running: boolean
   /** Chamado quando o processo termina sem ter sido pedido por stop() (crash). */
@@ -247,6 +265,14 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * saem daqui — não há outra leitura de `config.providers` na extensão.
    */
   providerCatalog(): Promise<ProviderCatalog>
+  /**
+   * `Config.instructions` entries of the server (`client.config.get()`,
+   * SDK v1; T66): the instruction files/patterns the server loads, for the
+   * `/memory` picker. Entries may be globs, absolute/`~` paths or http(s)
+   * URLs; showing what cannot be opened must not fail. Optional on the
+   * interface for old test fakes; the real client implements it always.
+   */
+  serverInstructions?(): Promise<string[]>
   /** Ficheiros do projeto que correspondem à query (`find.files` do SDK v1), no máximo 20 caminhos relativos. */
   findFiles(query: string): Promise<string[]>
   /**
@@ -333,6 +359,16 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * continuarem válidos; o cliente real implementa-o sempre.
    */
   childSessionIDs?(parentSessionID: string): string[]
+  /**
+   * T63: parts already converted of the parent session that the bridge
+   * has seen (live or loaded), for deriving the running-task list
+   * (`core/tasks.ts`) when the webview is not the source of truth.
+   * Optional on the interface so old test fakes keep compiling; the
+   * real client always implements it.
+   */
+  sessionParts?(parentSessionID: string): UiPart[]
+  /** T63: epoch (ms) em que a part foi vista pela primeira vez a correr. */
+  toolStartedAt?(partID: string): number | undefined
   history(
     sessionID: string,
   ): Promise<

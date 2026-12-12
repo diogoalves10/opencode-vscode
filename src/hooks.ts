@@ -34,7 +34,6 @@ import {
 } from "./core/hooks"
 import {
   killHooksForSession,
-  killRunningHooks,
   runHookProcess,
   type HookProcessResult,
 } from "./core/hookProcess"
@@ -138,10 +137,17 @@ export class HookRunner implements vscode.Disposable {
   /** Hashes of invalid config contents already warned about (once per hash). */
   private readonly warnedInvalidHashes = new Set<string>()
   private readonly lastRun = new Map<string, HookLastRun>()
+  /** Sessions that ran hooks here, to kill only these on dispose. */
+  private readonly sessionIDs = new Set<string>()
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly output: vscode.OutputChannel,
+    /**
+     * Root of a worktree runtime (T67). The config file and its approval are
+     * always those of the main folder; only the `cwd` of the hooks changes.
+     */
+    private readonly worktreeRoot?: string,
   ) {}
 
   /**
@@ -157,9 +163,9 @@ export class HookRunner implements vscode.Disposable {
     return path !== undefined && existsSync(path)
   }
 
-  /** Kills any hook process still running (extension dispose). */
+  /** Kills the hooks of this runtime that still run; other runtimes (T67) keep theirs. */
   dispose(): void {
-    killRunningHooks()
+    for (const sessionID of this.sessionIDs) killHooksForSession(sessionID)
   }
 
   /** Parar (T62): kills the running submit/Stop hook of this session. */
@@ -176,7 +182,7 @@ export class HookRunner implements vscode.Disposable {
 
   /** Workspace root (first folder) used as the hooks `cwd`. */
   workspaceRoot(): string | undefined {
-    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+    return this.worktreeRoot ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
   }
 
   /** The approved content hash from `workspaceState`, or `undefined`. */
@@ -354,6 +360,7 @@ export class HookRunner implements vscode.Disposable {
       this.output.appendLine(`[chat] hook ${event} não corrido: workspace não confiado`)
       return { stdout: "", stderr: "", timedOut: false, failed: true, truncated: false, durationMs: 0 }
     }
+    this.sessionIDs.add(payload.session_id)
     const result = await runHookProcess(entry.command, {
       cwd,
       payload: JSON.stringify(payload),

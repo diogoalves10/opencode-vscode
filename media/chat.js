@@ -25,7 +25,13 @@
     { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
     { name: "mcp", description: "Gerir servidores MCP", source: "builtin" },
     { name: "hooks", description: "Ver hooks do ciclo de vida", source: "builtin" },
+    { name: "memory", description: "Memória e regras do projeto", source: "builtin" },
     { name: "review-plan", description: "Rever plano", source: "builtin" },
+    // T59: side question (fork + plan agent, card above the composer)
+    { name: "btw", description: "Pergunta lateral sem entrar na conversa", source: "builtin" },
+    // T63
+    { name: "tasks", description: "Tarefas em execução", source: "builtin" },
+    { name: "output-style", description: "Escolher o estilo de saída", source: "builtin" },
   ]
 
   const S = {
@@ -139,6 +145,18 @@
     // no estado guardado da vista.
     mcpServers: [],
     mcpSummary: null,
+    // T63: tarefas em execução (subagentes + bash a correr) da extensão
+    // (`runningTasks`, substitui a anterior); a pílula "N tarefas" só
+    // aparece com lista não vazia e o clique abre o QuickPick `/tasks`.
+    runningTasks: [],
+    // Estilo de saída (T70): id + rótulo vêm da extensão
+    // (`outputStyleChanged`, substituem os anteriores); aqui só se pinta a
+    // pílula (escondida no "Padrão") e se pede o QuickPick com um clique.
+    // A linha de estado personalizada vem também na extensão (`statusLine`,
+    // texto já limpo); os dois partilham uma área compacta na barra.
+    outputStyleID: "",
+    outputStyleLabel: "",
+    statusLineText: "",
     // Respostas marcadas (T50): a lista da sessão vem da extensão
     // (`bookmarks`, substitui a anterior); aqui só se marca o turno e se
     // mantém o botão "Desmarcar". Turnos hoje sem barra (ainda a chegar)
@@ -155,6 +173,9 @@
     // extensão. Não entra no estado guardado da vista: a extensão
     // repõe-a no `init`/reposição (planReview, substitui a anterior).
     planReview: null,
+    // T59: cartão de pergunta lateral (/btw) acima do compositor; a
+    // fotografia vem da extensão (`sideQuestion`, substitui a anterior).
+    sideQuestion: null,
     slashButtonDraft: null,
     // Modo shell do compositor (T48): `!` como primeiro carácter de um
     // composer vazio entra no modo (chip "Shell", input mono); Backspace
@@ -232,6 +253,27 @@
   }
   function isShellTextJs(text) {
     return typeof text === "string" && text.trimStart().startsWith("!")
+  }
+
+  // ---------- pergunta lateral /btw (T59; duplica src/core/sideQuestions.ts) ----------
+  // Só a formatação da citação para o compositor ("Perguntar sobre isto"):
+  // prefixa /btw e cada linha com "> ", apara as pontas em branco e corta
+  // seleções longas na última quebra dentro de 4000 chars. A extensão volta
+  // a validar a pergunta ao enviar (parseBtwArgs) — aqui nada se decide.
+  const BTW_QUOTE_MAX_LENGTH_JS = 4000
+  function formatBtwQuoteJs(selected) {
+    if (typeof selected !== "string") return undefined
+    const lines = selected.replace(/\r\n?/g, "\n").split("\n")
+    while (lines.length > 0 && lines[0].trim() === "") lines.shift()
+    while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop()
+    if (lines.length === 0) return undefined
+    let body = lines.map((l) => (l.trim() === "" ? ">" : "> " + l.replace(/\s+$/u, ""))).join("\n")
+    if (body.length > BTW_QUOTE_MAX_LENGTH_JS) {
+      const cut = body.slice(0, BTW_QUOTE_MAX_LENGTH_JS)
+      const lastBreak = cut.lastIndexOf("\n")
+      body = (lastBreak > 0 ? cut.slice(0, lastBreak) : cut).replace(/\s+$/u, "")
+    }
+    return "/btw \n" + body
   }
 
   // ---------- menções @ (duplica src/core/mentions.ts: JS puro sem imports) ----------
@@ -415,6 +457,22 @@
   function composerSubagentsLabel(running) {
     const n = typeof running === "number" && Number.isFinite(running) && running > 0 ? Math.floor(running) : 0
     return n === 1 ? "1 subagente" : n + " subagentes"
+  }
+  // T63: cópia mínima de src/core/tasks.ts para a pílula "N tarefas" — a
+  // derivação e a validação vivem na extensão; aqui só se pinta o rótulo.
+  function tasksPillLabelJs(count) {
+    const n = typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.floor(count) : 0
+    if (n === 0) return ""
+    return n === 1 ? "1 tarefa" : n + " tarefas"
+  }
+  function formatTaskElapsedJs(ms) {
+    const total = typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0
+    if (total < 60) return total + " s"
+    const minutes = Math.floor(total / 60)
+    const seconds = total % 60
+    if (minutes < 60) return minutes + " min " + String(seconds).padStart(2, "0") + " s"
+    const hours = Math.floor(minutes / 60)
+    return hours + " h " + String(minutes % 60).padStart(2, "0") + " min"
   }
   // Grafo do projeto (T45): cópia mínima de `core/graph.ts` para pintar a
   // pílula — a extensão é a autoridade (estado, idade e rótulo já vêm em
@@ -914,6 +972,8 @@
   }
   // A duração da linha `task` a correr actualiza-se ao segundo sem
   // re-renderizar a conversa toda: só o texto do span da duração muda.
+  // T63: a mesma cadência repinta o tempo decorrido da pílula "N tarefas"
+  // (só textos, sem re-renderizar a barra).
   function tickToolDurations() {
     for (const entry of S.parts.values()) {
       const part = entry && entry.part
@@ -924,6 +984,21 @@
       const span = entry.el.querySelector ? entry.el.querySelector(".tool-duration") : null
       if (span && span.textContent !== label) span.textContent = label
     }
+    updateTasksElapsed()
+  }
+  // Tempo decorrido de cada tarefa na pílula (T63): recalcula os textos
+  // a partir de `startedAt` da snapshot da extensão, sem re-renderizar.
+  function updateTasksElapsed() {
+    const tasks = Array.isArray(S.runningTasks) ? S.runningTasks : []
+    if (!tasks.length) return
+    const now = Date.now()
+    const bits = []
+    for (const t of tasks) {
+      if (!t || typeof t.startedAt !== "number" || !Number.isFinite(t.startedAt)) continue
+      bits.push(formatTaskElapsedJs(now - t.startedAt))
+    }
+    if (!bits.length) return
+    tasksPill.title = tasksPillLabelJs(tasks.length) + " em execução (" + bits.join(", ") + "). Ver tarefas"
   }
 
   // ---------- markdown seguro ----------
@@ -1430,6 +1505,11 @@
   // sem plano. Os botões são (re)criados em renderPlanReview — o texto do
   // documento nunca vive aqui, só o messageID do turno.
   const planReviewWrap = h("div", "plan-review-bar hidden")
+  // T59: cartão da pergunta lateral (/btw) acima do compositor; o corpo
+  // re-renderiza com renderMarkdown (como o texto do assistente) e o
+  // "Fechar" apaga o fork na extensão (dismissSideQuestion).
+  const sideCardWrap = h("div", "side-card hidden")
+  sideCardWrap.setAttribute("aria-label", "Pergunta lateral")
   const redoWrap = h("div", "redo-bar hidden")
   const redoText = h("span", "redo-text", "Sessão revertida: há mensagens para refazer.")
   const redoBtn = h("button", "btn secondary redo-btn", "Refazer")
@@ -1572,6 +1652,38 @@
   mcpPill.addEventListener("click", () => post({ type: "manageMcp" }))
   const mcpWrap = h("span", "composer-mcp-wrap hidden")
   mcpWrap.append(mcpPill)
+  // T63: pílula "N tarefas" — só aparece com tarefas em execução (a lista
+  // vem da extensão em `runningTasks`); um clique abre o `/tasks`.
+  const tasksLabelEl = h("span", "composer-tasks-label", "1 tarefa")
+  const tasksPill = h("button", "composer-pill composer-tasks-pill")
+  tasksPill.type = "button"
+  tasksPill.title = "Tarefas em execução. Ver tarefas"
+  tasksPill.setAttribute("aria-label", "Tarefas em execução. Ver tarefas")
+  tasksPill.append(tasksLabelEl)
+  tasksPill.addEventListener("click", () => post({ type: "openTasks" }))
+  const tasksWrap = h("span", "composer-tasks-wrap hidden")
+  tasksWrap.append(tasksPill)
+  // Estilo de saída (T70): pílula só com estilo ≠ "Padrão"; o texto vem da
+  // extensão (`outputStyleChanged`) e um clique pede o QuickPick
+  // (`pickOutputStyle` — o mesmo do `/output-style`). Área compacta
+  // partilhada com a linha de estado: uma de cada vez, truncada com
+  // reticências e `title` completo, para a barra nunca partir a 270px.
+  const styleLabelEl = h("span", "composer-style-label")
+  const stylePill = h("button", "composer-pill composer-style-pill")
+  stylePill.type = "button"
+  stylePill.title = "Estilo de saída"
+  stylePill.setAttribute("aria-label", "Estilo de saída")
+  stylePill.append(styleLabelEl)
+  stylePill.addEventListener("click", () => post({ type: "pickOutputStyle" }))
+  const styleWrap = h("span", "composer-style-wrap hidden")
+  styleWrap.append(stylePill)
+  // Linha de estado personalizada (T70): texto já limpo pela extensão
+  // (`statusLine`, máx. 120 caracteres sem ANSI); vazia esconde-se. Não é
+  // clicável — é só leitura, na mesma área compacta da pílula do estilo.
+  const statusLineEl = h("span", "composer-statusline hidden")
+  statusLineEl.setAttribute("aria-label", "Linha de estado")
+  const styleStatusWrap = h("span", "composer-style-status-wrap")
+  styleStatusWrap.append(styleWrap, statusLineEl)
   const effortLabelEl = h("span", "composer-effort-label")
   const effortPill = h("button", "composer-pill composer-effort-pill")
   effortPill.type = "button"
@@ -1622,9 +1734,9 @@
   // com o agente ocupado (updateSend) e nunca sai da vista.
   const sendWrap = h("span", "composer-send-wrap")
   sendWrap.append(modeWrap, sendMenuBtn, sendBtn, sendPop)
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, agentWrap, sendWrap)
+  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, tasksWrap, agentWrap, styleStatusWrap, sendWrap)
   footer.append(shellChip, input, agentsPop, composerBar)
-  app.append(header, usageWrap, list, planReviewWrap, redoWrap, findWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
+  app.append(header, usageWrap, list, planReviewWrap, redoWrap, findWrap, sideCardWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function agentCleanName(v) {
@@ -1746,9 +1858,44 @@
     mcpPill.title = summary.label + ". Gerir servidores MCP"
     mcpPill.setAttribute("aria-label", summary.label + ". Gerir servidores MCP")
   }
+  // T63: pílula "N tarefas" — a lista vem da extensão (`runningTasks`);
+  // escondida com zero. O tempo decorrido actualiza-se no temporizador
+  // de um minuto (só repinta textos, como o tempo da sessão).
+  function updateTasksPill() {
+    const tasks = Array.isArray(S.runningTasks) ? S.runningTasks : []
+    const label = tasksPillLabelJs(tasks.length)
+    tasksWrap.classList.toggle("hidden", !label)
+    if (!label) return
+    tasksLabelEl.textContent = label
+    tasksPill.title = label + " em execução. Ver tarefas"
+    tasksPill.setAttribute("aria-label", label + " em execução. Ver tarefas")
+  }
+  // Estilo de saída + linha de estado (T70): partilham uma área compacta —
+  // a pílula só aparece com estilo ≠ "Padrão" e a linha só com texto; os
+  // dois truncam com reticências (CSS) e o `title` traz o texto completo.
+  function renderStyleStatus() {
+    const isDefault = !S.outputStyleID || S.outputStyleID === "default"
+    styleWrap.classList.toggle("hidden", isDefault)
+    if (!isDefault) {
+      const label = S.outputStyleLabel || S.outputStyleID
+      styleLabelEl.textContent = label
+      const title = "Estilo de saída: " + label + ". Escolher estilo de saída"
+      stylePill.title = title
+      stylePill.setAttribute("aria-label", title)
+    }
+    const line = typeof S.statusLineText === "string" ? S.statusLineText.trim() : ""
+    statusLineEl.textContent = line
+    statusLineEl.classList.toggle("hidden", !line)
+    if (line) {
+      statusLineEl.title = line
+      statusLineEl.setAttribute("aria-label", "Linha de estado: " + line)
+    }
+    styleStatusWrap.classList.toggle("hidden", isDefault && !line)
+  }
   function renderComposerBar() {
     updateImageWarning()
     updateSessionTime()
+    renderStyleStatus()
     const entries = composerSubagentEntries()
     const running = entries.filter((e) => e.running).length
     agentsCountEl.textContent = String(running)
@@ -3750,12 +3897,17 @@
         const messageID = box.dataset.messageId || ref.id
         if (messageID) post({ type: "copyUserMessage", messageID })
       })
+      // T64: "Voltar a este ponto" abre o menu de variantes (popover com
+      // teclado); cada item posta a sua mensagem com o id actual. O id vive
+      // no bloco/ref como nos outros botões; a extensão revalida tudo.
       const revertBtn = h("button", "btn secondary revert-btn msg-action-btn", "Voltar a este ponto")
       revertBtn.type = "button"
-      revertBtn.title = "Repor a conversa e os ficheiros antes desta mensagem (pede confirmação)"
+      revertBtn.title = "Escolher como voltar a este ponto"
+      revertBtn.setAttribute("aria-haspopup", "menu")
+      revertBtn.setAttribute("aria-expanded", "false")
       revertBtn.addEventListener("click", () => {
         const messageID = box.dataset.messageId || ref.id
-        if (messageID) post({ type: "revertToMessage", messageID })
+        if (messageID) toggleRewindMenu(revertBtn, messageID, box, ref)
       })
       // T47: ramificar a partir desta mensagem (o ramo fica com o que vem
       // antes dela); a extensão valida o id e oferece abrir num separador
@@ -3794,6 +3946,141 @@
       list.append(box)
     })
   }
+
+  // ---------- menu "Voltar a este ponto" (T64) ----------
+  // Cópia das regras puras de src/core/checkpoints.ts (`checkpointMenuModel`,
+  // `hasCodeChangesFromMessage` implícito via `S.changes`): o webview é JS
+  // puro sem imports. Manter em sincronia com a cópia da extensão.
+  // Um menu de cada vez: fechar o anterior devolve o foco ao botão dele.
+  let rewindMenu = null
+  function checkpointMenuItems(messageID) {
+    const hasServerID = typeof messageID === "string" && messageID.startsWith("msg_")
+    // Aproximação visual: há ficheiros alterados visíveis nesta sessão.
+    // A extensão volta a derivar a lista exacta por mensagem antes de agir.
+    const hasCodeChanges = Array.isArray(S.changes) && S.changes.length > 0
+    const busyReason = "Espera que o agente termine ou para-o primeiro."
+    const noIDReason = "Só mensagens com id do servidor têm ponto de retorno."
+    const noCodeReason = "Nenhuma alteração de ficheiros a partir desta mensagem."
+    const item = (variant, label, description, codeOnly) => {
+      let reason = null
+      if (!hasServerID) reason = noIDReason
+      else if (S.busy) reason = busyReason
+      else if (codeOnly && !hasCodeChanges) reason = noCodeReason
+      return { variant, label, description, enabled: !reason, disabledReason: reason || undefined }
+    }
+    return [
+      item("codeAndConversation", "Código e conversa", "Repõe a conversa e os ficheiros antes desta mensagem", false),
+      item("conversationOnly", "Só a conversa", "Volta a conversa a este ponto; os ficheiros ficam como estão", false),
+      item("codeOnly", "Só o código", "Desfaz as alterações de ficheiros a partir desta mensagem; a conversa fica", true),
+      item("summarizeFromHere", "Resumir a partir daqui", "Ramifica aqui e resume o ramo com o modelo atual", false),
+    ]
+  }
+  function closeRewindMenu(refocus) {
+    if (!rewindMenu) return
+    const menu = rewindMenu
+    rewindMenu = null
+    menu.el.remove()
+    menu.button.setAttribute("aria-expanded", "false")
+    if (refocus) focusFirst(menu.button)
+  }
+  function toggleRewindMenu(button, messageID, box) {
+    if (S.busy) return
+    if (rewindMenu && rewindMenu.button === button) {
+      closeRewindMenu(true)
+      return
+    }
+    openRewindMenu(button, messageID, box)
+  }
+  function openRewindMenu(button, messageID, box) {
+    closeRewindMenu(false)
+    const items = checkpointMenuItems(messageID)
+    const pop = h("div", "rewind-menu")
+    pop.setAttribute("role", "menu")
+    pop.setAttribute("aria-label", "Voltar a este ponto")
+    for (const it of items) {
+      const row = h("button", "rewind-menu-item")
+      row.type = "button"
+      row.setAttribute("role", "menuitem")
+      row.disabled = !it.enabled
+      row.setAttribute("aria-label", it.label + ". " + it.description)
+      if (it.disabledReason) row.title = it.disabledReason
+      row.append(h("span", "rewind-menu-label", it.label))
+      row.append(h("span", "rewind-menu-desc", it.description))
+      row.addEventListener("click", () => {
+        if (!it.enabled) return
+        closeRewindMenu(false)
+        postCheckpointVariant(box, button, it.variant)
+      })
+      pop.append(row)
+    }
+    // Ancora no botão, dentro da bolha: largura total da bolha (cabe a 270px).
+    button.parentElement.append(pop)
+    rewindMenu = { el: pop, button, box }
+    button.setAttribute("aria-expanded", "true")
+    pop.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault()
+        closeRewindMenu(true)
+        return
+      }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault()
+        focusRewindItem(e.key === "ArrowDown" ? "next" : "prev")
+        return
+      }
+      if (e.key === "Home" || e.key === "End") {
+        e.preventDefault()
+        const list2 = [...pop.querySelectorAll(".rewind-menu-item:not(:disabled)")]
+        if (list2.length) focusFirst(e.key === "Home" ? list2[0] : list2[list2.length - 1])
+        return
+      }
+      if (e.key === "Enter" || e.key === " ") {
+        const active = document.activeElement
+        if (active && active !== pop && pop.contains(active) && active.click) {
+          e.preventDefault()
+          active.click()
+        }
+      }
+    })
+    const first = pop.querySelector(".rewind-menu-item:not(:disabled)")
+    if (first) focusFirst(first)
+  }
+  function focusRewindItem(which) {
+    if (!rewindMenu) return
+    const items = [...rewindMenu.el.querySelectorAll(".rewind-menu-item:not(:disabled)")]
+    if (!items.length) return
+    const index = items.indexOf(document.activeElement)
+    const next =
+      index < 0
+        ? items[0]
+        : which === "next"
+          ? items[(index + 1) % items.length]
+          : items[(index - 1 + items.length) % items.length]
+    focusFirst(next)
+  }
+  // Os três caminhos novos postam `checkpointVariant` com o id actual da
+  // bolha (o `codeAndConversation` continua a ser o `revertToMessage`).
+  function postCheckpointVariant(box, button, variant) {
+    const entry = S.userBlocks.get(box.dataset.messageId)
+    const ref = entry && entry.ref ? entry.ref : null
+    const messageID = box.dataset.messageId || (ref && ref.id) || ""
+    if (!messageID) return
+    if (variant === "codeAndConversation") {
+      post({ type: "revertToMessage", messageID })
+    } else {
+      post({ type: "checkpointVariant", messageID, variant })
+    }
+  }
+  document.addEventListener("click", (e) => {
+    if (!rewindMenu) return
+    const target = e.target
+    if (target && (rewindMenu.el.contains(target) || rewindMenu.button.contains(target))) return
+    closeRewindMenu(false)
+  })
+  document.addEventListener("keydown", (e) => {
+    if (!rewindMenu) return
+    if (e.key === "Escape") closeRewindMenu(true)
+  })
 
   // ---------- edição de um pedido anterior (T54) ----------
   // Cópia das regras puras de src/core/checkpoints.ts (`canEditUserMessage`,
@@ -4026,6 +4313,62 @@
     rejectBtn.addEventListener("click", () => post({ type: "rejectPlan", messageID: review.messageID }))
     bar.append(implementBtn, rejectBtn)
     bar.classList.remove("hidden")
+  }
+
+  // T59: cartão da pergunta lateral (/btw), um por conversa. O corpo usa o
+  // mesmo renderMarkdown do texto do assistente (texto escapado, nunca
+  // innerHTML com texto do servidor sem escape); o estado busy mostra um
+  // indicador, o erro uma linha própria e a auto-recusa um aviso. Tudo
+  // textContent, menos o corpo que é o HTML já escapado do renderMarkdown.
+  function renderSideQuestion() {
+    const card = S.sideQuestion
+    if (!card || typeof card !== "object") {
+      sideCardWrap.textContent = ""
+      sideCardWrap.classList.add("hidden")
+      return
+    }
+    const head = h("div", "side-card-head")
+    const titleEl = h("span", "side-card-title", "↳ Pergunta lateral")
+    titleEl.title = typeof card.question === "string" ? card.question : ""
+    head.append(titleEl)
+    if (card.state === "busy") {
+      const spin = h("span", "spinner side-card-spinner")
+      spin.setAttribute("aria-hidden", "true")
+      head.append(spin)
+      head.append(h("span", "side-card-busy", "A responder…"))
+    }
+    const closeBtn = h("button", "btn secondary side-card-close", "Fechar")
+    closeBtn.type = "button"
+    closeBtn.title = "Fechar a pergunta lateral e apagar a sessão temporária"
+    closeBtn.setAttribute("aria-label", "Fechar pergunta lateral")
+    closeBtn.addEventListener("click", () => {
+      S.sideQuestion = null
+      renderSideQuestion()
+      post({ type: "dismissSideQuestion" })
+    })
+    head.append(closeBtn)
+    sideCardWrap.textContent = ""
+    sideCardWrap.append(head)
+    if (typeof card.question === "string" && card.question) {
+      sideCardWrap.append(h("div", "side-card-question", card.question))
+    }
+    const body = h("div", "side-card-body part text")
+    const text = typeof card.text === "string" ? card.text : ""
+    if (text) renderMarkdown(body, text)
+    else if (card.state === "busy") body.append(h("div", "side-card-empty", "A pensar…"))
+    sideCardWrap.append(body)
+    if (typeof card.reasoning === "string" && card.reasoning) {
+      const r = h("div", "side-card-reasoning")
+      r.textContent = card.reasoning
+      sideCardWrap.append(r)
+    }
+    if (typeof card.autoRejected === "string" && card.autoRejected) {
+      sideCardWrap.append(h("div", "side-card-auto", card.autoRejected))
+    }
+    if (typeof card.error === "string" && card.error) {
+      sideCardWrap.append(h("div", "side-card-error error-notice", card.error))
+    }
+    sideCardWrap.classList.remove("hidden")
   }
 
   function scrollToMessage(messageID) {
@@ -4350,6 +4693,40 @@
       if (line.extra) btn.append(h("span", "tool-extra", line.extra))
     }
     btn.addEventListener("click", () => toggleToolExpanded(entry))
+    // T63: "Parar" do subagente a correr, ao lado da linha (nunca dentro do
+    // botão que expande). Só com sessão filha conhecida na part; a extensão
+    // revalida o id antes de abortar. Probe T63: abortar a filha não aborta
+    // o pai — a part fica em erro e a volta principal continua.
+    const stopBtn = taskStopButton(entry, status)
+    if (stopBtn) {
+      const wrap = h("div", "tool-line-row task-stop-row")
+      wrap.append(btn, stopBtn)
+      return wrap
+    }
+    return btn
+  }
+  // Botão "Parar" de uma tool `task` a correr (T63): texto plano, sem aviso
+  // de paragem total — a sonda no servidor real confirmou que abortar a
+  // sessão filha não pára a volta do pai.
+  function taskStopButton(entry, status) {
+    const p = entry.part
+    if (!p || !isTaskToolName(p.tool)) return null
+    if (status !== "running") return null
+    const sessionID = p.subagent && typeof p.subagent.sessionID === "string" ? p.subagent.sessionID.trim() : ""
+    if (!sessionID) return null
+    const title =
+      (p.subagent && typeof p.subagent.title === "string" && p.subagent.title) ||
+      (typeof p.title === "string" && p.title) ||
+      "Subagente"
+    const btn = h("button", "tool-stop", "Parar")
+    btn.type = "button"
+    btn.title = "Parar o subagente: " + title
+    btn.setAttribute("aria-label", "Parar o subagente: " + title)
+    btn.addEventListener("click", (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation()
+      btn.disabled = true
+      post({ type: "stopTask", sessionID })
+    })
     return btn
   }
   // Linha da tool com diff (T37), sem cabeçalho duplicado no bloco por
@@ -5370,6 +5747,10 @@
         // repõe-na do histórico logo a seguir se esta sessão tiver um.
         S.planReview = null
         renderPlanReview()
+        // T59: o cartão pertencia à sessão anterior; a extensão mánda-o
+        // de novo se a pergunta lateral continuar (nunca o repõe daqui).
+        S.sideQuestion = null
+        renderSideQuestion()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -5432,6 +5813,29 @@
         S.mcpSummary = m.summary && typeof m.summary === "object" ? m.summary : null
         updateMcpPill()
         break
+      case "runningTasks":
+        // T63: substitui a fotografia anterior; a pílula esconde-se com a
+        // lista vazia. Só se pintam textos — a derivação vive na extensão.
+        S.runningTasks = Array.isArray(m.tasks) ? m.tasks.filter((t) => t && typeof t.partID === "string") : []
+        updateTasksPill()
+        break
+      case "scrollToPart":
+        // T63: "Ver" de uma tarefa — foca o bloco da tool no chat.
+        if (typeof m.partID === "string" && m.partID) focusSubagentBlock(m.partID)
+        break
+      case "outputStyleChanged":
+        // Estilo de saída (T70): substitui o anterior; a pílula só aparece
+        // com estilo ≠ "Padrão" (ver renderStyleStatus).
+        S.outputStyleID = typeof m.styleID === "string" ? m.styleID : ""
+        S.outputStyleLabel = typeof m.label === "string" ? m.label : ""
+        renderStyleStatus()
+        break
+      case "statusLine":
+        // Linha de estado personalizada (T70): texto já limpo pela extensão;
+        // vazia esconde a linha na área compacta partilhada.
+        S.statusLineText = typeof m.text === "string" ? m.text : ""
+        renderStyleStatus()
+        break
       case "userMessage":
         userMessage(m)
         break
@@ -5473,6 +5877,11 @@
         break
       case "partDelta":
         deltaPart(m)
+        break
+      case "sideQuestion":
+        // T59: fotografia do cartão /btw (substitui a anterior); null esconde-o.
+        S.sideQuestion = m.card && typeof m.card === "object" ? m.card : null
+        renderSideQuestion()
         break
       case "permission":
         addPermission(m.request)
@@ -5588,6 +5997,17 @@
           // Sem seleção disponível: o cursor fica onde o textarea o puser.
         }
         break
+      case "restoreDraft":
+        // Nota rápida (`#`, T66) cancelada ou falhada na extensão: o texto
+        // volta ao compositor, mas só se ele ainda estiver vazio — um
+        // rascunho novo nunca é pisado.
+        if (typeof m.text === "string" && m.text !== "" && input.value.trim() === "") {
+          input.value = m.text
+          autosize()
+          updateSend()
+          try { input.focus() } catch (err) {}
+        }
+        break
       case "contextUsage":
         renderUsage(m.usage)
         break
@@ -5647,6 +6067,75 @@
         notice("error-notice", m.message)
         break
     }
+  })
+
+  // ---------- "Perguntar sobre isto" (T59) ----------
+  // Seleção de texto dentro de uma mensagem do assistente mostra um botão
+  // pequeno; clicar pré-preenche o compositor com "/btw " + a citação
+  // formatada (formatBtwQuoteJs, cópia de core/sideQuestions.ts). O botão
+  // usa mousedown com preventDefault — não rouba o foco do input nem
+  // quebra a cópia normal (a seleção fica intacta até ao clique).
+  const btwQuoteBtn = h("button", "btw-quote-btn hidden", "Perguntar sobre isto")
+  btwQuoteBtn.type = "button"
+  btwQuoteBtn.title = "Perguntar sobre isto (pergunta lateral /btw)"
+  btwQuoteBtn.setAttribute("aria-label", "Perguntar sobre isto")
+  document.body.append(btwQuoteBtn)
+  let btwQuoteText = ""
+  function hideBtwQuoteBtn() {
+    btwQuoteText = ""
+    btwQuoteBtn.classList.add("hidden")
+  }
+  function updateBtwQuoteBtn() {
+    const sel = window.getSelection ? window.getSelection() : null
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideBtwQuoteBtn()
+      return
+    }
+    const text = sel.toString()
+    const range = sel.getRangeAt(0)
+    const anchor = range.commonAncestorContainer
+    const anchorEl = anchor && anchor.nodeType === 1 ? anchor : anchor && anchor.parentElement
+    const msgEl = anchorEl && anchorEl.closest ? anchorEl.closest(".msg.assistant") : null
+    if (!msgEl || !text || text.trim() === "") {
+      hideBtwQuoteBtn()
+      return
+    }
+    const quoted = formatBtwQuoteJs(text)
+    if (!quoted) {
+      hideBtwQuoteBtn()
+      return
+    }
+    btwQuoteText = quoted
+    const rect = range.getBoundingClientRect()
+    btwQuoteBtn.classList.remove("hidden")
+    btwQuoteBtn.style.left = Math.max(4, rect.left) + "px"
+    btwQuoteBtn.style.top = Math.max(4, rect.top - 30) + "px"
+  }
+  document.addEventListener("selectionchange", updateBtwQuoteBtn)
+  btwQuoteBtn.addEventListener("mousedown", (e) => {
+    e.preventDefault()
+  })
+  btwQuoteBtn.addEventListener("click", () => {
+    const prefill = btwQuoteText
+    hideBtwQuoteBtn()
+    if (window.getSelection) window.getSelection().removeAllRanges()
+    if (!prefill) return
+    const draft = input.value.trim()
+    input.value = draft ? prefill + "\n\n" + draft : prefill
+    if (S.shellMode) applyShellMode(false)
+    autosize()
+    updateSend()
+    renderSlashMenu()
+    try {
+      input.focus()
+      input.setSelectionRange(input.value.length, input.value.length)
+    } catch (err) {
+      // Sem seleção disponível no textarea: o cursor fica onde o navegador o puser.
+    }
+  })
+  document.addEventListener("mousedown", (e) => {
+    if (e.target === btwQuoteBtn) return
+    if (!btwQuoteBtn.classList.contains("hidden")) hideBtwQuoteBtn()
   })
 
   setAgent(S.agent || "build")

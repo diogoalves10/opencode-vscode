@@ -33,11 +33,18 @@ import {
 import { realPathResolver } from "./fsPaths"
 import { imagesOfParts, toImageAttachment } from "./core/attachments"
 import {
+  buildCodeOnlyConfirmMessage,
   buildEditResendParts,
   canEditUserMessage,
+  collectCodeChangesFromMessage,
   editedTextToSend,
+  filesChangedBeforeMessage,
+  isCheckpointVariant,
+  hasCodeChangesFromMessage,
   PendingUserMessageIDs,
+  perMessageFileChanges,
   reusableFileParts,
+  type MessageFileChanges,
 } from "./core/checkpoints"
 import {
   COMMAND_PREVIEW_MAX_LENGTH,
@@ -198,8 +205,43 @@ import {
   type OrganizedSession,
   type SessionMeta,
 } from "./core/sessionOrganize"
+import {
+  RuleSendTracker,
+  parseQuickMemory,
+  rulePartText,
+  withRuleParts,
+  type SelectedRule,
+} from "./core/rules"
+import {
+  offerAddRuleToInstructions,
+  rulesForPrompt,
+  runQuickMemory,
+  showMemoryPicker,
+  type MemoryHost,
+} from "./memory"
 import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
 import { TracesServer } from "./traces"
+import { showModal } from "./testHooks"
+// T59: side questions (/btw) — pure helpers + the fork owner.
+import { withoutSideQuestionSessions } from "./core/sideQuestions"
+import { SideQuestionOwner, cleanupSideQuestionSessions } from "./sideQuestions"
+import { listOutputStyles, readCustomStyleByID } from "./outputStyle"
+import {
+  allOutputStyles,
+  buildStatusLinePayload,
+  builtinStyleInstruction,
+  DEFAULT_STYLE_ID,
+  findOutputStyle,
+  isCustomStyleID,
+  isDefaultStyleID,
+  styleIDForSession,
+  styleMapCopiedToFork,
+  styleMapWithStyle,
+  styleMapWithoutSession,
+  type CustomStyleFile,
+  type OutputStyleInfo,
+} from "./core/outputStyle"
+import { StatusLineRunner, gitBranchOf } from "./statusLine"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
 import {
   decidePermissionAfterHook,
@@ -212,6 +254,8 @@ import {
 } from "./core/hooks"
 import { HookRunner } from "./hooks"
 import { offerRestartAfterConfigWrite, updateProjectConfig } from "./projectConfig"
+// T63: tarefas em execução (derivação pura + tempo decorrido).
+import { isRunningChildSession, runningTasks, taskElapsedLabel, type RunningTask } from "./core/tasks"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
 import { isSubagentQuestion, validateQuestionAnswers } from "./core/questions"
 import type {
@@ -231,6 +275,8 @@ import type {
   UiPart,
   UiMentionItem,
   UiPlanReview,
+  UiSideQuestion,
+  UiRunningTask,
   UiTodo,
 } from "./protocol"
 
@@ -277,6 +323,16 @@ export interface ConversationOptions {
  * (Ver a interface `ConversationOptions` abaixo.)
  */
 
+// T67: opções partilhadas de uma runtime de worktree (segundo servidor).
+export interface WorktreeRuntimeOptions {
+  /** Raiz da worktree: passa a ser a `cwd` e a pasta validada desta runtime. */
+  worktreeRoot: string
+  /** Gestor partilhado de decorações do editor (o da runtime principal). */
+  sharedEditorChanges?: EditorChangesManager
+  /** Gestor partilhado de terminais: a subscrição/entrega é da runtime principal. */
+  sharedTerminalCapture?: boolean
+}
+
 /**
  * Chave em `workspaceState` do mapa de esforços guardados por modelo
  * (T41: `"provider/modelo"` -> variante): preferência de utilização, não
@@ -292,6 +348,14 @@ const EFFORT_BY_MODEL_KEY = "opencodeChat.effortByModel"
  * em vez de na configuração. Sem entrada, vale o `opencodeChat.defaultAgent`.
  */
 const AGENT_BY_CONVERSATION_KEY = "opencodeChat.agentByConversation"
+
+/**
+ * Chave em `workspaceState` do mapa de estilos de saída guardados por
+ * sessão (T70: id da sessão -> id do estilo): a escolha é da sessão, como
+ * a do agente, por isso vive no estado do workspace. Sem entrada vale o
+ * "Padrão" (`default`); uma sessão nova começa sempre no "Padrão".
+ */
+const OUTPUT_STYLE_BY_SESSION_KEY = "opencodeChat.outputStyleBySession"
 
 /** Agente guardado de uma conversa; texto aparado não vazio, ou `undefined`. */
 function savedAgentForConversation(
@@ -349,6 +413,35 @@ function toolFileHint(part: Extract<UiPart, { type: "tool" }>): string | undefin
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * T67: ficheiros (limitados) de uma árvore de worktree, para a lista
+ * `@` de query vazia (o `findFiles` do workspace não vê a worktree, que
+ * está fora das pastas abertas). Percorre a árvore com `fs.readdir`,
+ * ignorando pastas ocultas e `node_modules`, até `limit` ficheiros.
+ */
+async function listWorktreeFiles(root: string, limit: number): Promise<vscode.Uri[]> {
+  const { default: fsp } = await import("node:fs/promises")
+  const out: vscode.Uri[] = []
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (out.length >= limit || depth > 8) return
+    let entries: import("node:fs").Dirent[]
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (out.length >= limit) return
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) await walk(full, depth + 1)
+      else if (entry.isFile()) out.push(vscode.Uri.file(full))
+    }
+  }
+  await walk(root, 0)
+  return out
 }
 
 /** `opencodeChat.maxSessions`: sessões guardadas e mostradas (0 = sem limite). */
@@ -421,6 +514,25 @@ export class ConversationController implements vscode.Disposable {
   /** Saída recente dos terminais (T58): vive na runtime (uma subscrição só). */
   private terminalOutputLines(terminal: vscode.Terminal): string[] {
     return this.runtime.terminalOutputLines(terminal)
+  }
+
+  /**
+   * T67: pastas contra as quais esta conversa valida caminhos (a raiz
+   * da worktree quando a runtime é de worktree; senão, as do workspace).
+   * A guarda é a mesma `isInsideFolders` — só muda o conjunto validado.
+   */
+  private validationFolders(): string[] {
+    return this.runtime.validationFolders()
+  }
+
+  /**
+   * T67: pasta base para caminhos relativos desta conversa (a raiz da
+   * worktree, ou a primeira pasta do workspace na runtime principal).
+   */
+  private baseFolder(): vscode.WorkspaceFolder | undefined {
+    const root = this.runtime.worktreeRoot
+    if (root) return { uri: vscode.Uri.file(root), name: "worktree", index: 0 }
+    return vscode.workspace.workspaceFolders?.[0]
   }
   /**
    * Chips de contexto de cada bolha do utilizador desta vista (T54):
@@ -617,6 +729,13 @@ export class ConversationController implements vscode.Disposable {
    * cancelam a volta — ver `InlineDiffWaiter` em `src/core/inlineChat.ts`.
    */
   private readonly inlineDiff = new InlineDiffWaiter()
+  /**
+   * Regras já enviadas por sessão (T66): uma regra casada é anexada uma só
+   * vez por sessão; o registo só entra depois de o servidor aceitar o
+   * prompt (`deliverPrompt`) e cai no revert/compactação, quando o texto
+   * da regra sai do contexto.
+   */
+  private readonly ruleTracker = new RuleSendTracker()
 
   /**
    * Catálogo de `config.providers` da ligação actual (T26/T15): vive na
@@ -725,6 +844,80 @@ export class ConversationController implements vscode.Disposable {
    */
   private readonly manualReplied = new Set<string>()
 
+  // ----- T59: side questions (/btw) -----
+  /**
+   * Dono do fork da pergunta lateral desta conversa (T59): um por conversa,
+   * criado aqui com a ponte da ligação actual para as auto-recusas. Os
+   * eventos do fork são consumidos por ele antes de qualquer
+   * encaminhamento (ver `ChatRuntime.dispatchBridgeEvent`).
+   */
+  readonly sideQuestions: SideQuestionOwner = new SideQuestionOwner({
+    post: (snap) => {
+      this.lastSideCard = snap as UiSideQuestion
+      this.post({ type: "sideQuestion", card: snap as UiSideQuestion })
+    },
+    log: (message) => this.output.appendLine(message),
+    bridge: () => this.bridge,
+  })
+  // ----- T63: tarefas em execução + notificação de fundo -----
+  /**
+   * Tarefas em execução derivadas das parts desta sessão (T63): a
+   * fotografia completa que vai ao webview (`runningTasks`) e de que sai a
+   * lista do `/tasks`. Recalculada nas parts ao vivo, no histórico reposto
+   * e no resync; o início de cada tarefa vem do mapa da bridge
+   * (`toolStartedAt`) quando conhecido.
+   */
+  private runningTaskList: RunningTask[] = []
+  /**
+   * Volta corrente notificada ou não (T63): um turno pode emitir vários
+   * `idle` (o servidor repete-os) e só o primeiro notifica. `busy` arma a
+   * próxima volta; um abort do utilizador desarma a notificação da volta
+   * parada. Sem `busy` visto (sessão retomada já idle), nada notifica.
+   */
+  private turnNotificationArmed = false
+  /** Integration tests only: last side card posted and last "Concluído" notice shown. */
+  private lastSideCard: UiSideQuestion | undefined
+  private lastFinishNotice: string | undefined
+  private turnAbortedByUser = false
+  /** Definição `opencodeChat.notifyOnFinish` (T63), lida na altura da notificação. */
+  private notifyOnFinishSetting(): boolean {
+    const v = vscode.workspace.getConfiguration("opencodeChat").get("notifyOnFinish")
+    return typeof v === "boolean" ? v : true
+  }
+
+  // ----- T70: estilo de saída + linha de estado -----
+  /**
+   * Corredor da linha de estado personalizada (T70): um por conversa. Corre
+   * em fundo (nunca atrasa um turno) e posta `statusLine` com a primeira
+   * linha limpa; `""` esconde a linha no compositor.
+   */
+  private statusLineRunner: StatusLineRunner | undefined
+  /**
+   * Corredor da linha de estado (T70), criado preguiçosamente (precisa da
+   * runtime) e só quando há algo para mostrar: `dispose()` usa o campo
+   * opcional, nunca cria um corredor só para o descartar. O corredor pede
+   * a fotografia quando a corrida arranca (`statusLineSnapshot`), não
+   * quando o gatilho dispara.
+   */
+  private get statusLine(): StatusLineRunner {
+    return (this.statusLineRunner ??= new StatusLineRunner(
+      this.runtime.output,
+      (line) => {
+        this.statusLineText = line
+        this.post({ type: "statusLine", text: line })
+      },
+      () => this.statusLineSnapshot(),
+    ))
+  }
+  /** Valor conhecido mais recente da linha (para repô-la ao recriar a vista). */
+  private statusLineText = ""
+  /** Estilo de saída activo desta sessão (T70): `default` = "Padrão". */
+  private get activeStyleID(): string {
+    return this.sessionID
+      ? styleIDForSession(this.context.workspaceState.get(OUTPUT_STYLE_BY_SESSION_KEY), this.sessionID)
+      : DEFAULT_STYLE_ID
+  }
+
   // ----- T50: copiar/exportar/marcadores -----
   /** Marcadores desta runtime, partilhados entre conversas (ver `ChatRuntime.bookmarks`). */
   private get bookmarks(): Bookmark[] {
@@ -767,6 +960,207 @@ export class ConversationController implements vscode.Disposable {
       current && typeof current === "object" && !Array.isArray(current) ? { ...current } : {}
     next[this.id] = agent
     void this.context.workspaceState.update(AGENT_BY_CONVERSATION_KEY, next)
+  }
+
+  // ----- T70: estilo de saída -----
+
+  /**
+   * Rótulo pt-PT do estilo: o nome da lista dada (ou de uma lista fresca nos
+   * incorporados), senão o nome do ficheiro sem `.md` para personalizados;
+   * "Padrão" no default. Nunca o id cru (`custom:formal.md`).
+   */
+  private outputStyleLabel(styleID: string, styles?: readonly OutputStyleInfo[]): string {
+    if (isDefaultStyleID(styleID)) return "Padrão"
+    const found = styles?.find((s) => s.id === styleID)
+    if (found) return found.name
+    const builtin = allOutputStyles([]).find((s) => s.id === styleID)
+    if (builtin) return builtin.name
+    const fileName = isCustomStyleID(styleID) ? styleID.slice("custom:".length) : undefined
+    if (fileName) return fileName.replace(/\.md$/i, "") || fileName
+    return styleID
+  }
+
+  /**
+   * Confirma o estilo activo ao webview (pílula do compositor). Sem `styles`
+   * (arranque, troca de sessão, guardar ficheiro) o nome de um personalizado
+   * resolve-se do ficheiro; uma resposta tardia de outra sessão é deitada
+   * fora (a sessão activa mudou entretanto).
+   */
+  private postOutputStyle(styles?: readonly OutputStyleInfo[]): void {
+    const sidAtStart = this.sessionID
+    const styleID = this.activeStyleID
+    if (styles) {
+      this.post({ type: "outputStyleChanged", styleID, label: this.outputStyleLabel(styleID, styles) })
+      return
+    }
+    if (isDefaultStyleID(styleID) || !sidAtStart) {
+      this.post({ type: "outputStyleChanged", styleID, label: this.outputStyleLabel(styleID) })
+      return
+    }
+    if (isCustomStyleID(styleID)) {
+      // Nome do ficheiro já (fallback sem lista); a resposta da leitura
+      // confirma o nome do frontmatter quando chegar — só se a sessão for
+      // ainda a activa.
+      this.post({ type: "outputStyleChanged", styleID, label: this.outputStyleLabel(styleID) })
+      void this.resolveCustomStyleLabel(sidAtStart, styleID)
+      return
+    }
+    this.post({ type: "outputStyleChanged", styleID, label: this.outputStyleLabel(styleID) })
+  }
+
+  /** Lê o nome de um estilo personalizado e repõe a pílula (se a sessão ainda for a mesma). */
+  private async resolveCustomStyleLabel(sid: string, styleID: string): Promise<void> {
+    const folder = this.baseFolder()
+    if (!folder) return
+    const file: CustomStyleFile | undefined = await readCustomStyleByID(
+      folder.uri.fsPath,
+      this.validationFolders(),
+      styleID,
+    )
+    if (this.disposed || this.sessionID !== sid || this.activeStyleID !== styleID) return
+    if (!file) return
+    this.post({ type: "outputStyleChanged", styleID, label: file.name })
+  }
+
+  /**
+   * Guarda o estilo de `sid` (o "Padrão" apaga a entrada) via a função pura
+   * `styleMapWithStyle`. Sem sessão não há onde guardar: devolve `false`.
+   */
+  private persistOutputStyle(styleID: string, sid: string | undefined = this.sessionID): boolean {
+    if (!sid) return false
+    const next = styleMapWithStyle(
+      this.context.workspaceState.get(OUTPUT_STYLE_BY_SESSION_KEY),
+      sid,
+      styleID,
+    )
+    void this.context.workspaceState.update(OUTPUT_STYLE_BY_SESSION_KEY, next)
+    return true
+  }
+
+  /**
+   * T70: um fork herda o estilo da sessão de origem
+   * (`styleMapCopiedToFork`); apagar uma sessão limpa a sua entrada
+   * (`styleMapWithoutSession`).
+   */
+  private copyOutputStyleToFork(fromSessionID: string, toSessionID: string): void {
+    const next = styleMapCopiedToFork(
+      this.context.workspaceState.get(OUTPUT_STYLE_BY_SESSION_KEY),
+      fromSessionID,
+      toSessionID,
+    )
+    void this.context.workspaceState.update(OUTPUT_STYLE_BY_SESSION_KEY, next)
+  }
+
+  /** Limpa a entrada de estilo de uma sessão apagada (T70). */
+  private forgetOutputStyle(sessionID: string): void {
+    const next = styleMapWithoutSession(
+      this.context.workspaceState.get(OUTPUT_STYLE_BY_SESSION_KEY),
+      sessionID,
+    )
+    void this.context.workspaceState.update(OUTPUT_STYLE_BY_SESSION_KEY, next)
+  }
+
+  /**
+   * Instruções `system` do estilo de `sid` (T70): texto dos incorporados ou
+   * o corpo do ficheiro personalizado (lido agora, para uma edição valer
+   * já). `undefined` no "Padrão" (nunca uma string vazia) e quando o
+   * ficheiro do estilo desapareceu — nesse caso cai para o "Padrão" com um
+   * aviso pt-PT no chat e o prompt vai na mesma. A sessão viaja por
+   * argumento: quem chama pode estar a entregar para outra sessão, e o
+   * `this.sessionID` entretanto mudado não pode trocar o estilo a meio.
+   */
+  private async styleSystemInstruction(sid: string): Promise<string | undefined> {
+    const styleID = styleIDForSession(
+      this.context.workspaceState.get(OUTPUT_STYLE_BY_SESSION_KEY),
+      sid,
+    )
+    if (isDefaultStyleID(styleID)) return undefined
+    if (isCustomStyleID(styleID)) {
+      const folder = this.baseFolder()
+      if (!folder) return this.outputStyleGone(sid, styleID)
+      const file = await readCustomStyleByID(
+        folder.uri.fsPath,
+        this.validationFolders(),
+        styleID,
+      )
+      if (!file || !file.body) return this.outputStyleGone(sid, styleID)
+      return file.body
+    }
+    const instruction = builtinStyleInstruction(styleID)
+    if (!instruction) return this.outputStyleGone(sid, styleID)
+    return instruction
+  }
+
+  /**
+   * Estilo de `sid` sumido: volta essa sessão ao "Padrão" com aviso pt-PT e
+   * sem `system`. A pílula só se repõe ao webview se a sessão ainda for a
+   * activa (a troca de sessão entretanto não se desfaz).
+   */
+  private outputStyleGone(sid: string, styleID: string): undefined {
+    this.persistOutputStyle(DEFAULT_STYLE_ID, sid)
+    // A pílula só se repõe e o aviso só entra na conversa activa: o prompt
+    // pode estar a entregar para outra sessão (fila drenada após a troca),
+    // e um aviso nesta conversa seria só ruído.
+    if (this.sessionID === sid) {
+      this.postOutputStyle()
+      this.post({
+        type: "error",
+        message: `O estilo de saída "${this.outputStyleLabel(styleID)}" já não existe. Voltou ao estilo Padrão.`,
+      })
+    }
+    return undefined
+  }
+
+  /**
+   * `/output-style` (T70): sem argumentos abre um QuickPick com o estilo
+   * activo marcado; com argumento escolhe directamente (sem acentos nem
+   * caixa). Cancelar não muda nada; nome desconhecido é um erro pt-PT.
+   * A sessão é capturada ao entrar: se a sessão activa mudar durante a
+   * leitura da lista ou do QuickPick, não se escreve em mais ninguém.
+   */
+  private async outputStyleSlash(args: string): Promise<void> {
+    const sidAtStart = this.sessionID
+    try {
+      await this.ensureConnected()
+    } catch (err) {
+      this.post({ type: "error", message: errorMessage(err) })
+      return
+    }
+    if (this.disposed) return
+    const sid = this.sessionID ?? sidAtStart
+    if (!sid) {
+      this.post({ type: "error", message: "Sem sessão activa para mudar o estilo de saída." })
+      return
+    }
+    const styles = await listOutputStyles(this.output, this.validationFolders())
+    if (this.disposed || this.sessionID !== sid) return
+    const active = styleIDForSession(
+      this.context.workspaceState.get(OUTPUT_STYLE_BY_SESSION_KEY),
+      sid,
+    )
+    const wanted = args.trim()
+    if (wanted) {
+      const found = findOutputStyle(styles, wanted)
+      if (!found) {
+        this.post({ type: "error", message: `Estilo de saída não encontrado: ${wanted}` })
+        return
+      }
+      if (!this.persistOutputStyle(found.id, sid)) return
+      if (this.sessionID === sid) this.postOutputStyle(styles)
+      return
+    }
+    const pick = await vscode.window.showQuickPick(
+      styles.map((s) => ({
+        label: s.name,
+        description: s.id === active ? "actual" : s.description || undefined,
+        styleID: s.id,
+      })),
+      { title: "Estilo de saída", placeHolder: "Escolhe o estilo de saída" },
+    )
+    if (!pick) return
+    if (this.disposed || this.sessionID !== sid) return
+    if (!this.persistOutputStyle(pick.styleID, sid)) return
+    if (this.sessionID === sid) this.postOutputStyle(styles)
   }
 
   /**
@@ -898,11 +1292,28 @@ export class ConversationController implements vscode.Disposable {
         if (ev.affectsConfiguration("opencodeChat.models")) {
           this.onModelsConfigurationChanged()
         }
+        // `opencodeChat.statusLine.command` (T70): a mudança aplica-se já,
+        // sem recarregar — corrida nova com o comando actual, ou a linha
+        // some quando fica vazio/não confiável (o corredor decide).
+        if (ev.affectsConfiguration("opencodeChat.statusLine.command")) {
+          this.requestStatusLine()
+        }
       }),
       // Guardar um ficheiro de agente do projeto (T52): recarrega a lista
       // e oferece reiniciar o servidor (ver `onAgentFileSaved`).
       vscode.workspace.onDidSaveTextDocument((doc) => {
         if (doc.uri.scheme === "file") void this.onAgentFileSaved(doc.uri)
+      }),
+      // Guardar um estilo personalizado (T70): só `<workspace>/.opencode/styles/*.md`
+      // repõe a pílula (o corpo só se lê no envio); outro ficheiro — mesmo
+      // numa pasta `styles` de CSS — não mexe em nada.
+      vscode.workspace.onDidSaveTextDocument((doc) => {
+        if (doc.uri.scheme !== "file") return
+        const saved = doc.uri.fsPath
+        const isStyleFile = this.validationFolders().some(
+          (root) => path.dirname(saved) === path.join(root, ".opencode", "styles") && /\.md$/i.test(saved),
+        )
+        if (isStyleFile) this.postOutputStyle()
       }),
     ]
     // Barra de estado inicial (T26): desligado, com o primeiro modelo da lista
@@ -1170,7 +1581,7 @@ export class ConversationController implements vscode.Disposable {
     return { running: this.server.running, sessionID: sid }
   }
 
-  /** Estado da conversa para a suite de integração: fila, chips, modo, plano e histórico. */
+  /** Estado da conversa para a suite de integração: fila, chips, modo, plano, estilo e histórico. */
   async testState(): Promise<{
     busy: boolean
     paused: boolean
@@ -1181,10 +1592,27 @@ export class ConversationController implements vscode.Disposable {
     terminals: string[][]
     history: { role: string; text: string }[]
     permissions: { id: string; type: string; patterns: string[] }[]
+    /** Regras já anexadas nesta sessão (T66), por ficheiro. */
+    rulesSent: string[]
+    sessionID?: string
+    side?: UiSideQuestion
+    sideForkID?: string
+    tasks: { kind: string; title: string; sessionID?: string }[]
+    sessions: { id: string; title: string }[]
+    finishNotice?: string
+    outputStyle: string
+    statusLine: string
   }> {
     const history = this.bridge && this.sessionID ? await this.bridge.history(this.sessionID) : []
     const sid = this.sessionID
+    const sessions = this.bridge ? await this.bridge.listSessions() : []
     return {
+      ...(this.sessionID ? { sessionID: this.sessionID } : {}),
+      ...(this.lastSideCard ? { side: this.lastSideCard } : {}),
+      ...(this.sideQuestions.forkSessionID ? { sideForkID: this.sideQuestions.forkSessionID } : {}),
+      tasks: this.runningTaskList.map((t) => ({ kind: t.kind, title: t.title, ...(t.sessionID ? { sessionID: t.sessionID } : {}) })),
+      sessions: sessions.map((x) => ({ id: x.id, title: x.title })),
+      ...(this.lastFinishNotice ? { finishNotice: this.lastFinishNotice } : {}),
       busy: this.busy,
       paused: this.messageQueue.paused,
       queue: this.messageQueue.list().map((m) => m.id),
@@ -1206,6 +1634,9 @@ export class ConversationController implements vscode.Disposable {
             patterns: [...(r.patterns ?? [])],
           }))
         : [],
+      rulesSent: this.sessionID ? this.ruleTracker.sentFiles(this.sessionID) : [],
+      outputStyle: this.activeStyleID,
+      statusLine: this.statusLineText,
     }
   }
 
@@ -1426,7 +1857,8 @@ export class ConversationController implements vscode.Disposable {
       await this.ensureConnected()
       const bridge = this.bridge
       if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
-      const sessions = await bridge.listSessions()
+      // T59: forks de pergunta lateral não são sessões do utilizador.
+      const sessions = withoutSideQuestionSessions(await bridge.listSessions())
       if (this.bridge !== bridge) return
       if (sessions.length === 0) {
         void vscode.window.showInformationMessage("Não há sessões para mostrar.")
@@ -1633,6 +2065,8 @@ export class ConversationController implements vscode.Disposable {
       const restMeta = { ...this.runtime.sessionMeta }
       delete restMeta[sessionID]
       this.runtime.persistSessionMeta(restMeta)
+      // T70: a entrada de estilo da sessão apagada cai com ela.
+      this.forgetOutputStyle(sessionID)
       this.runtime.notifySessionDeleted(sessionID, this)
       if (this.bridge !== bridge) return true
       if (wasActive) {
@@ -1738,6 +2172,8 @@ export class ConversationController implements vscode.Disposable {
       }
       const finalTitle = title ?? forkTitle(originalTitle)
       await bridge.renameSession(newID, finalTitle)
+      // T70: o ramo herda o estilo de saída da sessão de origem.
+      this.copyOutputStyleToFork(sid, newID)
       this.setSessionID(newID)
       this.busy = false
       this.post({ type: "sessionReset", sessionID: newID })
@@ -1803,6 +2239,8 @@ export class ConversationController implements vscode.Disposable {
           this.post({ type: "error", message: "Esta sessão já está aberta noutra conversa (sidebar ou separador)." })
           return
         }
+        // T70: o ramo herda o estilo de saída da sessão de origem.
+        this.copyOutputStyleToFork(sid, newID)
         this.setSessionID(newID)
         this.busy = false
         this.post({ type: "sessionReset", sessionID: newID })
@@ -1814,6 +2252,40 @@ export class ConversationController implements vscode.Disposable {
       }
     } catch (err) {
       this.reportError(err, "ramificar aqui falhou")
+    }
+  }
+
+  /**
+   * `/btw <pergunta>` (T59): pergunta lateral num fork da sessão inteira,
+   * com o mesmo modelo e o agente `plan` (só leitura). Funciona com a
+   * conversa principal ocupada — o fork copia o que já está guardado e a
+   * volta principal não é parada nem bloqueada. Problemas de parse ficam
+   * no cartão; sem ligação/sessão fica o erro no chat.
+   */
+  private async btwSlash(args: string, modelID: string): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      const chosen =
+        typeof modelID === "string" && modelID.trim() ? modelID : (this.activeModelID ?? this.modelOptions()[0].modelID)
+      const parsed = this.parseModel(chosen?.trim() || this.modelOptions()[0].modelID)
+      const fullModelID = `${parsed.providerID}/${parsed.modelID}`
+      const variant = this.variantForModel(fullModelID)
+      await this.sideQuestions.ask({
+        bridge,
+        mainSessionID: sid,
+        question: args,
+        providerID: parsed.providerID,
+        modelID: parsed.modelID,
+        ...(variant ? { variant } : {}),
+      })
+    } catch (err) {
+      this.reportError(err, "pergunta lateral falhou")
     }
   }
 
@@ -2264,6 +2736,11 @@ export class ConversationController implements vscode.Disposable {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    // T59: fechar a conversa apaga o fork da pergunta lateral, se houver.
+    this.sideQuestions.dispose(this.bridge)
+    // Campo opcional: nunca criar um corredor só para o descartar.
+    this.statusLineRunner?.dispose()
+    this.statusLineRunner = undefined
     this.messageSub?.dispose()
     for (const sub of this.implicitSubs) sub.dispose()
     this.webview = undefined
@@ -2343,17 +2820,12 @@ export class ConversationController implements vscode.Disposable {
   private refreshImplicitContext(force = false): void {
     const enabled = this.implicitContextEnabled()
     const editor = vscode.window.activeTextEditor
-    const folders = vscode.workspace.workspaceFolders
+    // T67: a validação usa `validationFolders()` (a raiz da worktree).
+    const folders = this.validationFolders()
     const inside =
       !!editor &&
-      !!folders &&
       folders.length > 0 &&
-      isInsideFolders(
-        editor.document.uri.fsPath,
-        folders.map((f) => f.uri.fsPath),
-        process.platform,
-        realPathResolver,
-      )
+      isInsideFolders(editor.document.uri.fsPath, folders, process.platform, realPathResolver)
     const usable =
       enabled && editor && editor.document.uri.scheme === "file" && inside ? editor : undefined
     const candidate = usable ? implicitCandidateForEditor(usable) : null
@@ -2435,6 +2907,9 @@ export class ConversationController implements vscode.Disposable {
         // Escolha na pílula do agente (T52): valida contra os primários,
         // guarda por conversa e confirma com `agentsChanged`/`agentChanged`.
         return this.setAgentFromWebview(msg.agent)
+      case "pickOutputStyle":
+        // Clique na pílula do estilo (T70): o mesmo QuickPick do `/output-style`.
+        return this.outputStyleSlash("")
       case "createAgent":
         // "Criar agente…" do bloco `/agents` (T52).
         return this.createAgent()
@@ -2476,6 +2951,8 @@ export class ConversationController implements vscode.Disposable {
         this.setActiveModel(msg.modelID)
         return this.slash(msg.name, msg.args, msg.modelID, msg.agent)
       case "abort":
+        // T63: Parar/Esc desarma a notificação desta volta (o utilizador parou-a).
+        this.turnAbortedByUser = true
         // Parar (botão "Parar" ou `Esc` no input, T18) limpa também a fila:
         // senão a mensagem seguinte era enviada mal o agente parasse e o
         // "parar" não parava nada. Limpar levanta também a pausa (revisão T18).
@@ -2529,6 +3006,9 @@ export class ConversationController implements vscode.Disposable {
         return this.questionReject(msg.questionID)
       case "revertToMessage":
         return this.revertToMessage(msg.messageID)
+      case "checkpointVariant":
+        // T64: variantes do menu "Voltar a este ponto".
+        return this.checkpointVariant(msg.messageID, msg.variant)
       case "forkFromMessage":
         return this.forkFromMessage(msg.messageID)
       case "editUserMessage":
@@ -2561,6 +3041,12 @@ export class ConversationController implements vscode.Disposable {
         return this.showAgentsFromWebview(msg.sessionID)
       case "showSubagentTrace":
         return this.showSubagentTrace(msg.sessionID)
+      case "stopTask":
+        // T63: "Parar" de uma tarefa (linha da tool / lista do `/tasks`).
+        return this.stopTask(msg.sessionID)
+      case "openTasks":
+        // T63: clique na pílula "N tarefas" — o mesmo do slash `/tasks`.
+        return this.showTasks()
       case "buildGraph":
         // Clique na pílula do grafo (T45): gera quando falta, actualiza
         // quando está desactualizado; a runtime repinta todas as pílulas.
@@ -2586,6 +3072,11 @@ export class ConversationController implements vscode.Disposable {
       case "rejectPlan":
         // "Rejeitar" (T56): fica no Plan e fecha a barra.
         return this.rejectPlan(msg.messageID)
+      case "dismissSideQuestion":
+        // T59: "Fechar" do cartão /btw — apaga o fork e esconde o cartão.
+        await this.sideQuestions.dismiss(this.bridge)
+        this.post({ type: "sideQuestion", card: null })
+        return
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
@@ -2604,6 +3095,9 @@ export class ConversationController implements vscode.Disposable {
       this.post(this.initMessage())
       // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
       this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
+      // Estilo de saída (T70): repõe o da sessão activa e a linha conhecida.
+      this.postOutputStyle()
+      this.postStatusLine()
       // Agentes da pílula (T52): repõe a lista conhecida (ou lê-a já se a
       // vista abriu durante a ligação, como o catálogo acima).
       if (!this.agentsList) {
@@ -2668,6 +3162,9 @@ export class ConversationController implements vscode.Disposable {
     }
     this.onAgentsLoaded()
     this.flushQueue()
+    // Estilo/linha de estado (T70): fotografia da sessão, também sem ligação.
+    this.postOutputStyle()
+    this.postStatusLine()
     // Pílula do grafo (T45): fotografia do disco, também sem ligação ainda.
     void this.postGraph()
     // Pílula MCP (T53): fotografia do servidor, também sem ligação ainda.
@@ -2776,6 +3273,61 @@ export class ConversationController implements vscode.Disposable {
     this.emitStatusBar()
     // Ao mudar de modelo, o esforço repõe-se do guardado desse modelo (T41).
     this.postEffortChangedFor(id)
+    // T70: modelo novo -> fotografia nova da linha de estado (em fundo).
+    this.requestStatusLine()
+  }
+
+  // ----- T70: linha de estado -----
+
+  /**
+   * Fotografia actual para o comando da linha de estado (valores
+   * desconhecidos = `null`). Construída quando a corrida arranca (o
+   * corredor chama isto), não quando o gatilho dispara — modelo, título,
+   * uso e catálogo da sessão nova já estão carregados. O agente é o
+   * efectivo (`plan` no modo Plan), o mesmo que um envio usaria.
+   */
+  private statusLineSnapshot(): { payload: ReturnType<typeof buildStatusLinePayload>; cwd: string } {
+    const folder = this.baseFolder()
+    const cwd = folder?.uri.fsPath ?? ""
+    const usage = this.usage.snapshot(
+      contextLimitFor(this.catalog?.contextLimits, this.activeModelID ?? this.usageModelID),
+    )
+    const payload = buildStatusLinePayload({
+      model: this.activeModelID ?? this.usageModelID,
+      agent: this.effectiveAgentForSend(undefined),
+      mode: this.permissionMode,
+      sessionID: this.sessionID,
+      sessionTitle: this.sessionTitle,
+      contextPercent: usage.percent,
+      cost: usage.totalCost > 0 ? usage.totalCost : undefined,
+      cwd,
+      gitBranch: folder ? gitBranchOf(folder.uri.fsPath) : undefined,
+    })
+    return { payload, cwd }
+  }
+
+  /**
+   * Pede uma corrida da linha de estado (T70): fim de turno, modelo novo ou
+   * sessão mudada. O corredor junta corridas seguidas e nunca bloqueia; sem
+   * comando configurado ou em workspace não confiável, a linha esconde-se
+   * sem criar o corredor (`hide()` invalida e mata qualquer corrida).
+   */
+  private requestStatusLine(): void {
+    const command = vscode.workspace
+      .getConfiguration("opencodeChat.statusLine")
+      .get<string>("command", "")
+    if (typeof command !== "string" || command.trim() === "" || !vscode.workspace.isTrusted) {
+      this.statusLineText = ""
+      this.statusLineRunner?.hide()
+      this.post({ type: "statusLine", text: "" })
+      return
+    }
+    this.statusLine.trigger()
+  }
+
+  /** Repõe a linha conhecida no webview (snapshot ao recriar a vista). */
+  private postStatusLine(): void {
+    this.post({ type: "statusLine", text: this.statusLineText })
   }
 
   // ---------- Esforço (variante) por modelo (T41) ----------
@@ -2936,13 +3488,18 @@ export class ConversationController implements vscode.Disposable {
     }
     if (isEmptyMentionQuery(query)) {
       try {
-        const folders = vscode.workspace.workspaceFolders ?? []
+        // T67: numa runtime de worktree, a lista vem da própria worktree
+        // (o `findFiles` do workspace não a vê — está fora das pastas).
         const searchExclude = vscode.workspace.getConfiguration("search").get("exclude")
         const exclude = buildWorkspaceMentionExcludeGlob(searchExclude)
-        const uris = await vscode.workspace.findFiles("**/*", exclude, EMPTY_MENTION_MAX_FILES)
+        const worktreeRoot = this.runtime.worktreeRoot
+        const uris = worktreeRoot
+          ? await listWorktreeFiles(worktreeRoot, EMPTY_MENTION_MAX_FILES)
+          : await vscode.workspace.findFiles("**/*", exclude, EMPTY_MENTION_MAX_FILES)
+        const folders = worktreeRoot ? [worktreeRoot] : (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)
         const files = workspaceMentionResults(
           uris.map((u) => u.fsPath),
-          folders.map((f) => f.uri.fsPath),
+          folders,
           EMPTY_MENTION_MAX_FILES,
           process.platform,
         )
@@ -3500,18 +4057,14 @@ export class ConversationController implements vscode.Disposable {
    * de ficheiro não se duplica.
    */
   private async addFileChip(raw: string): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders
-    const folder = folders?.[0]
-    if (!folders || !folder) return
+    // T67: base/validação desta conversa (worktree ou workspace).
+    const folders = this.validationFolders()
+    const folder = this.baseFolder()
+    if (folders.length === 0 || !folder) return
     const p = parseFileRef(raw).path
     if (p === "") return
     const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
-    const inside = isInsideFolders(
-      target.fsPath,
-      folders.map((f) => f.uri.fsPath),
-      process.platform,
-      realPathResolver,
-    )
+    const inside = isInsideFolders(target.fsPath, folders, process.platform, realPathResolver)
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })
       return
@@ -3591,18 +4144,14 @@ export class ConversationController implements vscode.Disposable {
    * mais o manifesto de texto. Reutiliza o glob de exclusão da query vazia.
    */
   private async addFolderChip(raw: string): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders
-    const folder = folders?.[0]
-    if (!folders || !folder) return
+    // T67: base/validação desta conversa (worktree ou workspace).
+    const folders = this.validationFolders()
+    const folder = this.baseFolder()
+    if (folders.length === 0 || !folder) return
     const p = parseFileRef(raw).path.replace(/\/+$/, "")
     if (p === "") return
     const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
-    const inside = isInsideFolders(
-      target.fsPath,
-      folders.map((f) => f.uri.fsPath),
-      process.platform,
-      realPathResolver,
-    )
+    const inside = isInsideFolders(target.fsPath, folders, process.platform, realPathResolver)
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })
       return
@@ -3723,19 +4272,15 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "error", message: "Símbolo inválido." })
       return
     }
-    const folders = vscode.workspace.workspaceFolders
-    const folder = folders?.[0]
-    if (!folders || !folder) return
+    // T67: base/validação desta conversa (worktree ou workspace).
+    const folders = this.validationFolders()
+    const folder = this.baseFolder()
+    if (folders.length === 0 || !folder) return
     // O caminho vem do webview: a guarda do projecto corre sempre.
     const target = path.isAbsolute(filePath)
       ? vscode.Uri.file(filePath)
       : vscode.Uri.joinPath(folder.uri, filePath)
-    const inside = isInsideFolders(
-      target.fsPath,
-      folders.map((f) => f.uri.fsPath),
-      process.platform,
-      realPathResolver,
-    )
+    const inside = isInsideFolders(target.fsPath, folders, process.platform, realPathResolver)
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })
       return
@@ -3949,6 +4494,8 @@ export class ConversationController implements vscode.Disposable {
       // `sessionReset` anterior já limpou o valor da vista (T35).
       this.postSessionTime()
       this.postUsage()
+      // T63: o histórico reposto pode trazer tarefas ainda a correr.
+      this.refreshRunningTasks()
     } catch (err) {
       this.output.appendLine(`[chat] histórico falhou: ${errorMessage(err)}`)
     }
@@ -3985,6 +4532,10 @@ export class ConversationController implements vscode.Disposable {
       const perms = await bridge.pendingPermissions(sid)
       if (this.bridge !== bridge || this.sessionID !== sid) return
       this.busy = state === "busy"
+      // T63: ressync/replay nunca notifica — o estado lido arma só a volta
+      // que ele próprio confirma a correr (e o primeiro idle dela notifica).
+      this.turnNotificationArmed = state === "busy"
+      this.turnAbortedByUser = false
       this.setServerActivity(state === "busy" ? "busy" : "ready")
       this.post({ type: "status", state })
       // O SDK v1 devolve [] aqui; as pendentes vêm do mapa guardado nos eventos.
@@ -3997,6 +4548,8 @@ export class ConversationController implements vscode.Disposable {
     await this.resyncTodos(bridge, sid)
     await this.resyncChanges(bridge, sid)
     await this.resyncRedo(bridge, sid)
+    // T63: fotografia das tarefas em execução ao ressincronizar (replay/reconexão).
+    this.refreshRunningTasks()
     // Pílula MCP (T53): nova fotografia ao ressincronizar, como os todos.
     void this.postMcp()
     // O agente pode ter terminado enquanto estávamos desligados: idle repõe
@@ -4606,7 +5159,8 @@ export class ConversationController implements vscode.Disposable {
     if (part.type !== "tool") return part
     if (part.diff) {
       const matched = this.changes.find(part.diff.file)
-      const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)
+      // T67: relativiza contra as pastas desta conversa (worktree incluída).
+      const folders = this.validationFolders()
       const file = matched
         ? matched.file
         : relativeDisplayPath(part.diff.file, folders, process.platform === "win32")
@@ -4926,11 +5480,23 @@ export class ConversationController implements vscode.Disposable {
       // Os provisórios por associar são da sessão anterior: trocá-la (ou
       // perder a ligação) descarta a fila do checkpoint ao vivo (T17).
       this.pendingUserMessages.setSession(sid)
+      // T59: a pergunta lateral era um fork da sessão anterior: apaga-o e
+      // fecha o cartão (sem ponte, a limpeza da ligação seguinte apaga-o).
+      if (this.sideQuestions.forkSessionID !== undefined) {
+        void this.sideQuestions.dismiss(this.bridge)
+        this.post({ type: "sideQuestion", card: null })
+      }
       // As mensagens em fila eram para a sessão anterior (T18): caem com ela.
       this.messageQueue.setSession(sid)
       this.postQueue()
       // As esperas do diff do inline (T22) eram da sessão anterior: caem também.
       this.inlineDiff.clear()
+      // T63: as tarefas em execução e a notificação armada eram da sessão
+      // anterior: caem com ela (a nova lista chega pelo resync/histórico).
+      this.runningTaskList = []
+      this.post({ type: "runningTasks", tasks: [] })
+      this.turnNotificationArmed = false
+      this.turnAbortedByUser = false
       // O uso (tokens/custo) é da sessão anterior: a nova recomeça do zero e
       // o histórico reposto volta a enchê-lo.
       this.usage.reset()
@@ -4961,7 +5527,14 @@ export class ConversationController implements vscode.Disposable {
     if (sid !== undefined && this.kind === "sidebar") {
       void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sid)
     }
-    if (sid !== previous) this.runtime.notifySessionChanged(this)
+    if (sid !== previous) {
+      // T70: só com a sessão realmente mudada e já atribuída — o estilo parte
+      // do guardado dela (ou "Padrão") e a linha de estado fotografa a
+      // sessão nova (nunca a anterior, nem em corridas repetidas).
+      this.postOutputStyle()
+      this.requestStatusLine()
+      this.runtime.notifySessionChanged(this)
+    }
   }
 
   /** Actualiza o título conhecido da sessão (anfitriões/runtime, T42). */
@@ -4969,6 +5542,7 @@ export class ConversationController implements vscode.Disposable {
     const cleanTitle = title?.trim() ? title.trim() : undefined
     if (this.sessionTitle === cleanTitle) return
     this.sessionTitle = cleanTitle
+    this.requestStatusLine()
     if (this.sessionID) this.runtime.notifySessionChanged(this)
   }
 
@@ -5229,12 +5803,72 @@ export class ConversationController implements vscode.Disposable {
 
   // ---------- Ações ----------
 
+  /** Host da memória/regras (T66) desta conversa: erros no chat, log no canal. */
+  private memoryHost(): MemoryHost {
+    return {
+      postError: (message) => this.post({ type: "error", message }),
+      log: (line) => this.output.appendLine(line),
+      restartServer: () => this.runtime.restart(),
+      serverInstructions: async () => {
+        const bridge = this.bridge
+        if (!bridge?.serverInstructions) return []
+        return bridge.serverInstructions()
+      },
+      // T67: numa conversa de worktree, a raiz dela em vez da pasta do workspace.
+      folders: () => this.validationFolders().map((fsPath) => ({ uri: vscode.Uri.file(fsPath), fsPath })),
+    }
+  }
+
+  /**
+   * Nota de memória rápida (T66, Claude Code `#`): uma mensagem de uma só
+   * linha começada por `#` (não `#123`, não `##`, não `#` sozinha) nunca é
+   * enviada ao agente nem entra em fila — mesmo com o agente ocupado — e
+   * não consome os chips do compositor. A decisão é tomada aqui, em
+   * `send()`, e não só no webview: cancelar ou falhar a escrita devolve o
+   * texto ao compositor (`restoreDraft`, só se ele estiver vazio).
+   */
+  private async handleQuickMemory(originalText: string): Promise<boolean> {
+    const parsed = parseQuickMemory(originalText)
+    if (parsed.kind !== "memory") return false
+    const host = this.memoryHost()
+    try {
+      const result = await runQuickMemory(host, parsed.text)
+      if (this.disposed) return true
+      if (result.kind === "saved") {
+        if (result.createdNotes) {
+          await offerAddRuleToInstructions(
+            host,
+            host.folders()[0],
+            ".opencode/rules/notes.md",
+          )
+        }
+        return true
+      }
+      if (result.kind === "failed") {
+        this.output.appendLine(`[memory] nota rápida falhou: ${result.message}`)
+        this.post({ type: "error", message: result.message })
+        if (result.noteInDocument) return true
+      }
+      // Cancel/failed: the text goes back to the composer (only if empty).
+      this.post({ type: "restoreDraft", text: originalText })
+      return true
+    } catch (err) {
+      this.output.appendLine(`[memory] nota rápida falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: "Não foi possível guardar a nota." })
+      this.post({ type: "restoreDraft", text: originalText })
+      return true
+    }
+  }
+
   private async send(
     text: string,
     modelID: string,
     agent: AgentName,
     delivery?: SendDelivery,
   ): Promise<void> {
+    // Nota rápida (`#…`, T66): decidida na extensão, antes de qualquer
+    // fila — nunca é enfileirada nem consome chips, mesmo ocupado.
+    if (await this.handleQuickMemory(text)) return
     // T62: a fotografia dos chips tira-se na submissão, antes dos hooks —
     // durante um hook de 30 s o utilizador pode anexar chips para a
     // mensagem seguinte, e eles não podem ir com esta. Com bloqueio, falha
@@ -5524,6 +6158,10 @@ export class ConversationController implements vscode.Disposable {
     this.userBubbleChips.set(tempID, entry.chips.map((c) => ({ ...c })))
     this.post({ type: "userMessage", id: tempID, text: entry.text, chips: entry.chips })
     this.busy = true
+    // T63: envio novo arma a notificação do fim da volta (se o servidor não
+    // confirmar com busy, o primeiro idle repete e não notifica duas vezes).
+    this.turnNotificationArmed = true
+    if (!steering) this.turnAbortedByUser = false
     this.post({ type: "status", state: "busy" })
     // A conversa avançou: a barra do plano anterior (T56) sai.
     if (this.planReviewState) {
@@ -5544,6 +6182,29 @@ export class ConversationController implements vscode.Disposable {
     // Agente desta volta (T56): o `idle` só mostra a barra do plano quando
     // a volta correu com o agente `plan`.
     this.liveTurnAgent = entry.agent
+    // Regras com globs (T66): casadas aqui, quando o prompt sai mesmo —
+    // cobre directos e enfileirados; nunca para shell. As parts sintéticas
+    // vão entre os chips e o texto do utilizador, sem mutar `entry.parts`
+    // (uma falha pode repetir o envio). Falha de leitura nunca bloqueia.
+    let selectedRules: SelectedRule[] = []
+    if (entry.shellCommand === undefined) {
+      try {
+        selectedRules = rulesForPrompt({
+          chips: entry.chips,
+          parts: entry.parts,
+          userText: entry.text,
+          host: this.memoryHost(),
+          alreadySent: this.ruleTracker.sentFor(sid),
+        })
+      } catch (err) {
+        this.output.appendLine(`[memory] regras falharam (ignorado): ${errorMessage(err)}`)
+        selectedRules = []
+      }
+    }
+    const promptParts: PromptPart[] =
+      selectedRules.length > 0
+        ? (withRuleParts(entry.parts, selectedRules.map(rulePartText), entry.text) as PromptPart[])
+        : entry.parts
     try {
       // Comando shell (T48): `runShell` em vez de `prompt` — a bolha já vai
       // como `! <comando>` e a saída chega como a part `bash` concluída.
@@ -5555,13 +6216,22 @@ export class ConversationController implements vscode.Disposable {
         })
       } else {
         this.staleIdleUntil = Date.now() + 5000
+        // T70: o estilo activo vai como `system` em TODO prompt (incl. fila,
+        // steering, reenvio editado, plano e inline — todos passam aqui);
+        // comandos shell não são prompts e ficam de fora. O corpo do estilo
+        // personalizado lê-se agora (edição vale já); sumido, cai ao Padrão.
+        const system = await this.styleSystemInstruction(sid)
         await bridge.prompt(sid, {
-          parts: entry.parts,
+          parts: promptParts,
           providerID: parsed.providerID,
           modelID: parsed.modelID,
           agent: entry.agent,
           ...(entry.variant ? { variant: entry.variant } : {}),
+          ...(system ? { system } : {}),
         })
+        // Só depois de o servidor aceitar: as regras contam como enviadas
+        // nesta sessão (uma falha de envio pode repetir a mensagem, T66).
+        if (selectedRules.length > 0) this.ruleTracker.record(sid, selectedRules)
       }
     } catch (err) {
       // T62: a volta recusada não corre `Stop`.
@@ -5592,6 +6262,8 @@ export class ConversationController implements vscode.Disposable {
       timer = setTimeout(resolve, 5000)
     })
     this.staleIdleUntil = 0
+    // T63: "Parar e enviar" também é um abort do utilizador — a volta parada não notifica.
+    this.turnAbortedByUser = true
     try {
       await bridge.abort(sid)
       await idle
@@ -5778,11 +6450,38 @@ export class ConversationController implements vscode.Disposable {
       case "hooks":
         // `/hooks` (T62): local — painel de hooks e aprovação do conteúdo.
         return this.showHooksPanel()
+      case "memory":
+        // `/memory` (T66): local — QuickPick de memória/regras do projeto.
+        return this.showMemory()
+      case "tasks":
+        // T63: local — lista as tarefas em execução desta conversa.
+        return this.showTasks()
       case "review-plan":
         // `/review-plan` (T56): local — abre o documento do plano actual.
         return this.reviewPlanSlash()
+      case "btw":
+        // `/btw <pergunta>` (T59): local — fork + agente plan, cartão acima do compositor.
+        return this.btwSlash(parsed.args, modelID)
+      case "output-style":
+        // `/output-style` (T70): local — escolhe o estilo da sessão.
+        return this.outputStyleSlash(parsed.args)
       default:
         return this.serverSlash(parsed.name, parsed.args, parsed.kind, modelID, agent)
+    }
+  }
+
+  /**
+   * `/memory` (T66): abre o QuickPick de memória/regras (`src/memory.ts`).
+   * Nada é oferecido depois do picker — nem quando ele é fechado com Esc,
+   * nem quando um ficheiro é apenas aberto: cada regra sempre-activa não
+   * carregada tem o seu item explícito "Carregar sempre: <ficheiro>" e só
+   * escolhê-lo corre `offerAddRuleToInstructions`.
+   */
+  private async showMemory(): Promise<void> {
+    try {
+      await showMemoryPicker(this.memoryHost())
+    } catch (err) {
+      this.reportError(err, "abrir memória falhou")
     }
   }
 
@@ -6046,6 +6745,10 @@ export class ConversationController implements vscode.Disposable {
     if (!(await this.confirmRevertRedo("Desfazer", confirmMessage))) return false
     await bridge.revertSession(sid, targetID)
     if (this.bridge !== bridge || this.sessionID !== sid) return false
+    // O revert tira o texto das regras do contexto (T66): elas voltam a ser
+    // anexadas quando casarem de novo (o reenvio de um pedido editado passa
+    // por aqui também).
+    this.ruleTracker.clear(sid)
     this.post({ type: "sessionReset", sessionID: sid, label })
     // O reset apaga as bolhas e o histórico reposto já traz os ids reais:
     // nenhum provisório pendente tem bloco onde possa ser trocado (T17).
@@ -6067,6 +6770,9 @@ export class ConversationController implements vscode.Disposable {
     if (!(await this.confirmRevertRedo("Refazer"))) return
     await bridge.unrevertSession(sid)
     if (this.bridge !== bridge || this.sessionID !== sid) return
+    // Como no revert (T66): o ramo repõe-se com o texto das regras; o
+    // registo limpa-se para voltarem a ser anexadas quando casarem.
+    this.ruleTracker.clear(sid)
     this.post({ type: "sessionReset", sessionID: sid, label: "Última mensagem refeita" })
     this.pendingUserMessages.clear()
     this.messageQueue.clear()
@@ -6113,6 +6819,238 @@ export class ConversationController implements vscode.Disposable {
       await this.applyRevert(bridge, sid, targetID, "Voltou a este ponto")
     } catch (err) {
       this.reportError(err, "voltar a este ponto falhou")
+    }
+  }
+
+  // ---------- Checkpoint variants (T64) ----------
+
+  /**
+   * Guarda comum das variantes do menu "Voltar a este ponto" (T64): a mesma
+   * do `revertToMessage` — sessão ligada, não ocupado, id validado com
+   * `hasUserMessage` contra o histórico da sessão activa. Devolve o alvo
+   * validado, ou `undefined` já com o erro em pt-PT publicado no chat.
+   */
+  private async validateCheckpointTarget(
+    bridge: IOpencodeBridge,
+    sid: string,
+    messageID: string,
+  ): Promise<string | undefined> {
+    if (this.busy) {
+      this.post({ type: "error", message: "O agente está ocupado. Espera que termine ou para-o primeiro." })
+      return undefined
+    }
+    const targetID = typeof messageID === "string" ? messageID.trim() : ""
+    const history = targetID ? await bridge.history(sid) : []
+    if (this.bridge !== bridge || this.sessionID !== sid) return undefined
+    if (!hasUserMessage(history, targetID)) {
+      this.post({
+        type: "error",
+        message: "Esta mensagem não está no histórico desta sessão, por isso não há ponto a que voltar.",
+      })
+      return undefined
+    }
+    return targetID
+  }
+
+  /**
+   * Troca esta conversa para uma sessão já ramificada (T64): o mesmo fim do
+   * "Mudar para aqui" do `forkFromMessage` — reclama a sessão no registo,
+   * repõe a vista (`sessionReset` + histórico + resync) e mantém o título
+   * do ramo. Quem chama já validou que a sessão não está aberta noutra
+   * conversa (senão o `setSessionID` recusaria a reclamação).
+   */
+  private async switchToForkedSession(
+    bridge: IOpencodeBridge,
+    newID: string,
+    finalTitle: string,
+  ): Promise<void> {
+    const owner = this.runtime.registry.ownerOf(newID)
+    if (owner !== undefined && owner !== this.id) {
+      this.post({ type: "error", message: "Esta sessão já está aberta noutra conversa (sidebar ou separador)." })
+      return
+    }
+    this.setSessionID(newID)
+    this.busy = false
+    this.post({ type: "sessionReset", sessionID: newID })
+    this.post({ type: "status", state: "ready" })
+    this.noteSessionTitle(finalTitle)
+    await this.replayHistory(bridge, newID)
+    if (this.bridge !== bridge || this.sessionID !== newID) return
+    await this.resync()
+  }
+
+  /**
+   * Variantes do menu "Voltar a este ponto" (T64): "Só a conversa" ramifica
+   * na mensagem (o fork exclui-a: voltar ao que vem antes dela) e muda esta
+   * conversa para o ramo, sem tocar nos ficheiros nem apagar a original;
+   * "Resumir a partir daqui" ramifica, resume o ramo com o modelo actual e
+   * só depois muda — se o resumo falhar, apaga o ramo acabado de criar e
+   * fica na conversa original. "Só o código" anda por `codeOnlyFromMessage`.
+   * "Código e conversa" continua a ser o `revertToMessage` (sem passar por
+   * aqui).
+   */
+  private async checkpointVariant(
+    messageID: string,
+    variant: "conversationOnly" | "codeOnly" | "summarizeFromHere",
+  ): Promise<void> {
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      const sid = this.sessionID
+      if (!bridge || !sid) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      // O webview pode mandar qualquer texto: só as três variantes passam.
+      const asked: unknown = variant
+      if (!isCheckpointVariant(asked) || asked === "codeAndConversation") {
+        this.post({ type: "error", message: "Opção de checkpoint desconhecida." })
+        return
+      }
+      const targetID = await this.validateCheckpointTarget(bridge, sid, messageID)
+      if (!targetID) return
+      if (variant === "codeOnly") {
+        await this.codeOnlyFromMessage(bridge, sid, targetID)
+        return
+      }
+      const originalTitle = this.sessionTitle ?? (await this.runtime.findSessionTitle(sid))
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      const newID = await bridge.forkSession(sid, targetID)
+      if (this.bridge !== bridge) return
+      const finalTitle = forkTitle(originalTitle)
+      await bridge.renameSession(newID, finalTitle)
+      if (variant === "summarizeFromHere") {
+        const chosen = this.activeModelID ?? this.modelOptions()[0].modelID
+        const parsed = this.parseModel(chosen?.trim() || this.modelOptions()[0].modelID)
+        try {
+          await bridge.summarizeSession(newID, parsed.providerID, parsed.modelID)
+        } catch (err) {
+          // O resumo falhou: o ramo não serve sem resumo — apaga-o e fica-se
+          // na conversa original, com o erro em pt-PT.
+          try {
+            await bridge.deleteSession(newID)
+          } catch {
+            this.output.appendLine(`[chat] apagar ramo sem resumo (${newID}) falhou`)
+          }
+          this.reportError(err, "resumir a partir daqui falhou")
+          return
+        }
+        if (this.bridge !== bridge || this.sessionID !== sid) return
+      }
+      // T70: o ramo herda o estilo de saída da sessão de origem.
+      this.copyOutputStyleToFork(sid, newID)
+      await this.switchToForkedSession(bridge, newID, finalTitle)
+    } catch (err) {
+      this.reportError(err, "variante de checkpoint falhou")
+    }
+  }
+
+  /**
+   * As alterações por mensagem do servidor (`info.summary.diffs` de
+   * `session.messages`), a fonte por turno que o `getDiff` agrega para a
+   * lista toda (T64). Sem `rawMessages` na bridge, lista vazia: a variante
+   * diz que não há código a desfazer em vez de inventar outra fonte.
+   */
+  private async messageFileChangesFor(bridge: IOpencodeBridge, sid: string): Promise<MessageFileChanges[]> {
+    if (!bridge.rawMessages) return []
+    const raw = await bridge.rawMessages(sid)
+    return perMessageFileChanges(raw)
+  }
+
+  /**
+   * "Só o código" (T64): desfaz, ficheiro a ficheiro, todas as alterações
+   * feitas da mensagem-alvo em diante, mantendo a conversa. Confirmação
+   * modal pt-PT que lista os ficheiros (criado/modificado/apagado);
+   * cancelar não escreve nada. Cada ficheiro passa pelas mesmas guardas do
+   * "Desfazer" (`prepareUndo`/`performUndo`: editor sujo e patch contra o
+   * disco actual): o que não aplicar limpo — edição feita à mão — fica por
+   * desfazer e é listado no fim como "não desfeito (alterado à mão)".
+   * Ficheiro criado pela sessão só é apagado quando o conteúdo actual ainda
+   * é o que o agente escreveu (a guarda do patch no `resolveBefore`).
+   */
+  private async codeOnlyFromMessage(
+    bridge: IOpencodeBridge,
+    sid: string,
+    targetID: string,
+  ): Promise<void> {
+    const perMessage = await this.messageFileChangesFor(bridge, sid)
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    const collected = collectCodeChangesFromMessage(perMessage, targetID)
+    if (!collected) {
+      this.post({
+        type: "error",
+        message: "Esta mensagem não está no histórico desta sessão, por isso não há código a desfazer a partir dela.",
+      })
+      return
+    }
+    if (collected.length === 0) {
+      this.post({ type: "error", message: "Nenhuma alteração de ficheiros a partir desta mensagem." })
+      return
+    }
+    const confirmed = await showModal(buildCodeOnlyConfirmMessage(collected), "Desfazer código")
+    if (confirmed !== "Desfazer código") return
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    const undone: string[] = []
+    const skipped: string[] = []
+    // Ficheiros também alterados ANTES da mensagem: a entrada do working set
+    // tem esses patches também — desfazer por ela apagava código anterior ao
+    // checkpoint. Nesses só se usa a alteração recolhida (desta mensagem em diante).
+    const changedBefore = filesChangedBeforeMessage(perMessage, targetID)
+    for (const entry of collected) {
+      if (this.sessionID !== sid) break
+      // A tentativa é sobre a entrada fresca do working set quando lá está e
+      // só tem alterações desta mensagem em diante; senão, a alteração
+      // recolhida por mensagem, com as mesmas guardas.
+      // `performUndo` relê a entrada do working set (a sessão toda): só a usa
+      // quando o ficheiro não mudou antes do checkpoint.
+      const partial = changedBefore.has(fileChangeKey(entry.file))
+      const current = partial ? entry : (this.changes.get(entry.file) ?? entry)
+      const prepared = await this.prepareUndo(current, false)
+      if (!("target" in prepared)) {
+        skipped.push(current.file)
+        continue
+      }
+      if (!partial && this.changes.isVisible(current.file)) {
+        const done = await this.performUndo(current, prepared.target, sid)
+        if ("done" in done) undone.push(current.file)
+        else skipped.push(current.file)
+        continue
+      }
+      if (!partial && current !== entry) {
+        // Entrada do working set guardada/mantida: não se desfaz por fora.
+        skipped.push(current.file)
+        continue
+      }
+      const before = await this.resolveBefore(entry)
+      if (before === undefined || this.hasDirtyTarget(prepared.target)) {
+        skipped.push(entry.file)
+        continue
+      }
+      if (undoActionFor(entry) === "delete-file") {
+        await vscode.workspace.fs.delete(prepared.target)
+      } else {
+        try {
+          await vscode.workspace.fs.createDirectory(vscode.Uri.file(path.dirname(prepared.target.fsPath)))
+        } catch {
+          // A pasta já existe: a escrita decide.
+        }
+        await vscode.workspace.fs.writeFile(prepared.target, new TextEncoder().encode(before))
+      }
+      this.beforeByKey.delete(fileChangeKey(entry.file))
+      this.forgetMetadataFileChange(entry.file)
+      this.fireBeforeChange(entry.file)
+      this.output.appendLine(`[chat] código desfeito a partir do checkpoint: ${entry.file}`)
+      undone.push(entry.file)
+    }
+    this.output.appendLine(
+      `[chat] só o código: ${undone.length} de ${collected.length} ficheiro(s) desfeito(s); por desfazer: ${skipped.join(", ") || "-"}`,
+    )
+    if (this.sessionID === sid) this.postFileChanges()
+    if (skipped.length > 0) {
+      this.post({
+        type: "error",
+        message: `Código desfeito em ${undone.length} de ${collected.length} ficheiro(s). Não desfeito (alterado à mão): ${skipped.join(", ")}.`,
+      })
     }
   }
 
@@ -6436,6 +7374,9 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "status", state: "busy" })
       if (kind === "compact") {
         await bridge.summarizeSession(sid, parsed.providerID, parsed.modelID)
+        // A compactação resume a conversa e o texto das regras sai do
+        // contexto (T66): limpa o registo para voltarem a ser anexadas.
+        this.ruleTracker.clear(sid)
       } else {
         // O servidor exige messageID "msg_"+26 no session.init (um UUID puro
         // é rejeitado); ver toServerMessageID em src/core/slash.ts.
@@ -6591,18 +7532,14 @@ export class ConversationController implements vscode.Disposable {
    */
   /** Resolve o URI de uma alteração (guarda do workspace, runtime T42). */
   resolveChangeUri(file: string, announce = true): vscode.Uri | undefined {
-    const folders = vscode.workspace.workspaceFolders
-    const folder = folders?.[0]
-    if (!folders || !folder) return undefined
+    // T67: base/validação desta conversa (worktree ou workspace).
+    const folders = this.validationFolders()
+    const folder = this.baseFolder()
+    if (folders.length === 0 || !folder) return undefined
     const p = parseFileRef(file).path
     if (p === "") return undefined
     const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
-    const inside = isInsideFolders(
-      target.fsPath,
-      folders.map((f) => f.uri.fsPath),
-      process.platform,
-      realPathResolver,
-    )
+    const inside = isInsideFolders(target.fsPath, folders, process.platform, realPathResolver)
     if (!inside) {
       // Em verificações em segundo plano (refresh da lista) não se publica o
       // erro outra vez por cada ficheiro: quem pediu a acção anuncia-o.
@@ -7152,18 +8089,13 @@ export class ConversationController implements vscode.Disposable {
       return
     }
     const uri = editor.document.uri
-    const folders = vscode.workspace.workspaceFolders
+    // T67: validação desta conversa (worktree ou workspace).
+    const folders = this.validationFolders()
     const allowed =
       uri.scheme === "untitled" ||
       (uri.scheme === "file" &&
-        !!folders &&
         folders.length > 0 &&
-        isInsideFolders(
-          uri.fsPath,
-          folders.map((f) => f.uri.fsPath),
-          process.platform,
-          realPathResolver,
-        ))
+        isInsideFolders(uri.fsPath, folders, process.platform, realPathResolver))
     if (!allowed) {
       this.post({
         type: "error",
@@ -7394,21 +8326,17 @@ export class ConversationController implements vscode.Disposable {
   }
 
   private async openFile(raw: string, startLine?: number, endLine?: number): Promise<void> {
-    const folders = vscode.workspace.workspaceFolders
-    const folder = folders?.[0]
-    if (!folders || !folder) return
+    // T67: base/validação desta conversa (worktree ou workspace).
+    const folders = this.validationFolders()
+    const folder = this.baseFolder()
+    if (folders.length === 0 || !folder) return
     // Remove "@" inicial e os sufixos "#L.." / ":42"; as linhas explícitas
     // da mensagem ganham às do sufixo quando presentes.
     const ref = parseFileRef(raw)
     const p = ref.path
     if (p === "") return
     const target = path.isAbsolute(p) ? vscode.Uri.file(p) : vscode.Uri.joinPath(folder.uri, p)
-    const inside = isInsideFolders(
-      target.fsPath,
-      folders.map((f) => f.uri.fsPath),
-      process.platform,
-      realPathResolver,
-    )
+    const inside = isInsideFolders(target.fsPath, folders, process.platform, realPathResolver)
     if (!inside) {
       this.post({ type: "error", message: "Caminho fora do projeto." })
       return
@@ -7472,6 +8400,171 @@ export class ConversationController implements vscode.Disposable {
     await this.showAgentsFromWebview(wanted)
   }
 
+  // ----- T63: tarefas em execução -----
+
+  /**
+   * Recalcula as tarefas em execução desta conversa das parts que a bridge
+   * já viu (ao vivo e do histórico), com o início de cada uma quando a
+   * bridge o conhece, e envia a fotografia ao webview (`runningTasks`):
+   * alimenta a pílula "N tarefas" e a lista do `/tasks`. Vazia esconde a
+   * pílula. Sem bridge/sessão, esvazia sem postar.
+   */
+  private refreshRunningTasks(): void {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge?.sessionParts || !sid) {
+      if (this.runningTaskList.length > 0) {
+        this.runningTaskList = []
+        this.post({ type: "runningTasks", tasks: [] })
+      }
+      return
+    }
+    const parts = bridge.sessionParts(sid)
+    const starts = new Map<string, number>()
+    if (bridge.toolStartedAt) {
+      for (const part of parts) {
+        const at = bridge.toolStartedAt(part.id)
+        if (at !== undefined) starts.set(part.id, at)
+      }
+    }
+    // Sessão parada não tem tarefas a correr: uma part que ficou "running"
+    // no histórico (volta interrompida) não pode acender a pílula.
+    const next = this.busy ? runningTasks(parts, starts) : []
+    const key = (list: RunningTask[]): string =>
+      list.map((t) => `${t.kind}:${t.partID}:${t.sessionID ?? ""}:${t.canStop}`).join("|")
+    if (key(next) === key(this.runningTaskList)) return
+    this.runningTaskList = next
+    this.post({
+      type: "runningTasks",
+      tasks: next.map((t): UiRunningTask => ({
+        kind: t.kind,
+        partID: t.partID,
+        messageID: t.messageID,
+        title: t.title,
+        ...(t.sessionID ? { sessionID: t.sessionID } : {}),
+        ...(t.startedAt !== undefined ? { startedAt: t.startedAt } : {}),
+        canStop: t.canStop,
+      })),
+    })
+  }
+
+  /**
+   * `/tasks` e clique na pílula "N tarefas" (T63): QuickPick com cada
+   * tarefa em execução desta conversa (tempo decorrido, "Parar" só nos
+   * subagentes com sessão conhecida — o bash não tem endpoint de paragem
+   * no SDK v1, só "Ver"). Esc/cancelar não toca em nada; "Ver" rola até ao
+   * bloco da tool no chat (abrir o trace é o botão da própria linha).
+   *
+   * Probe T63 (servidor real 1.19.6, harness/.tmp/probe-T63/probe.mjs):
+   * abortar a sessão FILHA com `session.abort` NÃO aborta a volta do pai —
+   * a part `task` fica em erro ("Task cancelled"), o pai continua `busy`,
+   * recebe parts novas e acaba no seu `idle`, sem `session.error` do pai.
+   * Por isso "Parar" está rotulado só "Parar", sem aviso de paragem total.
+   */
+  private async showTasks(): Promise<void> {
+    this.refreshRunningTasks()
+    const tasks = this.runningTaskList
+    if (tasks.length === 0) {
+      void vscode.window.showInformationMessage("Não há tarefas em execução nesta conversa.")
+      return
+    }
+    const now = Date.now()
+    type TaskPick = { task: RunningTask; action: "stop" | "view" }
+    const items: (vscode.QuickPickItem & { pick?: TaskPick })[] = []
+    for (const task of tasks) {
+      const elapsed = taskElapsedLabel(task, now)
+      const kindLabel = task.kind === "subagent" ? "Subagente" : "Bash"
+      const base: vscode.QuickPickItem & { pick?: TaskPick } = {
+        label: task.title,
+        description: elapsed ? `${kindLabel} · ${elapsed}` : kindLabel,
+        detail: task.kind === "bash" ? "Não dá para parar uma ferramenta bash isolada." : undefined,
+        pick: undefined,
+      }
+      items.push({ ...base, label: `Ver: ${task.title}`, pick: { task, action: "view" } })
+      if (task.canStop && task.sessionID) {
+        items.push({ ...base, label: `Parar: ${task.title}`, pick: { task, action: "stop" } })
+      }
+    }
+    const pick = await vscode.window.showQuickPick(items, {
+      title: "Tarefas em execução",
+      placeHolder: "Escolhe uma tarefa para ver ou parar",
+    })
+    if (!pick?.pick) return
+    const { task, action } = pick.pick
+    // Revalida contra o estado actual: a tarefa pode ter acabado com a lista aberta.
+    this.refreshRunningTasks()
+    const current = this.runningTaskList.find((t) => t.partID === task.partID && t.kind === task.kind)
+    if (!current) {
+      this.post({ type: "error", message: "Essa tarefa já acabou." })
+      return
+    }
+    if (action === "view") {
+      await this.focusConversation()
+      this.post({ type: "scrollToPart", partID: current.partID })
+      return
+    }
+    await this.stopTask(current.sessionID)
+  }
+
+  /**
+   * "Parar" de uma tarefa (T63): o id vem do webview/QuickPick, por isso
+   * valida-se contra as filhas a correr DESTA conversa (derivadas das parts
+   * da bridge) antes de `bridge.abort` — um id arbitrário, de outra conversa
+   * ou já concluído não aborta nada. Probe T63: abortar a filha não aborta
+   * o pai (ver `showTasks`); a part `task` fica em erro e o pai continua.
+   */
+  private async stopTask(sessionID: unknown): Promise<void> {
+    const wanted = typeof sessionID === "string" ? sessionID.trim() : ""
+    if (!wanted) return
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge?.sessionParts || !sid) {
+      this.post({ type: "error", message: "Sem ligação ao servidor." })
+      return
+    }
+    this.refreshRunningTasks()
+    const parts = bridge.sessionParts(sid)
+    if (!isRunningChildSession(parts, wanted) && !this.runningTaskList.some((t) => t.sessionID === wanted)) {
+      this.post({ type: "error", message: "Esse subagente já não está em execução nesta conversa." })
+      return
+    }
+    try {
+      await bridge.abort(wanted)
+    } catch (err) {
+      this.output.appendLine(`[chat] parar subagente ${wanted} falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: "Não deu para parar esse subagente." })
+      return
+    }
+    // A volta do pai continua (probe T63): nada mais a fazer — a part `task`
+    // chega em erro pelos eventos e a fotografia de tarefas actualiza-se.
+    this.refreshRunningTasks()
+  }
+
+  /**
+   * Notificação de conversa de fundo (T63): chamada UMA vez por turno no
+   * primeiro `idle` (vários `idle` chegam por turno), só quando o anfitrião
+   * NÃO está visível, a definição `opencodeChat.notifyOnFinish` está ligada,
+   * a volta correu (`busy` armado) e não foi parada pelo utilizador nem é
+   * replay/resync (sem `busy` visto, nada notifica). "Abrir" foca esta
+   * conversa. Reentrância de outros tracks no mesmo bloco `idle` é segura:
+   * esta chamada não toca em fila, diff nem barra do plano.
+   */
+  private maybeNotifyTurnFinished(): void {
+    const armed = this.turnNotificationArmed
+    const aborted = this.turnAbortedByUser
+    // Desarma sempre: os `idle` repetidos a seguir não voltam a notificar.
+    this.turnNotificationArmed = false
+    this.turnAbortedByUser = false
+    if (!armed || aborted) return
+    if (this.disposed || !this.notifyOnFinishSetting()) return
+    if (this.hostVisible?.() ?? true) return
+    const title = this.sessionTitle?.trim() || "Nova sessão"
+    this.lastFinishNotice = `Concluído: ${title}`
+    void vscode.window.showInformationMessage(`Concluído: ${title}`, "Abrir").then((choice) => {
+      if (choice === "Abrir") void this.focusConversation()
+    })
+  }
+
   // ---------- Eventos do servidor ----------
 
   /** Evento da bridge encaminhado pela runtime só para esta conversa (T42). */
@@ -7503,10 +8596,16 @@ export class ConversationController implements vscode.Disposable {
     if (!subagentResolution && (sid === undefined ? !this.busy : sid !== this.sessionID)) return
     if (ev.kind === "error" && !isAbortError(ev)) this.staleIdleUntil = 0
     if (ev.kind === "status") {
-      if (ev.state === "busy") this.staleIdleUntil = 0
-      else if (Date.now() < this.staleIdleUntil) return
+      if (ev.state === "busy") {
+        this.staleIdleUntil = 0
+        // T63: volta nova a correr — arma a notificação de fim (uma só vez).
+        this.turnNotificationArmed = true
+        this.turnAbortedByUser = false
+      } else if (Date.now() < this.staleIdleUntil) return
       this.busy = ev.state === "busy"
       this.setServerActivity(ev.state === "busy" ? "busy" : "ready")
+      // T63: ocupado/parado muda a lista de tarefas (parada = nenhuma).
+      this.refreshRunningTasks()
     }
     // T62: um erro abortado tardio da volta antiga (depois de um "Parar e
     // enviar") não marca a volta nova como abortada: dentro da janela do
@@ -7521,6 +8620,13 @@ export class ConversationController implements vscode.Disposable {
     // com o `queueChanged` que vem a seguir ao erro mostrado.
     // Um abort nunca pausa: o "Parar" já limpou a fila, e no "Parar e
     // enviar" (T55) ela continua sozinha no `idle` da mensagem nova.
+    if (ev.kind === "compacted") {
+      // The server compacted this session by itself (`session.compacted`):
+      // the rule text left the context, so the per-session record is cleared
+      // and matching rules are attached again on the next prompt (T66).
+      this.ruleTracker.clear(ev.sessionID)
+      return
+    }
     const pausesQueue =
       ev.kind === "error" &&
       !ev.aborted &&
@@ -7533,6 +8639,9 @@ export class ConversationController implements vscode.Disposable {
       this.inlineDiff.dropOldest(ev.sessionID)
     }
     this.forward(ev)
+    // T63: uma part tool ao vivo pode criar/acabar uma tarefa em execução
+    // (subagente/bash): a fotografia da pílula e da lista actualiza-se já.
+    if (ev.kind === "part" && ev.part.type === "tool") this.refreshRunningTasks()
     if (pausesQueue) this.postQueue()
     // Ao passar a idle, a mensagem seguinte em fila é enviada (T18) — salvo
     // fila pausada, que o `drainQueue` recusa drenar (revisão T18). O `idle`
@@ -7540,6 +8649,10 @@ export class ConversationController implements vscode.Disposable {
     // a espera dela resolve-se na fotografia do diff que a bridge pede
     // neste mesmo `idle`, mesmo que o dreno já tenha entregue outra.
     if (ev.kind === "status" && ev.state === "idle") {
+      // Fim de turno (T70): corrida da linha de estado em fundo; vários
+      // `idle` seguidos colapsam numa só corrida (corredor) e nunca atrasam
+      // o turno nem o dreno da fila.
+      this.requestStatusLine()
       this.inlineDiff.onIdle(ev.sessionID)
       // A volta acabou (T41): a variante ao vivo só vale até aqui.
       this.liveTurnVariant = undefined
@@ -7549,6 +8662,9 @@ export class ConversationController implements vscode.Disposable {
       const handoff = this.abortHandoff
       if (!handoff) void this.notePlanTurnFinished()
       this.liveTurnAgent = undefined
+      // T63: conversa de fundo que acabou a volta — UMA notificação por turno
+      // (o desarme está em maybeNotifyTurnFinished). Não mexe neste bloco.
+      if (!handoff) this.maybeNotifyTurnFinished()
       if (handoff) handoff()
       else {
         // T62: com fila, a fila vai primeiro e o `Stop` espera pelo fim da
@@ -7633,6 +8749,10 @@ export class ConversationController implements vscode.Disposable {
         )
       case "status":
         return this.post({ type: "status", state: ev.state })
+      case "compacted":
+        // Already handled in `onEvent` (clearing the rule record); nothing
+        // to show in the webview.
+        return
       case "todos":
         this.todos = ev.todos
         return this.post({ type: "todos", todos: ev.todos })
@@ -7748,6 +8868,14 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   private readonly terminalCloseSub: vscode.Disposable
   private disposed = false
 
+  /**
+   * T67: runtime de worktree ligada a um segundo servidor. `undefined`
+   * no servidor principal (o comportamento é exactamente o de hoje).
+   */
+  readonly worktreeOptions: WorktreeRuntimeOptions | undefined
+  /** T67: true quando esta runtime criou o seu `editorChanges` (principal). */
+  private readonly ownsEditorChanges: boolean
+
   constructor(
     readonly context: vscode.ExtensionContext,
     readonly server: IOpencodeServer,
@@ -7755,10 +8883,14 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     readonly output: vscode.OutputChannel,
     /** Barra de estado (T26): recebe a fotografia do controlador principal. */
     private readonly onStatusBar?: (snapshot: StatusBarSnapshot) => void,
+    /** T67: opções da runtime de worktree; ausente na runtime principal. */
+    worktreeOptions?: WorktreeRuntimeOptions,
   ) {
+    this.worktreeOptions = worktreeOptions
+    this.ownsEditorChanges = !worktreeOptions?.sharedEditorChanges
     this.traces = new TracesServer(output)
     this.graphBuilder = new GraphBuilder(output, () => this.restart())
-    this.hookRunner = new HookRunner(context, output)
+    this.hookRunner = new HookRunner(context, output, this.worktreeRoot)
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     // Marcadores por sessão (T50): mesma guarda partilhada que os esforços.
     this.bookmarks = cleanBookmarks(this.context.workspaceState.get(BOOKMARKS_KEY))
@@ -7776,13 +8908,28 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         })
       }
     })
-    this.termStartSub = vscode.window.onDidStartTerminalShellExecution((event) => {
-      void this.captureTerminalExecution(event.terminal, event.execution)
-    })
-    this.terminalCloseSub = vscode.window.onDidCloseTerminal((terminal) => {
-      if (terminal === this.codeTerminal) this.codeTerminal = undefined
-      this.terminalRaw.delete(terminal)
-    })
+    // T67: a runtime de worktree reutiliza a captura de terminais da
+    // principal (uma subscrição só, T58); a principal fica como hoje.
+    this.termStartSub = worktreeOptions?.sharedTerminalCapture
+      ? new vscode.Disposable(() => undefined)
+      : vscode.window.onDidStartTerminalShellExecution((event) => {
+          void this.captureTerminalExecution(event.terminal, event.execution)
+        })
+    this.terminalCloseSub = worktreeOptions?.sharedTerminalCapture
+      ? new vscode.Disposable(() => undefined)
+      : vscode.window.onDidCloseTerminal((terminal) => {
+          if (terminal === this.codeTerminal) this.codeTerminal = undefined
+          this.terminalRaw.delete(terminal)
+        })
+    // T67: runtime de worktree partilha o gestor do editor (regista
+    // comandos globais e decorações — não pode multiplicar-se). Quem
+    // chama fornece o da runtime principal; o `host` dele agrega as
+    // mudanças das runtime principais — os ficheiros de worktree entram
+    // pelo working set via `controllerForFile` do dono (ver o desenho
+    // em `src/worktrees.ts`).
+    if (worktreeOptions?.sharedEditorChanges) {
+      this.editorChanges = worktreeOptions.sharedEditorChanges
+    } else
     // Decorações/CodeLens (T38) agregadas: o gestor pinta a união das
     // conversas e cada clique volta ao controlador dono do ficheiro.
     this.editorChanges = new EditorChangesManager(
@@ -7800,6 +8947,22 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       },
       vscode.Uri.joinPath(this.context.extensionUri, "media", "removed.svg"),
     )
+  }
+
+  /** T67: raiz da worktree desta runtime, ou `undefined` na principal. */
+  get worktreeRoot(): string | undefined {
+    return this.worktreeOptions?.worktreeRoot
+  }
+
+  /**
+   * T67: pastas a validar com `isInsideFolders` para esta runtime: a
+   * raiz da worktree quando há uma (a conversa só toca ficheiros dela),
+   * senão as pastas do workspace — o comportamento de hoje na principal.
+   */
+  validationFolders(): string[] {
+    const root = this.worktreeRoot
+    if (root) return [root]
+    return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath)
   }
 
   /** Últimas linhas da saída capturada de um terminal (T58), sem sequências ANSI. */
@@ -7880,6 +9043,10 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
 
   /** Repinta a barra de estado com a fotografia do controlador principal. */
   refreshStatusBar(): void {
+    // T67: a barra de estado é da runtime principal; uma runtime de
+    // worktree nunca a pinta (não luta com a principal). O callback é
+    // da construção — aqui só se ignora quando há worktree.
+    if (this.worktreeOptions) return
     const primary = this.primaryController()
     if (primary) this.onStatusBar?.(primary.statusSnapshot())
   }
@@ -7890,8 +9057,10 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * rótulos da pílula. Sem pasta aberta, `missing`.
    */
   async graphSnapshot(): Promise<import("./protocol").UiGraphState> {
-    const folder = vscode.workspace.workspaceFolders?.[0]
-    const snap = await readGraphSnapshot(folder?.uri.fsPath)
+    // T67: a runtime de worktree lê o grafo da sua própria árvore
+    // (graphify-out vive lá); a principal mantém a primeira pasta.
+    const workspace = this.worktreeRoot ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+    const snap = await readGraphSnapshot(workspace)
     return snap.state
   }
 
@@ -7973,7 +9142,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         .ids()
         .map((id) => this.registry.sessionOf(id))
         .filter((sid): sid is string => sid !== undefined)
-      const sessions = await bridge.listSessions()
+      // T59: forks de pergunta lateral fora da contagem/retenção normal.
+      const sessions = withoutSideQuestionSessions(await bridge.listSessions())
       if (this.bridge !== bridge || this.disposed) return
       // Metadados de sessões que já não existem no servidor: limpeza (T57).
       const keptMeta = pruneSessionMeta(this.sessionMeta, sessions.map((s) => s.id))
@@ -8147,7 +9317,9 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     this.disposed = true
     for (const c of [...this.controllers.values()]) c.dispose()
     this.exitSub.dispose()
-    this.editorChanges.dispose()
+    // T67: a runtime de worktree partilha o gestor do editor com a
+    // principal — não o desliga (a principal desliga-o no seu dispose).
+    if (this.ownsEditorChanges) this.editorChanges.dispose()
     this.termStartSub.dispose()
     this.terminalCloseSub.dispose()
     this.beforeEmitter.dispose()
@@ -8173,8 +9345,12 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   }
 
   private async doConnect(forController: ConversationController): Promise<void> {
+    // T67: numa runtime de worktree o projecto é a raiz da worktree
+    // (o seu servidor dedicado arranca lá); na principal é a primeira
+    // pasta do workspace, como sempre.
     const folder = vscode.workspace.workspaceFolders?.[0]
-    if (!folder) throw new Error("Abre uma pasta primeiro.")
+    const cwd = this.worktreeRoot ?? folder?.uri.fsPath
+    if (!cwd) throw new Error("Abre uma pasta primeiro.")
     const gen = ++this.generation
     let created: IOpencodeBridge | undefined
     try {
@@ -8182,13 +9358,20 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         c.sendToWebview({ type: "status", state: "starting" })
       }
       this.primaryController()?.setServerActivity("starting")
-      const { baseUrl, password } = await this.server.start(folder.uri.fsPath)
+      const { baseUrl, password } = await this.server.start(cwd)
       if (gen !== this.generation || this.disposed) return
-      created = this.makeBridge(baseUrl, password, folder.uri.fsPath)
+      created = this.makeBridge(baseUrl, password, cwd)
       created.subscribe((ev) => {
         if (this.bridge === created) this.dispatchBridgeEvent(ev)
       })
       this.bridge = created
+      // T59: limpeza de forks de pergunta lateral esquecidos (crash/force-quit
+      // sem dispose): primeira ligação apaga os títulos com o marcador.
+      // Os forks vivos das conversas desta janela ficam (reconexão).
+      const liveForks = new Set(
+        [...this.controllers.values()].map((c) => c.sideQuestions.forkSessionID).filter((id): id is string => !!id),
+      )
+      void cleanupSideQuestionSessions(created, (m) => this.output.appendLine(m), liveForks)
       // Modelos dos providers + limites (T26/T15): uma leitura por ligação,
       // já no arranque, para o primeiro `init` trazer a lista real.
       await this.loadProviderCatalog()
@@ -8314,6 +9497,12 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * sessão do evento, pela regra pura de `routeEvent`.
    */
   private dispatchBridgeEvent(ev: BridgeEvent): void {
+    // T59: eventos do fork de uma pergunta lateral vão só ao cartão dela —
+    // nunca ao transcript, à fila, ao diff inline nem às permissões da
+    // conversa principal.
+    for (const c of this.controllers.values()) {
+      if (c.sideQuestions.onEvent(ev)) return
+    }
     if (ev.kind === "disconnected" || ev.kind === "connected") {
       for (const c of this.controllers.values()) c.onEvent(ev)
       return

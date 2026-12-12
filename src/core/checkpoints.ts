@@ -220,3 +220,196 @@ export function buildEditResendParts(editedText: string, rawMessage: unknown): E
   const files = reusableFileParts(rawMessage)
   return [...files, { type: "text", text: editedText }]
 }
+
+// ---------- Checkpoint variants from the rewind menu (T64) ----------
+
+import { fileChangeKey, isCreatedFileChange, mergeFileChanges, type FileChange } from "./diff.ts"
+
+/** The four ways to go back to a user message from the rewind menu (T64). */
+export type CheckpointVariant = "codeAndConversation" | "conversationOnly" | "codeOnly" | "summarizeFromHere"
+
+/** Validates a variant string coming from the webview; anything else is refused. */
+export function isCheckpointVariant(value: unknown): value is CheckpointVariant {
+  return (
+    value === "codeAndConversation" ||
+    value === "conversationOnly" ||
+    value === "codeOnly" ||
+    value === "summarizeFromHere"
+  )
+}
+
+/** One row of the rewind menu: label, description and whether it is enabled. */
+export interface CheckpointMenuItem {
+  variant: CheckpointVariant
+  label: string
+  description: string
+  enabled: boolean
+  /** pt-PT reason shown as tooltip when the item is disabled; absent when enabled. */
+  disabledReason?: string
+}
+
+/**
+ * Pure model of the "Voltar a este ponto" menu (T64): fixed order and labels,
+ * `codeOnly` disabled when nothing can be undone from that message onward
+ * (no file changes at/after it) and every item disabled while busy. The
+ * webview renders this model (a copy in `media/chat.js`) and posts the chosen
+ * `variant`; the extension re-derives it before acting.
+ */
+export function checkpointMenuModel(input: {
+  busy: boolean
+  hasCodeChanges: boolean
+  hasServerID: boolean
+}): CheckpointMenuItem[] {
+  const busyReason = "Espera que o agente termine ou para-o primeiro."
+  const noIDReason = "Só mensagens com id do servidor têm ponto de retorno."
+  const noCodeReason = "Nenhuma alteração de ficheiros a partir desta mensagem."
+  const disabledReason = (codeOnly: boolean): string | undefined => {
+    if (!input.hasServerID) return noIDReason
+    if (input.busy) return busyReason
+    if (codeOnly && !input.hasCodeChanges) return noCodeReason
+    return undefined
+  }
+  const item = (
+    variant: CheckpointVariant,
+    label: string,
+    description: string,
+    codeOnly: boolean,
+  ): CheckpointMenuItem => {
+    const reason = disabledReason(codeOnly)
+    return { variant, label, description, enabled: reason === undefined, ...(reason ? { disabledReason: reason } : {}) }
+  }
+  return [
+    item("codeAndConversation", "Código e conversa", "Repõe a conversa e os ficheiros antes desta mensagem", false),
+    item("conversationOnly", "Só a conversa", "Volta a conversa a este ponto; os ficheiros ficam como estão", false),
+    item("codeOnly", "Só o código", "Desfaz as alterações de ficheiros a partir desta mensagem; a conversa fica", true),
+    item("summarizeFromHere", "Resumir a partir daqui", "Ramifica aqui e resume o ramo com o modelo atual", false),
+  ]
+}
+
+/**
+ * What the server exposes per message for the code-only variant (T64): the
+ * per-user-message `info.summary.diffs` lists of `session.messages` — the
+ * same source `getDiff` aggregates for the whole session (see
+ * `src/opencodeClient.ts`: on the real 1.19.6 binary the `session.diff`
+ * endpoint/event arrive empty or cumulative without a `messageID`, while
+ * the per-message summaries are the reliable per-turn source). One entry per
+ * raw message, in session order; malformed entries are skipped.
+ */
+export interface MessageFileChanges {
+  /** Raw server message id (`msg_…` for user messages). */
+  id: string
+  role: string
+  /** File changes attributed to this message (usually empty outside user turns). */
+  changes: FileChange[]
+}
+
+function toFileChangeFromCheckpoint(raw: unknown): FileChange | undefined {
+  const rec = asRecord(raw)
+  if (!rec) return undefined
+  const rawPath = typeof rec.file === "string" ? rec.file : typeof rec.path === "string" ? rec.path : ""
+  const file = rawPath.trim()
+  if (!file) return undefined
+  const count = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0
+  const patch = typeof rec.patch === "string" && rec.patch !== "" ? rec.patch : undefined
+  const status = typeof rec.status === "string" && rec.status.trim() !== "" ? rec.status.trim() : undefined
+  return {
+    file,
+    before: typeof rec.before === "string" ? rec.before : "",
+    after: typeof rec.after === "string" ? rec.after : "",
+    patches: patch ? [patch] : [],
+    ...(status ? { status } : {}),
+    additions: count(rec.additions),
+    deletions: count(rec.deletions),
+  }
+}
+
+/**
+ * Reads the per-message `info.summary.diffs` out of raw `session.messages`
+ * entries (`{info:{id,role,summary?{diffs?}}, parts}`) into per-message
+ * file changes, in session order. Unknown shapes yield no changes instead
+ * of throwing (the code-only variant then simply has nothing to undo).
+ */
+export function perMessageFileChanges(rawMessages: unknown): MessageFileChanges[] {
+  if (!Array.isArray(rawMessages)) return []
+  const out: MessageFileChanges[] = []
+  for (const raw of rawMessages) {
+    const entry = asRecord(raw)
+    const info = entry ? asRecord(entry.info) : undefined
+    const id = info && typeof info.id === "string" ? info.id : ""
+    const role = info && typeof info.role === "string" ? info.role : ""
+    const summary = info ? asRecord(info.summary) : undefined
+    const rawDiffs = summary && Array.isArray(summary.diffs) ? summary.diffs : []
+    const changes: FileChange[] = []
+    for (const diff of rawDiffs) {
+      const change = toFileChangeFromCheckpoint(diff)
+      if (change) changes.push(change)
+    }
+    out.push({ id, role, changes })
+  }
+  return out
+}
+
+/**
+ * The merged per-file changes to reverse for "Só o código" (T64): every
+ * change attributed to the target user message or a later one, grouped per
+ * file with `mergeFileChanges` (patches kept in application order), in
+ * first-appearance order. `undefined` when the target is not in the list
+ * (unknown/stale id) or nothing was changed at/after it — both mean there is
+ * nothing to undo, with distinct messages decided by the caller.
+ */
+export function collectCodeChangesFromMessage(
+  perMessage: readonly MessageFileChanges[],
+  messageID: string,
+): FileChange[] | undefined {
+  const target = typeof messageID === "string" ? messageID.trim() : ""
+  if (!target) return undefined
+  const start = perMessage.findIndex((m) => m.id === target && m.role === "user")
+  if (start < 0) return undefined
+  const slice: FileChange[] = []
+  for (let i = start; i < perMessage.length; i++) slice.push(...perMessage[i].changes)
+  if (slice.length === 0) return []
+  return mergeFileChanges(slice)
+}
+
+/**
+ * Files (by `fileChangeKey`) changed by a message BEFORE the target user
+ * message (T64). For those files the session-wide working-set entry also
+ * holds the earlier patches, so "Só o código" must reverse only the
+ * collected at/after patches and never the whole-session entry.
+ */
+export function filesChangedBeforeMessage(perMessage: readonly MessageFileChanges[], messageID: string): Set<string> {
+  const out = new Set<string>()
+  const target = typeof messageID === "string" ? messageID.trim() : ""
+  const start = perMessage.findIndex((m) => m.id === target && m.role === "user")
+  if (start < 0) return out
+  for (let i = 0; i < start; i++) for (const c of perMessage[i].changes) out.add(fileChangeKey(c.file))
+  return out
+}
+
+/** Whether the target message owns at least one file change at/after it (menu enablement). */
+export function hasCodeChangesFromMessage(perMessage: readonly MessageFileChanges[], messageID: string): boolean {
+  const collected = collectCodeChangesFromMessage(perMessage, messageID)
+  return collected !== undefined && collected.length > 0
+}
+
+/** pt-PT verb for a file in the code-only confirmation list (T64). */
+export function checkpointChangeVerb(change: FileChange): "criado" | "apagado" | "modificado" {
+  if (change.status === "deleted") return "apagado"
+  if (isCreatedFileChange(change)) return "criado"
+  return "modificado"
+}
+
+/**
+ * Builds the modal confirmation text for "Só o código" (T64): pt-PT, lists
+ * every file with its created/modified/deleted verb, and warns that files
+ * changed by hand afterwards are left undone. Pure text building so the
+ * wiring in `conversation.ts` stays thin and the wording is unit-tested.
+ */
+export function buildCodeOnlyConfirmMessage(changes: readonly FileChange[]): string {
+  const lines = changes.map((change) => `• ${change.file} (${checkpointChangeVerb(change)})`)
+  const intro = `Desfazer as alterações de código feitas a partir desta mensagem em ${changes.length} ficheiro(s)? A conversa fica como está.`
+  const outro =
+    "Ficheiros alterados à mão depois do agente não são desfeitos e ficam listados no fim.\n\n" + lines.join("\n")
+  return `${intro}\n${outro}`
+}

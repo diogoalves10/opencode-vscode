@@ -31,6 +31,7 @@ import {
   toUiSubagentTools,
 } from "./core/subagents"
 import { toUiTodos } from "./core/todos"
+import { instructionsOf } from "./core/rules"
 import { toUiAgentsList } from "./core/agents"
 import { buildToolsList } from "./core/toolsList"
 import type {
@@ -92,6 +93,12 @@ export class OpencodeBridge implements IOpencodeBridge {
   private readonly subagentRefreshAgain = new Set<string>()
   /** JSON da última part `task` emitida por id, para não reemitir o mesmo snapshot. */
   private readonly emittedTaskJson = new Map<string, string>()
+  // T63: última versão conhecida de cada part tool por sessão pai e quando
+  // cada uma foi vista pela última vez a correr/pendente (o início da tarefa
+  // para o tempo decorrido). Alimenta `sessionParts` e o relógio das tarefas
+  // sem depender só do que o webview viu.
+  private readonly partsBySession = new Map<string, Map<string, Extract<UiPart, { type: "tool" }>>>()
+  private readonly toolFirstSeen = new Map<string, number>()
   /**
    * Leitura única de `config.providers` desta ligação (T26/T15): modelos e
    * limites saem da mesma resposta, pedida uma vez por bridge (que nasce por
@@ -121,6 +128,36 @@ export class OpencodeBridge implements IOpencodeBridge {
   /** Sessões filhas ligadas às tools `task` da sessão pai (T44): o que o tracker já resolveu. */
   childSessionIDs(parentSessionID: string): string[] {
     return this.subagents.childSessionIDsFor(parentSessionID)
+  }
+
+  /**
+   * T63: parts tool já convertidas da sessão pai, na última versão vista
+   * de cada uma (ao vivo e do histórico), com o subagent snapshot quando
+   * conhecido. É a fotografia de que a lista de tarefas em execução sai
+   * (`core/tasks.ts`) sem depender do estado do webview.
+   */
+  sessionParts(parentSessionID: string): UiPart[] {
+    const byID = this.partsBySession.get(parentSessionID)
+    if (!byID) return []
+    return [...byID.values()]
+  }
+
+  /** T63: quando cada part foi vista pela primeira vez a correr/pendente. */
+  toolStartedAt(partID: string): number | undefined {
+    return this.toolFirstSeen.get(partID)
+  }
+
+  /** T63: regista a última versão de uma part tool e o seu primeiro instante a correr. */
+  private rememberToolPart(sessionID: string, part: Extract<UiPart, { type: "tool" }>): void {
+    let byID = this.partsBySession.get(sessionID)
+    if (!byID) {
+      byID = new Map()
+      this.partsBySession.set(sessionID, byID)
+    }
+    byID.set(part.id, part)
+    if ((part.status === "running" || part.status === "pending") && !this.toolFirstSeen.has(part.id)) {
+      this.toolFirstSeen.set(part.id, Date.now())
+    }
   }
 
   async listSessions(): Promise<SessionSummary[]> {
@@ -318,6 +355,17 @@ export class OpencodeBridge implements IOpencodeBridge {
     return this.catalogPromise
   }
 
+  async serverInstructions(): Promise<string[]> {
+    // `Config.instructions` do SDK v1 (`GET /config`), para o `/memory` (T66):
+    // as entradas que o servidor carrega (ficheiros, globs, `~`, URLs), sem
+    // abrir nenhuma delas aqui — só a lista de textos.
+    const res = await this.client.config.get({ query: this.query })
+    if (res.error || !res.data) {
+      throw new Error(`Não foi possível ler as instructions do servidor: ${errText(res.error)}`)
+    }
+    return instructionsOf(res.data)
+  }
+
   async findFiles(query: string): Promise<string[]> {
     // `find.files` do SDK v1 (GET /find/file): caminhos relativos do projeto.
     const res = await this.client.find.files({ query: { ...this.query, query, dirs: "false" } })
@@ -444,6 +492,9 @@ export class OpencodeBridge implements IOpencodeBridge {
       agent: args.agent,
       parts: args.parts,
       ...(args.variant ? { variant: args.variant } : {}),
+      // T70: `system` (SDK v1 `SessionPromptData.body.system`, verificado em
+      // `types.gen.d.ts`) só quando há estilo ≠ "Padrão"; nunca vazio.
+      ...(args.system ? { system: args.system } : {}),
     }
     const res = await this.client.session.promptAsync({
       path: { id: sessionID },
@@ -735,6 +786,7 @@ export class OpencodeBridge implements IOpencodeBridge {
     const entry = this.taskParts.get(partID)
     if (!entry) return []
     const part = this.withSubagent(entry.part)
+    this.rememberToolPart(entry.sessionID, part)
     const json = JSON.stringify(part)
     if (this.emittedTaskJson.get(partID) === json) return []
     this.emittedTaskJson.set(partID, json)
@@ -763,7 +815,11 @@ export class OpencodeBridge implements IOpencodeBridge {
     for (const h of out) {
       if (h.role !== "assistant") continue
       for (const part of h.parts) {
-        if (part.type !== "tool" || !isTaskTool(part.tool)) continue
+        if (part.type !== "tool") continue
+        // T63: todas as tools entram na fotografia por sessão (as bash a correr
+        // só são visíveis por aqui e pelo histórico reposto).
+        this.rememberToolPart(sessionID, isTaskTool(part.tool) ? this.withSubagent(part) : part)
+        if (!isTaskTool(part.tool)) continue
         hasTask = true
         this.taskParts.set(part.id, { sessionID, part })
         let hint: string | undefined
@@ -775,6 +831,7 @@ export class OpencodeBridge implements IOpencodeBridge {
           }
         }
         this.subagents.observeTaskPart(part, sessionID, hint)
+        this.rememberToolPart(sessionID, this.withSubagent(part))
       }
     }
     if (!hasTask) return
@@ -965,7 +1022,19 @@ export class OpencodeBridge implements IOpencodeBridge {
               const partID = this.subagents.observeChildPart(rawPart.sessionID, ui)
               return partID ? this.emitTaskPart(partID) : []
             }
+            // T63: tool da sessão pai (ex.: bash a correr) entra na fotografia
+            // da sessão para a lista de tarefas; a emissão segue igual.
+            this.rememberToolPart(rawPart.sessionID, ui)
           }
+        }
+        // T63: part tool que chega como delta de streaming também pode ser a
+        // primeira versão vista a correr; a fotografia actualiza-se na mesma.
+        if (rawPart.type === "tool") {
+          const mapped = mapPart(rawPart, ev.properties.delta, this.createdAtByMessage.get(rawPart.messageID))
+          for (const m of mapped) {
+            if (m.kind === "part" && m.part.type === "tool") this.rememberToolPart(m.sessionID, m.part)
+          }
+          return mapped
         }
         return mapPart(rawPart, ev.properties.delta, this.createdAtByMessage.get(rawPart.messageID))
       }
@@ -1007,6 +1076,14 @@ export class OpencodeBridge implements IOpencodeBridge {
         // além do evento `session.diff` (vazio) pede-se a fotografia (T20).
         this.scheduleDiffRefresh(sessionID)
         return [{ kind: "status", sessionID, state: "idle" }]
+      }
+      case "session.compacted": {
+        // O servidor também compacta uma sessão por si só (SDK v1
+        // `session.compacted`): a conversa foi resumida e o texto das
+        // regras saiu do contexto — o controlador limpa o registo da sessão.
+        const sessionID = ev.properties.sessionID
+        if (typeof sessionID !== "string" || sessionID === "") return []
+        return [{ kind: "compacted", sessionID }]
       }
       case "session.created":
       case "session.updated": {
