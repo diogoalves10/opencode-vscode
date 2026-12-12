@@ -24,6 +24,7 @@
     { name: "export", description: "Exportar a conversa", source: "builtin" },
     { name: "bookmarks", description: "Ver respostas marcadas", source: "builtin" },
     { name: "mcp", description: "Gerir servidores MCP", source: "builtin" },
+    { name: "hooks", description: "Ver hooks do ciclo de vida", source: "builtin" },
     { name: "review-plan", description: "Rever plano", source: "builtin" },
   ]
 
@@ -5006,6 +5007,13 @@
     withScroll(() => list.append(h("div", cls, text)))
   }
 
+  // Linha compacta genérica (T62): aviso da extensão no chat, por textContent.
+  function renderNoticeRow(level, text) {
+    if (typeof text !== "string" || text === "") return
+    const cls = level === "warning" ? "notice-row notice-warning" : "notice-row notice-info"
+    notice(cls, text)
+  }
+
   // ---------- ferramentas do modelo (/tools, T39) ----------
   // A lista vem já convertida e anotada da extensão (src/core/toolsList.ts);
   // aqui só se pinta o bloco colapsável, tudo por textContent. O cabeçalho
@@ -5631,6 +5639,9 @@
       }
       case "navigate":
         findNavigate(m.action)
+        break
+      case "noticeRow":
+        renderNoticeRow(m.level, m.text)
         break
       case "error":
         notice("error-notice", m.message)

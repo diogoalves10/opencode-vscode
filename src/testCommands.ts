@@ -80,6 +80,17 @@ export function registerTestCommands(
       }
       return provider.controller.testWebviewMessage(msg as FromWebview)
     }),
+    // T62: aprova o conteúdo actual de `.opencode/chat-hooks.json` (hash do ficheiro tal qual está).
+    vscode.commands.registerCommand("opencodeChat._test.approveHooks", async () => {
+      const state = await runtime.hookRunner.readState()
+      if (!state.content) throw new Error("Sem conteúdo de hooks para aprovar.")
+      await runtime.hookRunner.approveContent(state.content)
+      return { hash: state.hash, approved: true }
+    }),
+    // T62: últimas linhas de aviso (`noticeRow`) da conversa da sidebar.
+    vscode.commands.registerCommand("opencodeChat._test.notices", () => {
+      return provider.controller.testNotices()
+    }),
   )
 }
 

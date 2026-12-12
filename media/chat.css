@@ -110,6 +110,20 @@ button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focu
   border: 1px solid var(--vscode-errorForeground);
   border-radius: 4px; padding: 6px 8px; white-space: pre-wrap;
 }
+.notice-row {
+  border-radius: 4px; padding: 4px 8px; white-space: pre-wrap;
+  font-size: 0.85em; overflow-wrap: anywhere;
+}
+.notice-info {
+  color: var(--vscode-descriptionForeground);
+  border: 1px solid var(--vscode-panel-border);
+  background: var(--vscode-editor-background);
+}
+.notice-warning {
+  color: var(--vscode-inputValidation-warning-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-panel-border));
+  background: var(--vscode-editor-background);
+}
 
 /* procura na conversa (T49) */
 .find-bar {

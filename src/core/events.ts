@@ -124,6 +124,8 @@ export function toPermissionRequestAny(props: unknown): PermissionRequest {
     title,
   }
   if (rawDetail) request.detail = truncate(rawDetail, DETAIL_MAX)
+  if (command) request.command = command
+  if (filepath) request.filepath = filepath
   if (patterns.length) request.patterns = patterns
   const always = textListField(rec, ["always"])
   if (always.length) request.always = always

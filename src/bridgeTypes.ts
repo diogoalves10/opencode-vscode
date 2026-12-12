@@ -41,7 +41,7 @@ export interface ProviderCatalog {
  * range, name, kind}`), projectando apenas essas chaves do `FilePartInput`.
  */
 export type PromptPart =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; synthetic?: boolean }
   | {
       type: "file"
       mime: string

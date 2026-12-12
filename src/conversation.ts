@@ -167,7 +167,6 @@ import {
   mcpProblemSummary,
   mcpRemoteUrlError,
   mergeMcpIntoProjectConfig,
-  parseProjectConfigOrEmpty,
   remoteMcpConfig,
   type McpServerConfig,
 } from "./core/mcp"
@@ -202,6 +201,17 @@ import {
 import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
 import { TracesServer } from "./traces"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
+import {
+  decidePermissionAfterHook,
+  interpretStopHook,
+  interpretSubmitHooks,
+  maySubmissionGoOut,
+  nextStopCount,
+  stopHookPrompt,
+  stopLoopAllows,
+} from "./core/hooks"
+import { HookRunner } from "./hooks"
+import { offerRestartAfterConfigWrite, updateProjectConfig } from "./projectConfig"
 import { ConversationRegistry, routeEvent } from "./core/conversations"
 import { isSubagentQuestion, validateQuestionAnswers } from "./core/questions"
 import type {
@@ -673,6 +683,48 @@ export class ConversationController implements vscode.Disposable {
   /** Agente efectivo da última volta ao vivo (T56): o `idle` só mostra a barra se ela correu com `plan`. */
   private liveTurnAgent: AgentName | undefined
 
+  // ----- T62: hooks do ciclo de vida -----
+  /** Últimas linhas de aviso para o comando de teste (T62): as `noticeRow` desta conversa. */
+  private readonly hookNotices: { level: "info" | "warning"; text: string }[] = []
+  /** Serializa os `UserPromptSubmit` desta conversa: dois envios seguidos mantêm a ordem. */
+  private hookSubmitChain: Promise<void> = Promise.resolve()
+  /** Sessão já com `SessionStart` corrido (uma vez por id); contexto guardado quando o prompt falha. */
+  private readonly hookSessionStarted = new Set<string>()
+  /** Contexto de `SessionStart` guardado para o próximo prompt, por sessão. */
+  private readonly hookSessionContext = new Map<string, string>()
+  /** Chamadas de tool já com `PostToolUse` corrido (o servidor repete as parts). */
+  private readonly hookPostDone = new Set<string>()
+  /** Volta entregue à espera do fim para o hook `Stop`: modelo/agente efectivos do envio. */
+  private stopArmed: { sessionID: string; modelID: string; agent: AgentName; variant?: string } | undefined
+  /** Reentradas `Stop` seguidas nesta conversa (máx. 3; cada mensagem do utilizador repõe). */
+  private stopCountInRow = 0
+  /** Volta cancelada por abort/erro: o `Stop` não corre para ela. */
+  private stopTurnAborted = false
+  /** `Stop` de uma volta em curso: só uma corrida de cada vez. */
+  private stopRunning = false
+  /**
+   * Contador de actividade da conversa (T62): cada entrega, cada submissão
+   * e cada "Parar" o incrementa. Só o `Stop` o usa: compara-o antes/depois
+   * do hook — um valor diferente quer dizer que algo aconteceu entretanto
+   * (o utilizador enviou ou parou, ou a volta curta já acabou) e o resultado
+   * é lixo. Nunca decide cancelamentos (ver `hookStops`).
+   */
+  private hookActivity = 0
+  /**
+   * Contador de "Parar" premidos (T62 round 3): só o `case "abort"` o sobe,
+   * e só ele cancela submissões e repostas. Uma segunda submissão durante o
+   * hook da primeira, ou um dreno da fila, nunca o toca — por isso nunca
+   * descartam a primeira. O valor de uma submissão tira-se em `send`, para
+   * o "Parar" cancelar também as que esperam em `hookSubmitChain`.
+   */
+  private hookStops = 0
+  /**
+   * Pedidos de permissão com resposta manual em curso (`permissionReply`
+   * T62): o hook `PreToolUse` a correr não pode responder também. Sai se a
+   * resposta manual falhar, para o utilizador poder voltar a responder.
+   */
+  private readonly manualReplied = new Set<string>()
+
   // ----- T50: copiar/exportar/marcadores -----
   /** Marcadores desta runtime, partilhados entre conversas (ver `ChatRuntime.bookmarks`). */
   private get bookmarks(): Bookmark[] {
@@ -1128,8 +1180,10 @@ export class ConversationController implements vscode.Disposable {
     plan?: string
     terminals: string[][]
     history: { role: string; text: string }[]
+    permissions: { id: string; type: string; patterns: string[] }[]
   }> {
     const history = this.bridge && this.sessionID ? await this.bridge.history(this.sessionID) : []
+    const sid = this.sessionID
     return {
       busy: this.busy,
       paused: this.messageQueue.paused,
@@ -1143,6 +1197,15 @@ export class ConversationController implements vscode.Disposable {
       ...(this.planReviewState ? { plan: this.planReviewState.messageID } : {}),
       terminals: vscode.window.terminals.map((t) => this.terminalOutputLines(t)),
       history: history.map((m) => ({ role: m.role, text: JSON.stringify(m) })),
+      // Pendentes da sessão activa (T62): a suite de integração precisa de
+      // as ver sem depender do webview.
+      permissions: sid
+        ? this.pending.forSession(sid).map((r) => ({
+            id: r.id,
+            type: r.type,
+            patterns: [...(r.patterns ?? [])],
+          }))
+        : [],
     }
   }
 
@@ -2169,41 +2232,26 @@ export class ConversationController implements vscode.Disposable {
    * erro em pt-PT — nunca escreve a config global.
    */
   private async saveMcpToProject(folderUri: vscode.Uri, name: string, config: McpServerConfig): Promise<void> {
-    const target = vscode.Uri.joinPath(folderUri, "opencode.json")
-    let text = ""
-    let exists = true
-    try {
-      text = new TextDecoder().decode(await vscode.workspace.fs.readFile(target))
-    } catch (err) {
-      if ((err as { code?: unknown })?.code === "FileNotFound") exists = false
-      else throw err
-    }
-    const parsed = parseProjectConfigOrEmpty(exists ? text : "")
-    if (!parsed) {
-      this.post({
-        type: "error",
-        message: "O opencode.json do projeto não é JSON válido (comentários não são aceites aqui). Corrige-o e tenta outra vez.",
-      })
-      return
-    }
-    const merged = mergeMcpIntoProjectConfig(parsed, name, config)
-    const indent = exists ? text.match(/\n([ \t]+)\S/)?.[1] ?? "  " : "  "
-    const content = JSON.stringify(merged, null, indent) + "\n"
-    try {
-      await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(content))
-    } catch (err) {
-      this.reportError(err, "guardar servidor MCP no projeto falhou")
-      return
-    }
-    this.output.appendLine(`[chat] servidor MCP "${name}" guardado no opencode.json do projeto`)
-    const restart = await vscode.window.showInformationMessage(
-      `Servidor MCP "${name}" guardado em opencode.json.`,
-      "Reiniciar servidor",
+    // T62: a leitura/escrita do opencode.json vive em `src/projectConfig.ts`
+    // (partilhada com T65/T72); aqui só a fusão MCP e o comportamento visível.
+    const result = await updateProjectConfig(folderUri, (current) =>
+      mergeMcpIntoProjectConfig(current, name, config),
     )
-    if (restart === "Reiniciar servidor") {
-      await this.runtime.restart()
-      await this.postMcp()
+    if (result.kind === "error") {
+      this.post({ type: "error", message: result.message })
+      return
     }
+    if (result.kind === "readError") {
+      this.reportError(new Error(result.message), "guardar servidor MCP no projeto falhou")
+      return
+    }
+    if (result.kind === "noop") return
+    this.output.appendLine(`[chat] servidor MCP "${name}" guardado no opencode.json do projeto`)
+    await offerRestartAfterConfigWrite(
+      `Servidor MCP "${name}" guardado em opencode.json.`,
+      () => this.runtime.restart(),
+      () => this.postMcp(),
+    )
   }
 
   /**
@@ -2436,6 +2484,17 @@ export class ConversationController implements vscode.Disposable {
           this.postQueue()
         }
         this.staleIdleUntil = 0
+        // T62: parar cancela o `Stop` desta volta (os `idle`/erros que se
+        // seguem não o correm) e repõe o contador de reentradas. A actividade
+        // sobe também: um hook em curso (submit ou Stop) fica obsoleto.
+        this.stopTurnAborted = true
+        this.stopArmed = undefined
+        this.stopCountInRow = 0
+        this.hookActivity++
+        this.hookStops++
+        // T62: Parar também mata o hook de submissão/Stop desta conversa que
+        // esteja a correr (o resultado dele fica obsoleto com a actividade).
+        this.runtime.hookRunner.killForSession(this.sessionID)
         if (this.bridge && this.sessionID) await this.bridge.abort(this.sessionID)
         return
       case "newSession":
@@ -2959,11 +3018,15 @@ export class ConversationController implements vscode.Disposable {
       const granted = request.always?.length ? request.always : (request.patterns ?? [])
       this.runtime.grants.grant(this.sessionID, request.type, granted)
     }
+    // T62: a resposta manual começa agora — um hook PreToolUse a correr para
+    // este pedido não pode responder também (o cartão foi postado outra vez).
+    this.manualReplied.add(permissionID)
     try {
       await bridge?.replyPermission(sessionID, permissionID, response)
     } catch (err) {
       const message = `Não foi possível responder ao pedido de permissão: ${errorMessage(err)}`
       this.output.appendLine(`[chat] responder à permissão ${permissionID} falhou: ${errorMessage(err)}`)
+      this.manualReplied.delete(permissionID)
       this.failPermissionReply(permissionID, message)
     }
   }
@@ -3104,6 +3167,291 @@ export class ConversationController implements vscode.Disposable {
   /** Mensagem como se viesse do webview (só testes de integração). */
   testWebviewMessage(msg: FromWebview): Promise<void> {
     return this.onMessage(msg)
+  }
+
+  // ----- T62: hooks do ciclo de vida -----
+
+  /** Linha de aviso (`noticeRow`): posta no chat e registada no canal de saída. */
+  private postNotice(level: "info" | "warning", text: string): void {
+    this.hookNotices.push({ level, text })
+    if (this.hookNotices.length > 50) this.hookNotices.shift()
+    this.output.appendLine(`[chat] ${text}`)
+    this.post({ type: "noticeRow", level, text })
+  }
+
+  /** Últimas linhas de aviso desta conversa (só testes de integração, T62). */
+  testNotices(): { level: "info" | "warning"; text: string }[] {
+    return this.hookNotices.map((n) => ({ ...n }))
+  }
+
+  /** Painel `/hooks` (T62): delega no corredor partilhado. */
+  private async showHooksPanel(): Promise<void> {
+    await this.runtime.hookRunner.showHooksPanel()
+  }
+
+  /**
+   * Hooks `UserPromptSubmit` (+ `SessionStart` numa sessão nova) de um envio
+   * (T62): devolve o contexto sintético a anexar (chips, contexto, texto),
+   * `undefined` para enviar sem contexto, ou `"blocked"` quando um
+   * `UserPromptSubmit` sai com código 2 (nada é enviado). Um `SessionStart`
+   * com código 2 é só um aviso — nunca bloqueia. Qualquer outra dúvida
+   * (erro, timeout) avisa e envia sem contexto. Nunca corre para `!` shell,
+   * slash do servidor nem prompts do próprio `Stop`.
+   *
+   * A ligação já foi garantida por `send` (com a sessão). O histórico só se
+   * lê aqui dentro, depois de `canRun()` e só quando a sessão ainda não
+   * correu `SessionStart` — um projeto sem hooks não paga a leitura em cada
+   * mensagem; se a leitura falhar, a sessão conta como tendo mensagens (o
+   * `SessionStart` não corre). Uma vez corrido o `SessionStart`, a sessão
+   * fica sempre marcada e o contexto (mesmo vazio, mesmo com o prompt
+   * bloqueado) fica em `hookSessionContext`, de onde só sai na entrega ou no
+   * enfileiramento (`consumeSessionHookContext`). A interpretação é pura:
+   * `interpretSubmitHooks` em `src/core/hooks.ts`.
+   */
+  private async runSubmitHooks(text: string): Promise<string | undefined | "blocked"> {
+    if (this.disposed) return undefined
+    const bridge = this.bridge
+    const sid = this.sessionID
+    const cwd = this.runtime.hookRunner.workspaceRoot()
+    if (!bridge || !sid || !cwd) return undefined
+    if (!(await this.runtime.hookRunner.canRun())) return undefined
+    const runner = this.runtime.hookRunner
+    const prompt = text ?? ""
+    const needsSessionStart = !this.hookSessionStarted.has(sid)
+    let sessionHasMessages = false
+    if (needsSessionStart) {
+      try {
+        sessionHasMessages = (await bridge.history(sid)).length > 0
+      } catch {
+        // Leitura falhou: conta como tendo mensagens, o SessionStart não corre.
+        sessionHasMessages = true
+      }
+      if (this.disposed) return undefined
+    }
+    const isNewSession = needsSessionStart && !sessionHasMessages
+    const sessionExecutions = isNewSession
+      ? await runner.runEvent("SessionStart", { hook_event_name: "SessionStart", session_id: sid, cwd })
+      : []
+    let submitExecutions: Awaited<ReturnType<typeof runner.runEvent>> = []
+    try {
+      submitExecutions = await runner.runEvent("UserPromptSubmit", {
+        hook_event_name: "UserPromptSubmit",
+        session_id: sid,
+        cwd,
+        prompt,
+      })
+    } catch (err) {
+      this.output.appendLine(`[chat] hook UserPromptSubmit falhou: ${errorMessage(err)}`)
+      submitExecutions = []
+    }
+    if (this.disposed) return undefined
+    const outcomes = (execs: typeof sessionExecutions) =>
+      execs.map((e) => ({
+        exitCode: e.result.exitCode,
+        stdout: e.result.stdout,
+        stderr: e.result.stderr,
+        timedOut: e.result.timedOut,
+        failed: e.result.failed,
+        truncated: e.result.truncated,
+      }))
+    const interpreted = interpretSubmitHooks({
+      sessionExecutions: outcomes(sessionExecutions),
+      submitExecutions: outcomes(submitExecutions),
+    })
+    const sessionCtx = interpreted.sessionContext
+    if (isNewSession) {
+      // O SessionStart correu: a sessão fica sempre marcada, com o contexto
+      // (mesmo vazio ou com o prompt bloqueado) no guardado — nunca corre
+      // outra vez, e o contexto sai só na entrega/enfileiramento.
+      this.hookSessionStarted.add(sid)
+      const previous = this.hookSessionContext.get(sid)
+      this.hookSessionContext.set(sid, previous ? `${previous}\n\n${sessionCtx}` : sessionCtx)
+    }
+    if (interpreted.blocked) {
+      if (interpreted.blockMessage) this.postNotice("warning", interpreted.blockMessage)
+      else this.postNotice("warning", "Mensagem bloqueada por um hook.")
+      return "blocked"
+    }
+    if (interpreted.warned) {
+      this.postNotice("warning", "Um hook falhou: a mensagem segue sem o contexto dele.")
+    }
+    // O contexto da sessão vem só do guardado (inclui o deste envio, que
+    // acabou de ser guardado acima); nunca das execuções directas.
+    const pendingSessionCtx = this.hookSessionContext.get(sid)
+    const all = [pendingSessionCtx ?? "", interpreted.submitContext].filter((c) => c.trim() !== "")
+    const combined = all.length > 0 ? all.join("\n\n") : undefined
+    // O contexto do SessionStart só sai do guardado quando um prompt é
+    // entregue ou enfileirado: quem chama decide e chama
+    // `consumeSessionHookContext` nesse momento. Aqui apenas se anexa.
+    return combined
+  }
+
+  /**
+   * Devolve texto e chips ao compositor sem duplicar (T62): os chips que já
+   * estão no mapa (adicionados durante o hook, para a mensagem seguinte)
+   * ficam onde estão; os que faltam voltam a entrar com os mesmos ids e
+   * parts. `queuedEdit` não apaga texto entretanto escrito (anexa-o a seguir).
+   */
+  private restoreComposerAfterBlock(text: string, snapshot: readonly ChipWithPart[]): void {
+    for (const item of snapshot) {
+      if (!this.chips.has(item.chip.id)) this.chips.set(item.chip.id, { ...item })
+    }
+    this.post({
+      type: "queuedEdit",
+      text,
+      chips: [...this.chips.values()].map((c) => ({ ...c.chip })),
+    })
+    this.postChips()
+  }
+
+  /** O contexto de `SessionStart` guardado sai quando o prompt é entregue/enfileirado. */
+  private consumeSessionHookContext(sid: string): void {
+    this.hookSessionContext.delete(sid)
+    this.hookSessionStarted.add(sid)
+  }
+
+  /**
+   * `PostToolUse` de uma tool ao vivo concluída (T62): uma vez por id de
+   * chamada, sem bloquear o fluxo. Saída não-zero avisa com a última linha
+   * do stderr. O histórico reposto não passa por aqui.
+   */
+  private notePostToolUse(part: Extract<UiPart, { type: "tool" }>): void {
+    if (this.hookPostDone.has(part.id)) return
+    this.hookPostDone.add(part.id)
+    if (this.hookPostDone.size > 500) {
+      const first = this.hookPostDone.values().next().value
+      if (first !== undefined) this.hookPostDone.delete(first)
+    }
+    const sid = this.sessionID
+    const cwd = this.runtime.hookRunner.workspaceRoot()
+    if (!sid || !cwd) return
+    const toolName = part.tool
+    let toolInput: unknown
+    try {
+      toolInput = part.input ? JSON.parse(part.input) : undefined
+    } catch {
+      toolInput = part.input
+    }
+    void (async () => {
+      try {
+        const executions = await this.runtime.hookRunner.runToolEvent("PostToolUse", {
+          hook_event_name: "PostToolUse",
+          session_id: sid,
+          cwd,
+          tool_name: toolName,
+          tool_input: toolInput,
+          tool_response: part.output,
+        })
+        for (const { result } of executions) {
+          if (result.exitCode !== 0) {
+            const last = result.stderr.trim().split(/\r?\n/).filter((l) => l.trim() !== "").pop()
+            this.postNotice(
+              "warning",
+              last
+                ? `Hook PostToolUse para ${toolName} falhou: ${last}`
+                : `Hook PostToolUse para ${toolName} falhou (código ${result.exitCode ?? "?"}).`,
+            )
+          }
+        }
+      } catch (err) {
+        this.output.appendLine(`[chat] hook PostToolUse falhou: ${errorMessage(err)}`)
+      }
+    })()
+  }
+
+  /**
+   * Hook `Stop` do fim de uma volta (T62): corre uma vez, no primeiro `idle`
+   * real da volta armada em `deliverPrompt`. Não corre quando a volta foi
+   * abortada/erro, nem na fila (`onEvent` drena-a antes). Com saída 2 e
+   * contador por baixo do máximo, reenvia o stderr como prompt pelo caminho
+   * normal — só se a mesma sessão continuar idle, a fila vazia e nada tiver
+   * sido enviado/parado entretanto.
+   */
+  private async runStopHook(): Promise<void> {
+    const armed = this.stopArmed
+    this.stopArmed = undefined
+    if (!armed || this.stopTurnAborted || this.stopRunning) return
+    const bridge = this.bridge
+    const sid = this.sessionID
+    const cwd = this.runtime.hookRunner.workspaceRoot()
+    if (!bridge || !sid || sid !== armed.sessionID || !cwd) return
+    // `hookActivity` lê-se antes do primeiro `await` (antes do `canRun`):
+    // tudo o que acontecer durante o `Stop`, incluindo durante o `canRun`,
+    // invalida o resultado.
+    const activityBefore = this.hookActivity
+    if (!(await this.runtime.hookRunner.canRun())) return
+    this.stopRunning = true
+    try {
+      const executions = await this.runtime.hookRunner.runEvent("Stop", {
+        hook_event_name: "Stop",
+        session_id: sid,
+        cwd,
+        stop_hook_active: this.stopCountInRow > 0,
+      })
+      // Puro (T62): um hook com timeout e código de saída não é "exit 2".
+      const interpreted = interpretStopHook(
+        executions.map((e) => ({
+          exitCode: e.result.exitCode,
+          stderr: e.result.stderr,
+          timedOut: e.result.timedOut,
+          failed: e.result.failed,
+        })),
+      )
+      if (!interpreted.blocked) return
+      if (!stopLoopAllows(this.stopCountInRow)) {
+        this.postNotice(
+          "warning",
+          `O hook Stop pediu para continuar ${this.stopCountInRow} vezes seguidas; a parar aqui. Escreve uma mensagem para continuar.`,
+        )
+        this.output.appendLine("[chat] hook Stop: limite de reentradas atingido")
+        return
+      }
+      // Só reentra se tudo se mantiver: mesma sessão/bridge, idle, fila vazia
+      // e nenhum envio/submissão/paragem entretanto. O contador de actividade
+      // tapa o que `stopArmed`/abortado não viam (uma volta curta já acabada,
+      // um Stop premido enquanto o hook corria, um envio entretanto).
+      if (this.hookActivity !== activityBefore) return
+      if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (this.busy || this.messageQueue.size > 0) return
+      if (this.stopArmed !== undefined || this.stopTurnAborted) return
+      this.stopCountInRow = nextStopCount(this.stopCountInRow, true)
+      this.output.appendLine("[chat] hook Stop pediu para continuar; a reenviar pelo caminho normal")
+      await this.retryStopTurn(armed, interpreted.stderr)
+    } catch (err) {
+      this.output.appendLine(`[chat] hook Stop falhou: ${errorMessage(err)}`)
+    } finally {
+      this.stopRunning = false
+    }
+  }
+
+  /**
+   * Reenvio do `Stop` pelo caminho normal de prompt (T62): sem chips, sem
+   * `UserPromptSubmit`, com o modelo e o agente efectivos da volta que acabou.
+   */
+  private async retryStopTurn(
+    armed: { sessionID: string; modelID: string; agent: AgentName; variant?: string },
+    stderr: string,
+  ): Promise<void> {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid || sid !== armed.sessionID) return
+    const text = stopHookPrompt(stderr)
+    const entry: QueuedSend = {
+      id: randomUUID(),
+      sessionID: sid,
+      text,
+      modelID: armed.modelID,
+      agent: armed.agent,
+      ...(armed.variant ? { variant: armed.variant } : {}),
+      chips: [],
+      parts: [{ type: "text", text }],
+    }
+    try {
+      await this.deliverPrompt(bridge, sid, entry, true)
+    } catch (err) {
+      this.output.appendLine(`[chat] reenvio do hook Stop falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: errorMessage(err) })
+    }
   }
 
   /** Volta a mostrar as perguntas abertas desta conversa (vista recriada ou reconexão). */
@@ -3559,6 +3907,9 @@ export class ConversationController implements vscode.Disposable {
       // também a seguir a um revert, onde o histórico já vem cortado.
       const derivedStart = firstUserMessageStartedAt(history)
       if (derivedStart !== undefined) this.sessionStartedAt = derivedStart
+      // T62: uma sessão reposta com mensagens já não corre `SessionStart`
+      // (o hook é só para sessões novas); a marca evita a leitura extra.
+      if (history.some((h) => h.role === "user")) this.hookSessionStarted.add(sid)
       for (const h of history) {
         if (h.role === "user") {
           this.post({
@@ -4648,12 +4999,122 @@ export class ConversationController implements vscode.Disposable {
    * reposição de pendentes (`postPendingPermissions`) mostra sempre o cartão.
    */
   private offerPermission(request: PermissionRequest): void {
+    // T62: hook primeiro quando o ficheiro de hooks existe; ausente, o
+    // caminho fica síncrono como hoje. A presença (stat) decide — nunca uma
+    // cache fria, que saltava o primeiro deny depois do arranque.
+    if (this.runtime.hookRunner.hasMatchingHookSync()) {
+      void this.offerPermissionWithHook(request, (r) => this.offerPermissionAfterHook(r))
+      return
+    }
+    this.offerPermissionAfterHook(request)
+  }
+
+  /** Caminho pós-hook de um pedido desta sessão (T62): a lógica existente, intacta. */
+  private offerPermissionAfterHook(request: PermissionRequest): void {
     const response = autoReply(this.permissionMode, request.type)
     if (!response) {
       this.post({ type: "permission", request })
       return
     }
     void this.autoReplyPermission(request, response)
+  }
+
+  /**
+   * Pedido com hook `PreToolUse` (T62, uma função para os dois tipos): corre
+   * o hook e só depois decide (puro: `decidePermissionAfterHook`). `allow`
+   * responde `once`; `deny` responde `reject` e mostra o motivo; qualquer
+   * dúvida (erro, timeout, JSON inválido, nenhum hook que case ou possa
+   * correr) cai no caminho pós-hook dado (`afterHook`), excepto `"changed"`
+   * (ficheiro aprovado antes mas agora inválido/não aprovado), que mostra o
+   * cartão normal directamente, sem autoReply nem heranças. **Stop premido
+   * durante o hook**: um `deny` é ainda assim respondido (rejeitar é seguro;
+   * o agente nunca fica à espera); tudo o resto mostra o cartão normal se o
+   * pedido ainda estiver pendente e nunca passa pela auto-reposta. Enquanto
+   * o hook corre o estado pode mudar — o servidor resolveu, a sessão/bridge
+   * mudou, o utilizador respondeu à mão (`manualReplied`): verifica-se tudo
+   * antes de responder e nunca se responde duas vezes. Quando o hook
+   * responde, posta `permissionResolved` ao webview (para os dois tipos),
+   * limpa `autoReplied` e resolve em `pending`, para o evento tardio do
+   * servidor não deixar um cartão preso no ecrã. T65 chama aqui o seu
+   * classificador.
+   */
+  private async offerPermissionWithHook(
+    request: PermissionRequest,
+    afterHook: (request: PermissionRequest) => void,
+  ): Promise<void> {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    const isSubagent = request.sessionID !== sid
+    if (!bridge || !sid) {
+      afterHook(request)
+      return
+    }
+    const stopsBefore = this.hookStops
+    let verdict: Awaited<ReturnType<typeof this.runtime.hookRunner.preToolUseVerdict>>
+    try {
+      verdict = await this.runtime.hookRunner.preToolUseVerdict(request)
+    } catch (err) {
+      this.output.appendLine(
+        `[chat] hook PreToolUse ${isSubagent ? "(subagente) " : ""}falhou: ${errorMessage(err)}`,
+      )
+      verdict = { kind: "ask" as const }
+    }
+    if (this.bridge !== bridge || this.sessionID !== sid) return
+    if (this.pending.get(request.id) === undefined || this.autoReplied.has(request.id)) return
+    // Resposta manual entretanto: o hook não responde (o utilizador já tem
+    // o cartão; responder agora duplicaria).
+    if (this.manualReplied.has(request.id)) return
+    const stillPending = this.pending.get(request.id) !== undefined
+    const decision = decidePermissionAfterHook({
+      verdict,
+      stoppedDuringHook: this.hookStops !== stopsBefore,
+      stillPending,
+    })
+    if (decision === "showCard") {
+      // Stop durante o hook (ou "changed" sem Stop cai abaixo em normalPath,
+      // que também mostra o cartão sem autoReply): cartão normal, nunca a
+      // auto-reposta/as heranças — para não aprovar às escondidas.
+      if (stillPending) this.post({ type: "permission", request })
+      return
+    }
+    if (decision === "answerAllow" || decision === "answerDeny") {
+      const response = decision === "answerAllow" ? "once" : "reject"
+      this.autoReplied.add(request.id)
+      try {
+        await bridge.replyPermission(request.sessionID, request.id, response)
+        this.output.appendLine(
+          `[chat] permissão ${request.type}${isSubagent ? " do subagente" : ""} ${verdict.kind} por hook PreToolUse: ${request.id}${verdict.kind === "deny" && "reason" in verdict && verdict.reason ? ` (${verdict.reason})` : ""}`,
+        )
+        this.pending.resolve(request.id)
+        this.autoReplied.delete(request.id)
+        this.manualReplied.delete(request.id)
+        this.post({ type: "permissionResolved", permissionID: request.id })
+        if (verdict.kind === "deny") {
+          this.postNotice(
+            "warning",
+            verdict.reason
+              ? `Hook recusou ${request.type}${isSubagent ? " do subagente" : ""}: ${verdict.reason}`
+              : `Hook recusou ${request.type}${isSubagent ? " do subagente" : ""}.`,
+          )
+        }
+      } catch (err) {
+        this.autoReplied.delete(request.id)
+        this.output.appendLine(
+          `[chat] resposta do hook PreToolUse ${isSubagent ? "ao subagente " : ""}falhou: ${errorMessage(err)}`,
+        )
+        if (this.bridge === bridge && this.sessionID === sid && this.pending.get(request.id) !== undefined) {
+          this.post({ type: "permission", request })
+        }
+      }
+      return
+    }
+    if (verdict.kind === "changed") {
+      // Ficheiro alterado desde a aprovação: cartão normal directo, sem
+      // autoReply nem heranças (o agente pode ter desligado um deny).
+      if (stillPending) this.post({ type: "permission", request })
+      return
+    }
+    afterHook(request)
   }
 
   /**
@@ -4666,6 +5127,20 @@ export class ConversationController implements vscode.Disposable {
   onSubagentPermission(request: PermissionRequest): void {
     const root = this.sessionID
     if (!root || !this.runtime.ancestry.isDescendantOf(request.sessionID, root)) return
+    // T62: hook primeiro, com o pedido já em `pending` (senão perde-se na
+    // recriação do webview enquanto o hook corre).
+    if (this.runtime.hookRunner.hasMatchingHookSync()) {
+      this.pending.add(request, true)
+      void this.offerPermissionWithHook(request, (r) => this.onSubagentPermissionAfterHook(r))
+      return
+    }
+    this.onSubagentPermissionAfterHook(request)
+  }
+
+  /** Caminho pós-hook de um pedido de subagente (T62): herança/modo/cartão, intactos. */
+  private onSubagentPermissionAfterHook(request: PermissionRequest): void {
+    const root = this.sessionID
+    if (!root) return
     const asked = request.patterns?.length ? request.patterns : (request.always ?? [])
     const inherited = this.runtime.grants.matches(root, request.type, asked)
       ? ("always" as const)
@@ -4760,19 +5235,101 @@ export class ConversationController implements vscode.Disposable {
     agent: AgentName,
     delivery?: SendDelivery,
   ): Promise<void> {
+    // T62: a fotografia dos chips tira-se na submissão, antes dos hooks —
+    // durante um hook de 30 s o utilizador pode anexar chips para a
+    // mensagem seguinte, e eles não podem ir com esta. Com bloqueio, falha
+    // ou envio descartado, texto e chips voltam ao compositor (sem
+    // duplicar o que entretanto entrou).
+    const submittedSessionID = this.sessionID
+    const submittedStops = this.hookStops
+    const snapshot = [...this.chips.values()].map((c) => ({ ...c }))
+    for (const item of snapshot) this.chips.delete(item.chip.id)
+    this.postChips()
+    this.hookActivity++
+    // Ligar PRIMEIRO, antes dos hooks (round 3): sem sessão/bridge na
+    // submissão, a primeira mensagem era sempre "descartada" depois de os
+    // hooks ligarem. `ensureConnected` pode falhar — nesse caso, como
+    // antes, o erro é o do envio normal (texto e chips voltam).
+    try {
+      await this.ensureConnected()
+    } catch (err) {
+      this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
+      this.restoreComposerAfterBlock(text, snapshot)
+      this.postSendError(err)
+      return
+    }
+    // Bridge DEPOIS de ligar: é contra isto que se compara a bridge que
+    // houver depois dos hooks. Uma sessão indefinida na submissão aceita a
+    // que a ligação deu (decisão pura em `maySubmissionGoOut`).
+    const bridgeAfterConnect = this.bridge
+    // Hooks UserPromptSubmit/SessionStart correm antes de qualquer entrega
+    // (serializado por conversa); com bloqueio, texto e chips voltam ao
+    // compositor e nada é enviado nem abortado. O contador de Stop tira-se
+    // na submissão, para o Parar cancelar também quem espera na cadeia.
+    const run = this.hookSubmitChain.then(() =>
+      this.sendWithHooks(text, modelID, agent, delivery, snapshot, {
+        submittedSessionID,
+        submittedStops,
+        bridgeAfterConnect,
+      }),
+    )
+    this.hookSubmitChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private async sendWithHooks(
+    text: string,
+    modelID: string,
+    agent: AgentName,
+    delivery: SendDelivery | undefined,
+    snapshot: readonly ChipWithPart[],
+    submitted: { submittedSessionID: string | undefined; submittedStops: number; bridgeAfterConnect: IOpencodeBridge | undefined },
+  ): Promise<void> {
+    const { submittedSessionID, submittedStops, bridgeAfterConnect } = submitted
+    const hookContext = await this.runSubmitHooks(text)
+    if (hookContext === "blocked") {
+      this.restoreComposerAfterBlock(text, snapshot)
+      return
+    }
+    // Depois dos hooks (round 3): a sessão da submissão manda (indefinida =
+    // aceita a que a ligação deu; definida e outra agora = descartar), o
+    // Stop premido desde a submissão descarta, e a bridge compara-se entre
+    // "depois de ligar" e "depois dos hooks". Uma segunda submissão ou um
+    // dreno da fila não descartam (nunca tocam `hookStops`). Texto e chips
+    // voltam ao compositor quando descarta.
+    if (
+      !maySubmissionGoOut({
+        submittedSessionID,
+        currentSessionID: this.sessionID,
+        stoppedSinceSubmission: this.hookStops !== submittedStops,
+      }) ||
+      this.bridge !== bridgeAfterConnect
+    ) {
+      this.output.appendLine("[chat] envio descartado depois dos hooks: a conversa mudou entretanto")
+      this.restoreComposerAfterBlock(text, snapshot)
+      return
+    }
+    const items: ChipWithPart[] = [...snapshot]
     try {
       await this.ensureConnected()
       const bridge = this.bridge
       const sid = this.sessionID
       if (!bridge || !sid) throw new Error("Sem ligação ao servidor OpenCode.")
-      const items = [...this.chips.values()]
-      // Só com imagens (T51) não vai part de texto vazia. T58: as parts
-      // extra de um chip (símbolo) entram logo a seguir à sua part.
+      // Parts finais (T62, ponto único): chips da submissão, contexto dos
+      // hooks, texto do utilizador. O contexto vai como part sintética
+      // separada: excluída do histórico/edit/export mas visível ao modelo.
       const parts: PromptPart[] = [
         ...items.flatMap((i) => [i.part, ...(i.extraParts ?? [])]),
+        ...(hookContext ? [{ type: "text" as const, text: hookContext, synthetic: true }] : []),
         ...(text ? [{ type: "text" as const, text }] : []),
       ]
-      if (parts.length === 0) return
+      if (parts.length === 0) {
+        this.restoreComposerAfterBlock(text, snapshot)
+        return
+      }
       // Esforço do modelo do envio, resolvido já (T41): se a mensagem ficar
       // em fila (T18), leva a variante captada aqui, não a do modelo activo
       // quando ela for entregue.
@@ -4812,34 +5369,32 @@ export class ConversationController implements vscode.Disposable {
         // `idle` desta mensagem. Se o abort falhar, a volta continua e a
         // mensagem segue o caminho normal abaixo (fica em fila).
         if (await this.abortAndWaitIdle(bridge, sid)) {
-          if (this.bridge !== bridge || this.sessionID !== sid) return
+          if (this.bridge !== bridge || this.sessionID !== sid) {
+            this.restoreComposerAfterBlock(text, snapshot)
+            return
+          }
           await this.deliverPrompt(bridge, sid, entry)
-          for (const i of items) this.chips.delete(i.chip.id)
-          this.postChips()
+          this.consumeSessionHookContext(sid)
           this.refreshImplicitContext()
           this.post({ type: "redoAvailable", available: false })
           return
         }
       } else if (resolvedDelivery === "steer") {
         // Entrega directa a meio da volta: sem tocar na fila (está vazia,
-        // por construção do `resolveSendDelivery`). Os chips são consumidos
-        // já, como no envio em fila.
+        // por construção do `resolveSendDelivery`).
         await this.deliverPrompt(bridge, sid, entry)
-        for (const i of items) this.chips.delete(i.chip.id)
-        this.postChips()
+        this.consumeSessionHookContext(sid)
         this.refreshImplicitContext()
         this.post({ type: "redoAvailable", available: false })
         return
       }
       // Com o agente ocupado (ou com fila à frente, T18) a mensagem entra na
       // fila tal como está escrita — texto, modelo, agente e a fotografia
-      // dos chips deste momento — e só ganha bolha quando for enviada ao
-      // passar a idle (`drainQueue`). Os chips são consumidos já, para o
-      // input começar limpo para a mensagem seguinte.
+      // dos chips da submissão — e só ganha bolha quando for enviada ao
+      // passar a idle (`drainQueue`).
       if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
         if (this.messageQueue.enqueue(entry)) {
-          for (const i of items) this.chips.delete(i.chip.id)
-          this.postChips()
+          this.consumeSessionHookContext(sid)
           // Os chips foram para a fila: a sugestão implícita volta para a
           // mensagem seguinte à espera de um clique (T21).
           this.refreshImplicitContext()
@@ -4848,12 +5403,13 @@ export class ConversationController implements vscode.Disposable {
           // envio), a mais antiga arranca já; ocupado, é no-op e o próximo
           // `idle` a envia.
           void this.drainQueue()
+        } else {
+          this.restoreComposerAfterBlock(text, snapshot)
         }
         return
       }
       await this.deliverPrompt(bridge, sid, entry)
-      for (const i of items) this.chips.delete(i.chip.id)
-      this.postChips()
+      this.consumeSessionHookContext(sid)
       // Os chips foram na mensagem: a sugestão implícita volta (T21).
       this.refreshImplicitContext()
       // Mensagem nova depois de um revert: a conversa segue outro ramo e o
@@ -4861,6 +5417,7 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "redoAvailable", available: false })
     } catch (err) {
       this.output.appendLine(`[chat] envio falhou: ${errorMessage(err)}`)
+      this.restoreComposerAfterBlock(text, snapshot)
       this.postSendError(err)
     }
   }
@@ -4936,7 +5493,24 @@ export class ConversationController implements vscode.Disposable {
    * começa, mesmo que tenha esperado em fila; se o servidor recusar a
    * entrega, a espera cancela-se com o resto.
    */
-  private async deliverPrompt(bridge: IOpencodeBridge, sid: string, entry: QueuedSend): Promise<void> {
+  private async deliverPrompt(
+    bridge: IOpencodeBridge,
+    sid: string,
+    entry: QueuedSend,
+    fromStop = false,
+  ): Promise<void> {
+    // T62: um envio do utilizador repõe o contador do `Stop`; a volta fica
+    // armada para o `Stop` no primeiro `idle` real. O reenvio do próprio
+    // `Stop` (`fromStop`) não repõe — é ele que o contador limita. Os
+    // comandos `!` não armam o Stop: são do utilizador, sem turno do agente.
+    // Cada entrega sobe a actividade: um hook em curso fica obsoleto.
+    this.hookActivity++
+    if (!fromStop) this.stopCountInRow = 0
+    this.stopTurnAborted = false
+    this.stopArmed =
+      entry.shellCommand !== undefined
+        ? undefined
+        : { sessionID: sid, modelID: entry.modelID, agent: entry.agent, variant: entry.variant }
     const tempID = randomUUID()
     // A meio de uma volta (T55) uma falha só diz respeito a esta mensagem:
     // a volta que estava a correr continua e o estado dela é reposto.
@@ -4990,6 +5564,8 @@ export class ConversationController implements vscode.Disposable {
         })
       }
     } catch (err) {
+      // T62: a volta recusada não corre `Stop`.
+      this.stopArmed = undefined
       this.staleIdleUntil = 0
       // Se a volta anterior acabou entretanto, `busy` já está a `false`.
       const stillRunning = steering && this.busy
@@ -5199,6 +5775,9 @@ export class ConversationController implements vscode.Disposable {
       case "mcp":
         // `/mcp` (T53): local — painel de servidores MCP.
         return this.showMcpPanel()
+      case "hooks":
+        // `/hooks` (T62): local — painel de hooks e aprovação do conteúdo.
+        return this.showHooksPanel()
       case "review-plan":
         // `/review-plan` (T56): local — abre o documento do plano actual.
         return this.reviewPlanSlash()
@@ -5691,11 +6270,39 @@ export class ConversationController implements vscode.Disposable {
       )
       const confirmMessage =
         "As alterações a ficheiros feitas a partir deste pedido vão ser desfeitas. Isto repõe ficheiros do projeto para o estado desse ponto. Alterações feitas depois, incluindo as tuas, podem perder-se."
+      // T62: o hook corre ANTES de confirmar/reverter — com bloqueio nada é
+      // revertido/abortado e o texto editado volta ao compositor. Depois da
+      // confirmação do utilizador, só então o revert acontece. Só o Parar
+      // cancela a reedição (contador `hookStops`, round 3); uma actividade
+      // qualquer entretanto não.
+      this.hookActivity++
+      const stopsBeforeEdit = this.hookStops
+      const hookContext = await this.runSubmitHooks(text)
+      if (hookContext === "blocked") {
+        this.post({ type: "queuedEdit", text, chips: [] })
+        return
+      }
+      if (
+        this.bridge !== bridge ||
+        this.sessionID !== sid ||
+        !maySubmissionGoOut({
+          submittedSessionID: sid,
+          currentSessionID: this.sessionID,
+          stoppedSinceSubmission: this.hookStops !== stopsBeforeEdit,
+        })
+      ) {
+        this.post({ type: "queuedEdit", text, chips: [] })
+        return
+      }
       // `applyRevert` confirma (texto adaptado) e, se o utilizador
       // cancelar, nada acontece. Se o revert falhar, lança e o catch
       // aqui reporta sem enviar nada.
       if (!(await this.applyRevert(bridge, sid, targetID, "Pedido editado e reenviado", confirmMessage))) return
       if (this.bridge !== bridge || this.sessionID !== sid) return
+      if (hookContext) {
+        // Contexto entre os chips/imagens reutilizados e o texto editado.
+        parts.splice(parts.length - 1, 0, { type: "text", text: hookContext, synthetic: true })
+      }
       // Reenvio pelo caminho normal: modelo/agente actuais da conversa,
       // esforço do modelo do envio, fila limpa pelo revert.
       const resolvedModelID = typeof modelID === "string" && modelID.trim() !== "" ? modelID : this.modelOptions()[0].modelID
@@ -5719,12 +6326,14 @@ export class ConversationController implements vscode.Disposable {
       if (this.messageQueue.paused) this.messageQueue.resume()
       if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
         if (this.messageQueue.enqueue(entry2)) {
+          this.consumeSessionHookContext(sid)
           this.postQueue()
           void this.drainQueue()
         }
         return
       }
       await this.deliverPrompt(bridge, sid, entry2)
+      this.consumeSessionHookContext(sid)
       this.post({ type: "redoAvailable", available: false })
     } catch (err) {
       this.reportError(err, "reenviar pedido editado falhou")
@@ -6899,6 +7508,11 @@ export class ConversationController implements vscode.Disposable {
       this.busy = ev.state === "busy"
       this.setServerActivity(ev.state === "busy" ? "busy" : "ready")
     }
+    // T62: um erro abortado tardio da volta antiga (depois de um "Parar e
+    // enviar") não marca a volta nova como abortada: dentro da janela do
+    // envio novo (`staleIdleUntil`), o `aborted: true` é da volta anterior.
+    const staleAborted =
+      ev.kind === "error" && ev.aborted === true && Date.now() < this.staleIdleUntil
     // Erro de quota ou `session.error` pausa a fila (revisão T18) ANTES de
     // qualquer dreno: no caso da quota a bridge emite este erro e logo a
     // seguir um `idle` a cancelar o pedido, e drenar nesse `idle` mandava a
@@ -6911,6 +7525,7 @@ export class ConversationController implements vscode.Disposable {
       ev.kind === "error" &&
       !ev.aborted &&
       shouldPauseQueueOnError({ errorKind: ev.errorKind, sessionError: ev.sessionError })
+    if (ev.kind === "error" && !staleAborted) this.stopTurnAborted = true
     if (pausesQueue) this.messageQueue.pause()
     // A volta que este erro cancelou não abre diff nenhum no fim (T22):
     // a espera mais antiga desta sessão cai já, antes do `idle` a seguir.
@@ -6935,7 +7550,12 @@ export class ConversationController implements vscode.Disposable {
       if (!handoff) void this.notePlanTurnFinished()
       this.liveTurnAgent = undefined
       if (handoff) handoff()
-      else void this.drainQueue()
+      else {
+        // T62: com fila, a fila vai primeiro e o `Stop` espera pelo fim da
+        // última volta; sem fila, o `Stop` corre agora (uma vez por volta).
+        if (this.messageQueue.size > 0) void this.drainQueue()
+        else void this.runStopHook()
+      }
     }
   }
 
@@ -6978,6 +7598,10 @@ export class ConversationController implements vscode.Disposable {
         })
         // `step-finish` é o fim de uma resposta: actualiza tokens/custo (T15).
         if (ev.part.type === "step-finish") this.postUsage()
+        // T62: tool ao vivo concluída corre o `PostToolUse` (sem bloquear o fluxo).
+        if (ev.part.type === "tool" && ev.part.status === "completed") {
+          this.notePostToolUse(ev.part)
+        }
         return
       }
       case "delta":
@@ -7107,6 +7731,12 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    */
   readonly graphBuilder: GraphBuilder
   /**
+   * Corredor de hooks do ciclo de vida (T62): único para todas as conversas
+   * (lê o ficheiro a cada uso, aprova por hash do conteúdo). Nasce aqui
+   * como a bridge e o `traces`.
+   */
+  readonly hookRunner: HookRunner
+  /**
    * Saída recente por terminal (T58, `@terminal`): uma só subscrição por
    * runtime (nunca por conversa — o aviso de listeners workspace duplicados).
    * Só com shell integration activo é que há saída para ler; sem ela, o
@@ -7128,6 +7758,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   ) {
     this.traces = new TracesServer(output)
     this.graphBuilder = new GraphBuilder(output, () => this.restart())
+    this.hookRunner = new HookRunner(context, output)
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     // Marcadores por sessão (T50): mesma guarda partilhada que os esforços.
     this.bookmarks = cleanBookmarks(this.context.workspaceState.get(BOOKMARKS_KEY))
@@ -7520,6 +8151,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     this.termStartSub.dispose()
     this.terminalCloseSub.dispose()
     this.beforeEmitter.dispose()
+    this.hookRunner.dispose()
     this.bridge?.dispose()
     this.bridge = undefined
   }

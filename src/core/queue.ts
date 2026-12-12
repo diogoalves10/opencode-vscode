@@ -21,7 +21,7 @@ import type { AgentName, ContextChip, QueuedMessage } from "../protocol"
 
 /** Parts de uma mensagem em fila: as mesmas formas de `PromptPart` na bridge. */
 export type QueuedPromptPart =
-  | { type: "text"; text: string }
+  | { type: "text"; text: string; synthetic?: boolean }
   | { type: "file"; mime: string; filename: string; url: string }
 
 /**

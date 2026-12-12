@@ -258,6 +258,7 @@ test("toPermissionRequest: sem pattern usa os metadados em JSON", () => {
     type: "edit",
     title: "Editar ficheiro",
     detail: '{"filePath":"src/a.ts"}',
+    filepath: "src/a.ts",
   })
 })
 
@@ -300,6 +301,7 @@ test("toPermissionRequestAny: permission.asked (edit/hello.txt do T06b) vira Per
     title: "edit: e2e/exemplo/hello.txt",
     // detail = patterns juntos; o diff não entra inteiro
     detail: "hello.txt",
+    filepath: "e2e/exemplo/hello.txt",
     // padrões pedidos e os que o "sempre" guarda (herança para subagentes)
     patterns: ["hello.txt"],
     always: ["hello.txt"],
@@ -340,6 +342,7 @@ test("toPermissionRequestAny: permission.asked de bash usa metadata.command como
     type: "bash",
     title: "bash",
     detail: "echo ola > hello.txt",
+    command: "echo ola > hello.txt",
     always: ["echo ola *"],
   })
 })
@@ -384,6 +387,7 @@ test("toPermissionRequestAny: forma v1 (permission.updated) mantém type/title/p
     type: "edit",
     title: "Editar ficheiro",
     detail: "src/a.ts, src/b.ts",
+    filepath: "src/a.ts",
     patterns: ["src/a.ts", "src/b.ts"],
   })
 })

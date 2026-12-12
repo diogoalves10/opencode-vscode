@@ -160,6 +160,33 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - Se o servidor do agent-traces já estiver a responder em `127.0.0.1` (`opencodeChat.tracesPort`, predefinido `4310`), ele é usado tal qual. Senão a extensão arranca-o escondido a partir de `opencodeChat.tracesPath` (predefinido `C:\Users\example\agent-traces` — ajusta-o à pasta do teu checkout): `node src/server/main.ts --dir <pasta do workspace> --port <porta>`, compilando a UI (`npm run build`) só se faltar o `public/app.js`, e espera até 30 s pela saúde (`GET /api/projects`). Ao fechar o VS Code, só para o servidor que a própria extensão arrancou — o que já corria (ex.: `scripts/start.ps1` do agent-traces) fica de pé.
 - Na lista da **pílula de subagentes** da barra do compositor, cada subagente com sessão filha conhecida tem a acção secundária **Ver no trace**, que abre a mesma página com `session=<sessão filha>`; clicar na linha continua a focar o bloco da tool `task` na conversa.
 
+### Hooks do ciclo de vida
+
+Podes correr comandos teus em pontos do ciclo de vida do chat, definidos em **`.opencode/chat-hooks.json`** na pasta do projeto (só valem em workspace confiado). O comando `/hooks` mostra o estado, cada hook com a última corrida e abre a configuração (cria o ficheiro a partir de um modelo comentado, sem nenhum hook ativo, quando ele não existe).
+
+Formato (JSON com comentários `//` e `/* */`):
+
+```jsonc
+{
+  "PreToolUse": [{ "matcher": "bash|edit", "command": "node .opencode/pre-tool.js" }],
+  "PostToolUse": [{ "matcher": "bash", "command": "node .opencode/post-tool.js" }],
+  "UserPromptSubmit": [{ "command": "node .opencode/prompt.js" }],
+  "Stop": [{ "command": "node .opencode/stop.js" }],
+  "SessionStart": [{ "command": "node .opencode/session-start.js" }]
+}
+```
+
+- Cada hook corre na raiz do workspace (no Windows, através do `cmd.exe`), com um JSON no stdin e **30 s** de tempo limite (a árvore de processos é terminada). O payload traz `hook_event_name`, `session_id` e `cwd`, e por evento: `tool_name` e `tool_input` (`PreToolUse`/`PostToolUse`, mais `tool_response` no `PostToolUse`), `prompt` (`UserPromptSubmit`) e `stop_hook_active` (`Stop`). Texto de tool ou de prompt nunca vai na linha de comando — só no stdin.
+- **`PreToolUse`**: corre quando o servidor pede uma permissão para uma tool que casa com o `matcher` (expressão regular do nome inteiro, sem caixa; vazio ou `*` casa com tudo; um `matcher` que nomeie `edit`, `write`, `patch`, `multiedit` ou `apply_patch` também casa com pedidos de tipo `edit`). Saída `0` com stdout `{"decision":"allow"}` ou `{"decision":"deny","reason":"…"}` responde automaticamente à permissão (uma vez, nunca “sempre”); qualquer outra saída — código diferente, stdout inválido, timeout — mostra o cartão normal. Com vários hooks, um `deny` ganha; senão, uma falha ou resposta inválida volta a perguntar.
+- **`PostToolUse`**: corre quando uma tool ao vivo termina com sucesso (uma vez por chamada). Código de saída diferente de zero mostra um aviso no chat com a última linha do stderr.
+- **`UserPromptSubmit`**: corre antes de a mensagem ser entregue. Código **2** bloqueia o envio (nada é enviado nem anulado; a última linha do stderr aparece no chat e o texto volta ao compositor). Código `0`: o stdout (aparado) entra como contexto da mensagem, antes do teu texto e sem aparecer na bolha como se o tivesses escrito. Outros códigos ou timeout: a mensagem segue sem contexto, com aviso.
+- **`SessionStart`**: corre uma vez por sessão **nova** (sem mensagens ainda; uma sessão retomada com histórico não o corre), com a primeira mensagem digitada. O stdout junta-se ao contexto dessa mensagem (e fica para a seguinte se esta for bloqueada ou falhar a entrega). Código **2** é só um aviso — nunca bloqueia a mensagem.
+- **`Stop`**: corre no fim de cada volta (no primeiro `idle` real). Código **2** reenvia o stderr ao agente como um novo prompt, até **3** vezes seguidas (cada mensagem tua repõe o contador). Não corre quando a volta foi parada ou terminou em erro, e a fila de mensagens vai primeiro.
+
+**Aprovação.** Um hook só corre quando o conteúdo exato de `.opencode/chat-hooks.json` foi aprovado por ti (o hash SHA-256 fica guardado no estado do workspace): o agente pode escrever este ficheiro (por exemplo em “Aceitar edições”) e um projeto clonado pode trazer um. Se o conteúdo mudar (ou ficar inválido) depois de aprovado, os hooks param e aparece uma notificação “A configuração de hooks mudou…” — e, mesmo em **Aceitar edições**, os pedidos de permissão passam a mostrar o cartão normal em vez de serem auto-aprovados, para o agente não poder desligar um hook `deny` editando o ficheiro; **Rever hooks** (e o item “Rever e permitir hooks” do `/hooks`) abre uma confirmação modal com todos os eventos e comandos — só **“Permitir estes hooks”** aprova, e aprova o conteúdo que foi mostrado. A aprovação cobre o ficheiro de configuração, não os scripts que os comandos chamam: lê-os antes de aprovar.
+
+**Limites.** Tools que não precisam de permissão (leitura, `task`, etc.) não têm `PreToolUse` e não podem ser bloqueadas. As tools dos subagentes não correm `PostToolUse` (o `PreToolUse` corre para as permissões deles, na conversa que os lançou). Um ficheiro inválido (JSON avariado, evento desconhecido, entrada sem `command`, `matcher` inválido) desliga **todos** os hooks até ser corrigido — os erros aparecem no `/hooks`. Qualquer dúvida (erro, timeout, JSON inválido, workspace não confiado, configuração por aprovar) cai sempre no comportamento normal: o cartão de permissão ou o envio sem hooks.
+
 ### Limitação conhecida: root único
 
 - O servidor OpenCode arranca com a **primeira pasta** do workspace como projeto e os caminhos relativos resolvem-se contra essa pasta. Num workspace multi-root, os ficheiros dos outros roots podem resolver mal ou não ser encontrados; usa uma pasta única por projeto.
@@ -175,6 +202,7 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor.
 - `OpenCode: Abrir chat num separador` (`opencodeChat.openInEditor`) abre uma conversa nova num separador do editor; o mesmo botão está no título do editor. Na sidebar, o botão homónimo move a conversa atual para um separador (a sidebar começa uma sessão nova). **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
 - `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`, `OpenCode: Abrir chat num separador`, `OpenCode: Ver agentes`.
+- `/hooks` no chat: painel dos hooks do ciclo de vida (aprovação, última corrida de cada um, erros) com **Abrir configuração** e **Rever e permitir hooks** (ver “Hooks do ciclo de vida”).
 
 ## Definições
 

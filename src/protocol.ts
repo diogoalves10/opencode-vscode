@@ -469,6 +469,10 @@ export interface PermissionRequest {
   always?: string[]
   /** Título do subagente quando o pedido vem de uma sessão filha (a resposta vai para essa sessão). */
   subagent?: string
+  /** Comando completo do pedido (T62): valor integral de `metadata.command`, sem truncar — o `detail` é truncado e não serve para decidir. */
+  command?: string
+  /** Caminho completo do pedido (T62): valor integral de `metadata.filepath`, sem truncar. */
+  filepath?: string
 }
 
 /** Uma opção de uma pergunta do agente (tool `question` do OpenCode 1.19.6). */
@@ -1070,4 +1074,10 @@ export type ToWebview =
     * plano (ou depois de "Rejeitar"), `null` esconde-a.
     */
    | { type: "planReview"; review: UiPlanReview | null }
+   /**
+    * Linha compacta genérica no chat (T62): aviso informativo ou de erro,
+    * renderizada com `textContent`. Reutilizada por tarefas futuras (T65);
+    * a extensão também a regista no canal de saída.
+    */
+   | { type: "noticeRow"; level: "info" | "warning"; text: string }
    | { type: "error"; message: string }
