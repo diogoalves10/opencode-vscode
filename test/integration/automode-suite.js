@@ -15,7 +15,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const call = (name, arg) => vscode.commands.executeCommand(`opencodeChat._test.${name}`, arg);
 const post = (msg) => call("webviewMessage", msg);
 const send = (text) => post({ type: "send", text, modelID: MODEL, agent: "build" });
-const notices = async () => JSON.stringify(await call("notices"));
+// The notices of the conversation stay across sessions: each step looks only at its own.
+let seen = 0;
+const notices = async () => JSON.stringify((await call("notices")).slice(seen));
 
 function shot(name) {
   const args = ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", path.join(__dirname, "window.ps1"), "-Action", "screenshot", "-Out", path.join(SHOTS, name)];
@@ -38,6 +40,7 @@ const count = (s, role, text) => s.history.filter((m) => m.role === role && m.te
 
 const failures = [];
 async function step(name, fn) {
+  seen = (await call("notices")).length;
   try {
     await fn();
     console.log(`[integration] PASS ${name}`);
@@ -75,7 +78,8 @@ async function run() {
     await post({ type: "setMode", mode: m });
     await until(`modo ${m}`, (s) => s.mode === m, 5000);
   };
-  const noJudgeLeft = (s) => assert.deepEqual(s.sessions.filter((x) => x.title.includes("[auto]")), []);
+  // `state` lists the raw server sessions; the judge has 30 s at most and is deleted after that.
+  const noJudgeLeft = () => until("apagar a sessão do classificador", (x) => !x.sessions.some((y) => y.title.includes("[auto]")), 40_000);
 
   await step("allow do classificador aprova uma vez e avisa", async () => {
     await mode("auto");
@@ -143,7 +147,7 @@ async function run() {
     await until("veredicto", async () => /Permitido automaticamente|pergunta/.test(await notices()), 90_000);
     await sleep(3000);
     console.log(`[integration] veredicto real: ${await notices()}`);
-    noJudgeLeft(await call("state"));
+    await noJudgeLeft();
     shot("t65-real.png");
   });
 
@@ -155,7 +159,7 @@ async function run() {
     await until("parar", settled);
     await sleep(8000);
     assert.ok(!(await notices()).includes("Permitido automaticamente"), await notices());
-    noJudgeLeft(await call("state"));
+    await noJudgeLeft();
   });
 
   await step("Sempre neste projeto: cancelar não muda nada, confirmar escreve", async () => {
@@ -182,9 +186,11 @@ async function run() {
   });
 
   await step("/permissions abre o editor", async () => {
-    await send("/permissions");
-    await sleep(1500);
+    await post({ type: "slash", name: "permissions", args: "", modelID: MODEL, agent: "build" });
+    await sleep(2500);
+    const s = await call("state");
     shot("t65-rules.png");
+    assert.equal(s.history.length, 0, "o comando não pode ir para o modelo");
     await vscode.commands.executeCommand("workbench.action.closeQuickOpen");
   });
 
