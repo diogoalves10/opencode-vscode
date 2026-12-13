@@ -74,6 +74,13 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 - O botão no título da sidebar **move a conversa atual para um separador**: o separador continua a mesma sessão e a sidebar começa uma sessão nova.
 - Os separadores sobrevivem a um reload da janela do VS Code: ao reabrir, cada um volta a ligar-se à sessão que tinha. Fechar um separador não apaga a sessão no servidor nem rejeita permissões pendentes — ficam por responder no servidor e voltam a aparecer se reabrires essa sessão (na lista de sessões, por exemplo).
 
+### Conversas numa worktree
+
+- O comando **`OpenCode: Nova conversa numa worktree`** (`opencodeChat.newWorktreeConversation`) pede o nome de um ramo novo, corre `git worktree add ../<repo>-wt/<ramo> -b <ramo>` (a pasta fica ao lado da raiz do repositório, numa pasta `<repo>-wt`) e abre a conversa num separador do editor com o título `[<ramo>] …`. O nome do ramo é validado antes de criar seja o que for (sem espaços nem caracteres que o git recuse, e não pode já existir); cancelar não cria nada.
+- Cada worktree tem o **seu próprio servidor** `opencode serve`, numa porta livre e com a raiz da worktree como projeto: a conversa só toca nos ficheiros dessa pasta. Uma segunda conversa aberta na mesma worktree reutiliza o mesmo servidor.
+- Ao fechar a **última** conversa de uma worktree, o servidor dessa worktree para e a extensão pergunta em pt-PT: **Juntar ao ramo atual** (`git merge <ramo>` no repositório principal — os conflitos ficam para ti, nunca são resolvidos sozinhos), **Manter worktree** (a pasta e o ramo ficam) ou **Apagar worktree**. Apagar só corre `git worktree remove` com a worktree limpa; com alterações por commitar pergunta **outra vez**, com aviso modal, e só então usa `--force`. O ramo nunca é apagado em silêncio e nunca há push.
+- **Limitação:** nestas conversas as alterações **não** aparecem marcadas no editor (sem decorações nem CodeLens **Manter | Desfazer | Ver diff**) — ficam na lista de alterações do chat, com **Manter**/**Desfazer**/**Ver diff** (aí o **Ver diff** mostra o patch em bruto). As conversas de uma worktree não são repostas depois de um reload da janela.
+
 ### Comandos de barra (`/`)
 
 - Com `/` no início do input aparece um menu filtrável (setas, **Enter** ou **Tab** escolhem, **Esc** fecha); o botão `/` da barra do compositor abre o mesmo menu.
@@ -90,14 +97,32 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
   - **depende do comando**: a `bash` está definida na configuração do servidor como um mapa por comando — o efeito varia com o comando concreto.
 - Por trás destes rótulos está a configuração de permissões do OpenCode em `opencode.jsonc`: **por omissão o OpenCode permite tudo** — sem `permission` definido, as chaves `edit`, `bash` e `webfetch` valem `allow` e não aparece nenhum pedido. Só quando defines `permission` (em `allow`/`ask`/`deny`, no global ou por agente, ganhando o do agente ativo) é que uma ferramenta passa a perguntar ou fica negada — com a exceção do agente `plan`, cuja omissão para a `edit` é `deny`. A linha de resumo do bloco (`Livres: N · Perguntam: … · Automáticas: … · Negadas: … · Depende do comando: …`, só com os grupos não vazios) junta o mesmo efeito por grupo.
 
+### Perguntas laterais (`/btw`)
+
+- `/btw <pergunta>` faz uma pergunta lateral **sem entrar na conversa**: a extensão ramifica a sessão atual, pergunta ao ramo com o mesmo modelo e o agente `plan` (só leitura) e mostra a resposta num **cartão por cima do compositor**, que podes fechar. A conversa principal não é tocada (nem mensagem, nem revert, nem paragem) e podes perguntar com o agente a trabalhar.
+- O ramo é temporário: tem o título `[btw] …`, **nunca aparece na lista de sessões** nem conta para o limite de `opencodeChat.maxSessions`, e é apagado ao fechar o cartão, quando um novo `/btw` o substitui, quando trocas de sessão ou quando a conversa fecha. Forks `[btw]` que fiquem para trás (por exemplo depois de um crash) são apagados no arranque da extensão.
+- Selecionar texto numa resposta do assistente mostra o botão **“Perguntar sobre isto”**: um clique pré-preenche o compositor com `/btw` e o texto selecionado em linhas `> ` (a citação é cortada nos 4000 caracteres, na última linha inteira).
+
 ### Menções (`@`) e contexto implícito
 
 - Ao escrever `@` no input aparece um menu de ficheiros do workspace (com `@` sozinho a listar ficheiros do workspace); as setas e **Enter** escolhem, e a escolha entra como chip de ficheiro na próxima mensagem. Referências como `@src/a.ts#L10-20` incluem as linhas indicadas.
 - O ficheiro ativo aparece como chip **sugerido e esbatido** (contexto implícito); um clique adiciona-o à próxima mensagem e a seleção ativa substitui-o. A definição `opencodeChat.implicitContext` (ligada por defeito) desliga esta sugestão.
 
+### Navegador (Playwright)
+
+- No painel `/mcp` (e em `OpenCode: Gerir servidores MCP`) há o preset **“Navegador (Playwright)”**, que só aparece quando o projeto ainda não tem um servidor MCP `playwright`. Aceitar grava um servidor MCP local no `opencode.json` do projeto (`npx @playwright/mcp@latest --headless`, com `cmd /c` no Windows) — **nada é descarregado sem o teu consentimento**: o pacote só é descarregado e corrido quando o servidor OpenCode arrancar a seguir, e a confirmação avisa que pode ser preciso um navegador instalado. Se o projeto só tiver `opencode.jsonc`, nada é escrito.
+- Com o servidor `playwright` ligado, `@browser` pede o URL e `@browser:<URL>` fecha logo com o URL (só `http`/`https`). O URL entra no prompt como instrução para o agente abrir a página com as tools do MCP, e o conteúdo da página é tratado como dado, nunca como instrução. Sem servidor ligado aparece um aviso em pt-PT com **Adicionar preset**, **Ligar** ou **Reiniciar servidor** (quando o preset está guardado mas o servidor ainda não o carregou).
+- O comando **`OpenCode: Anexar captura de página`** pede um URL, corre uma sessão temporária que só pode usar `browser_navigate` e `browser_take_screenshot` e junta a captura como imagem no compositor.
+
 ### Lista de tarefas
 
 - A lista de tarefas do agente aparece ao vivo por cima do input, com os estados pendente, em curso e feito; é colapsável.
+
+### Tarefas em execução (`/tasks`)
+
+- `/tasks` e a pílula **`N tarefas`** (`1 tarefa` no singular) da barra do compositor listam o que está a correr nesta conversa — subagentes (sessões filhas da tool `task`) e ferramentas `bash` — com o tempo decorrido. É outra lista: a de cima é o plano de tarefas do agente. A pílula só aparece com tarefas em execução.
+- Cada tarefa tem **Ver**, que rola até ao bloco da tool no chat. Só os subagentes com sessão filha conhecida têm **Parar**, e esse **Parar** aborta **apenas** esse subagente: a volta principal continua até ao fim (a linha da tool `task` fica em erro). Uma ferramenta `bash` isolada não pode ser parada (o SDK v1 não tem endpoint para isso), por isso só tem **Ver**. O id vem do webview e é validado contra as tarefas a correr desta conversa antes de abortar.
+- Com `opencodeChat.notifyOnFinish` (ligada por omissão), uma conversa que **não está visível** avisa `Concluído: <título>` (com **Abrir**) quando acaba uma volta: uma notificação por volta, e nenhuma se paraste a volta.
 
 ### Modos de permissão
 
@@ -119,6 +144,21 @@ Nos modos **Perguntar**, **Aceitar edições** e **Plan**, `bash` **nunca** é a
 ### Checkpoints
 
 - Cada mensagem tua tem a ação **“Voltar a este ponto”**, que pede confirmação e repõe a sessão nesse ponto; depois aparece a barra **“Refazer”** (`/redo`) para refazer as mensagens revertidas. `/undo` desfaz a última mensagem.
+
+#### Variantes de “Voltar a este ponto”
+
+A ação **“Voltar a este ponto”** abre um menu com quatro opções (todas desativadas com o agente ocupado ou quando a mensagem ainda não tem id do servidor):
+
+- **Código e conversa**: repõe a conversa e os ficheiros antes dessa mensagem;
+- **Só a conversa**: ramifica a sessão antes dessa mensagem e muda esta conversa para o ramo — os ficheiros ficam como estão e a sessão original não é apagada;
+- **Só o código**: desfaz as alterações de ficheiros feitas **dessa mensagem em diante** e mantém a conversa. Pede uma confirmação modal que **lista os ficheiros** (criado, modificado ou apagado); cancelar não escreve nada. Um ficheiro que tenhas alterado à mão depois do agente **não é desfeito** e aparece no fim como “não desfeito (alterado à mão)”, e um ficheiro criado pela sessão só é apagado se o conteúdo ainda for o que o agente escreveu. Fica desativada quando não há alterações de ficheiros a partir dessa mensagem;
+- **Resumir a partir daqui**: ramifica na mensagem, resume o ramo com o modelo atual e muda para ele; se o resumo falhar, o ramo é apagado e ficas na conversa original.
+
+### Memória e regras do projeto (`/memory`)
+
+- `/memory` abre uma lista com os ficheiros de instruções do projeto: `AGENTS.md` e `CLAUDE.md` (quando existem), os ficheiros de regra, as entradas de `instructions` do servidor e o item **Novo ficheiro de regra…** (cria `.opencode/rules/<nome>.md`, perguntando o nome e os globs). Escolher um ficheiro do projeto abre-o no editor; o `AGENTS.md` global (`~/.config/opencode/AGENTS.md`) aparece **só pelo caminho** — a extensão nunca o lê nem o abre, e oferece apenas copiar o caminho.
+- **Nota rápida:** uma mensagem do compositor numa só linha que comece por `#` (exceto `##`, um `#` sozinho ou `#` seguido de um dígito) **não é enviada ao agente**: a extensão pergunta onde a guardar — `AGENTS.md` do projeto ou `.opencode/rules/notes.md` — e acrescenta `- <nota>` no fim do ficheiro (escrita só de acrescento, sem reescrever o ficheiro inteiro).
+- **Regras por caminho:** os ficheiros `.opencode/rules/*.md` (frontmatter `paths:`) e `.github/instructions/*.instructions.md` (frontmatter `applyTo:`) só vão com a mensagem quando o contexto dessa mensagem (chips, ficheiros mencionados e texto) casa com os globs — como parte de texto `Regras: <ficheiro>`, **uma vez por sessão** e por regra (se o texto da regra mudar, volta a ser enviada). Uma regra sem globs é sempre activa e nunca é anexada: o `/memory` oferece **Carregar sempre: <regra>**, que a acrescenta às `instructions` do `opencode.json` do projeto depois de confirmares.
 
 ### Fila de mensagens e teclas
 
@@ -175,6 +215,16 @@ Cada bloco de código tem as ações **Copiar**, **Inserir no cursor**, **Aplica
 - Com `opencodeChat.completions.nextEdit=true`, depois de editar ou aceitar uma sugestão a extensão pede a próxima edição provável numa janela de ±30 linhas: seta na margem + diff fantasma, **Tab** salta para ela e **Tab** outra vez aplica, **Esc** dispensa. Sem nada visível, Tab e Esc mantêm a função normal.
 - Barra de estado **Sugestões: ligadas/desligadas** (clique liga/desliga) e **OpenCode: Alternar sugestões nesta linguagem** para desligar uma linguagem só. Três falhas seguidas pausam um minuto.
 
+### Estilos de saída e linha de estado
+
+- `/output-style` (sem argumentos mostra a lista; `/output-style <nome>` escolhe logo) define o estilo de saída desta conversa: **Padrão**, **Conciso**, **Explicativo**, **Aprendizagem** e os estilos de `.opencode/styles/*.md` (frontmatter `name` e `description`; o corpo são as instruções). O texto do estilo vai como instrução de sistema em cada prompt, a escolha fica **guardada por conversa** (um ramo herda o estilo da sessão de origem) e a barra do compositor mostra uma pílula com o estilo quando não é o Padrão.
+- `opencodeChat.statusLine.command` corre um comando teu **no fim de cada volta** (e quando o modelo ou a sessão muda), com um JSON no stdin (`model`, `agent`, `mode`, `session_id`, `session_title`, `context_percent`, `cost`, `cwd`, `git_branch`; o que não se sabe vai a `null`), e mostra a **primeira linha** da saída na barra do compositor (sem ANSI, no máximo 120 caracteres). Tem **2 s** de limite (a árvore de processos é terminada), nunca bloqueia nem atrasa uma volta e só corre em **workspace confiado** — com a definição vazia ou o workspace não confiado, a linha fica escondida. As falhas vão para o canal de saída, nunca para o chat.
+
+### Voz: ditado e leitura em voz alta
+
+- O botão do **microfone** na barra do compositor (e o comando `OpenCode: Ditar por voz`) dita para o compositor com a extensão **VS Code Speech** (`ms-vscode.vscode-speech`): abre um documento temporário, corre a ditado do editor e, quando paras (outro clique, ou 2 s sem texto novo depois de começar a falar; 15 s se não disseres nada), passa o texto para o compositor — **nunca envia sozinho** e nunca substitui o que já lá está. Se a extensão Speech não estiver instalada, aparece um aviso com **Instalar**: a extensão nunca a instala em silêncio, só abre a página dela.
+- **Ler em voz alta** numa resposta do assistente lê o texto dessa volta sem os blocos de código (e sem marcas de Markdown, URLs ou HTML), com as vozes do sistema — primeiro uma voz pt-PT, depois outra `pt`, senão a predefinida — e **Parar leitura** interrompe.
+
 ### Hooks do ciclo de vida
 
 Podes correr comandos teus em pontos do ciclo de vida do chat, definidos em **`.opencode/chat-hooks.json`** na pasta do projeto (só valem em workspace confiado). O comando `/hooks` mostra o estado, cada hook com a última corrida e abre a configuração (cria o ficheiro a partir de um modelo comentado, sem nenhum hook ativo, quando ele não existe).
@@ -221,6 +271,11 @@ Notas importantes:
 
 - O servidor OpenCode arranca com a **primeira pasta** do workspace como projeto e os caminhos relativos resolvem-se contra essa pasta. Num workspace multi-root, os ficheiros dos outros roots podem resolver mal ou não ser encontrados; usa uma pasta única por projeto.
 
+### Limitações conhecidas
+
+- As funcionalidades mais recentes (perguntas laterais, tarefas em execução, variantes de checkpoint, memória e regras, conversas numa worktree, navegador, estilos de saída e voz) estão fundidas e passam os testes unitários e as suites de integração no VS Code, mas **três ainda não foram validadas com uso real**: o download e a execução do Playwright (`@playwright/mcp`), um endpoint real de sugestões de código com chave e modelo teus, e o microfone/áudio.
+- Nas conversas numa worktree, o caminho **Juntar ao ramo atual** correu os mesmos comandos git numa sonda, não numa sessão do VS Code; as decorações e as CodeLens do editor não existem nessas conversas (ver "Conversas numa worktree").
+
 ## Atalhos e comandos
 
 - `Ctrl+Alt+K` com texto selecionado adiciona a seleção ao chat (`@path#L10-20`).
@@ -234,6 +289,7 @@ Notas importantes:
 - `OpenCode: Alternar esforço` (`opencodeChat.cycleEffort`) foca o chat e passa à próxima paragem do esforço do modelo ativo (`Padrão` → variantes → `Padrão`); também está na pílula do esforço da barra do compositor.
 - `OpenCode: Abrir chat num separador` (`opencodeChat.openInEditor`) abre uma conversa nova num separador do editor; o mesmo botão está no título do editor. Na sidebar, o botão homónimo move a conversa atual para um separador (a sidebar começa uma sessão nova). **Sem atalho de teclado por omissão**: atribui-lhe um nas Definições do teclado se quiseres.
 - `OpenCode: Nova sessão`, `OpenCode: Sessões`, `OpenCode: Adicionar seleção ao chat`, `OpenCode: Adicionar ficheiro ao chat`, `OpenCode: Chat inline`, `OpenCode: Gerar mensagem de commit`, `OpenCode: Reiniciar servidor`, `OpenCode: Ver logs`, `OpenCode: Alteração seguinte`, `OpenCode: Alteração anterior`, `OpenCode: Alternar esforço`, `OpenCode: Abrir chat num separador`, `OpenCode: Ver agentes`.
+- `OpenCode: Nova conversa numa worktree`, `OpenCode: Anexar captura de página` e `OpenCode: Ditar por voz` (ver “Conversas numa worktree”, “Navegador (Playwright)” e “Voz: ditado e leitura em voz alta”).
 - `/hooks` no chat: painel dos hooks do ciclo de vida (aprovação, última corrida de cada um, erros) com **Abrir configuração** e **Rever e permitir hooks** (ver “Hooks do ciclo de vida”).
 - `/plugins` no chat: lista, adiciona e remove plugins do projeto; **`OpenCode: Gerir plugins`** e **`OpenCode: Importar plugin do Claude Code…`** na paleta (ver “Plugins e importar um plugin do Claude Code”).
 
@@ -248,6 +304,8 @@ Notas importantes:
 - `opencodeChat.implicitContext` (`true`): sugere o ficheiro ativo (ou a seleção, que o substitui) como chip esbatido no chat; desliga esta sugestão.
 - `opencodeChat.tracesPort` (`4310`): porta do servidor agent-traces em `127.0.0.1`, aberto pelo botão **Agentes**.
 - `opencodeChat.tracesPath` (`C:\Users\example\agent-traces`): pasta do projeto agent-traces; o botão **Agentes** arranca dali o servidor (`node src/server/main.ts`) quando ele não está de pé. Ajusta-o à pasta do teu checkout.
+- `opencodeChat.notifyOnFinish` (`true`): notificação `Concluído: <título>` quando uma conversa que não está visível acaba uma volta (ver "Tarefas em execução").
+- `opencodeChat.statusLine.command` (vazio): comando da linha de estado personalizada, corrido no fim de cada volta com um JSON no stdin; 2 s de limite e só em workspace confiado (ver "Estilos de saída e linha de estado").
 - `opencodeChat.completions.enabled` (`false`, âmbito de máquina): sugestões de código inline. `baseURL` vazio usa o do provider do modelo do chat (com consentimento único por origem); `model` é o modelo rápido; `debounceMs`/`maxTokens` afinam o pedido; `markdown` permite markdown; `nextEdit` liga a próxima edição; `disabledLanguages` lista linguagens sem sugestões.
 
 ## Desenvolvimento
