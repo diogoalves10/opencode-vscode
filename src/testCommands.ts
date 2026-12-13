@@ -15,6 +15,14 @@ import { sendInlineFromEditor } from "./extension"
 import type { FromWebview } from "./protocol"
 import { setTestDictationOverrides } from "./testHooks"
 import { classifierQueueLength, queueClassifierAnswer, setClassifierOverride } from "./autoMode"
+import {
+  addPluginEntry,
+  importPluginFromFolder,
+  removePluginRow,
+  type PluginsHost,
+} from "./plugins"
+import { pluginListRows } from "./core/pluginList"
+import { parseProjectConfigOrEmpty } from "./core/mcp"
 
 /** The partial PermissionRequest shape `testInjectPermission` accepts. */
 type PermissionRequestLike = Parameters<
@@ -231,6 +239,120 @@ export function registerTestCommands(
     vscode.commands.registerCommand("opencodeChat._test.addDiffComment", (args?: unknown) => {
       const input = (args ?? {}) as { file?: unknown; line?: unknown; text?: unknown }
       return provider.controller.testAddDiffComment(input)
+    }),
+    // T72: no-dialog plugin import of the sidebar conversation — folder and
+    // choices come from the suite; the run/secret/conflict modals still go
+    // through `showModal` (`_test.modalAnswers` queues them). The summary is
+    // returned as data: written files, MCP written/skipped, hooks written.
+    vscode.commands.registerCommand("opencodeChat._test.importCcPlugin", async (args?: unknown) => {
+      const input = (args ?? {}) as {
+        folder?: unknown
+        choices?: unknown
+        catalog?: unknown
+      }
+      const folder = typeof input.folder === "string" ? input.folder : ""
+      if (!folder.trim()) {
+        throw new Error('opencodeChat._test.importCcPlugin quer {folder, choices}: pasta do plugin e escolhas.')
+      }
+      const rawChoices = input.choices
+      if (!rawChoices || typeof rawChoices !== "object") {
+        throw new Error('opencodeChat._test.importCcPlugin quer {folder, choices} com agents/commands/skills/mcpServers/hooks.')
+      }
+      const rec = rawChoices as Record<string, unknown>
+      const list = (v: unknown): string[] =>
+        Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []
+      const decisionsOf = (v: unknown): Record<string, "skip" | "replace"> | undefined => {
+        if (!v || typeof v !== "object" || Array.isArray(v)) return undefined
+        const out: Record<string, "skip" | "replace"> = {}
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          if (val === "replace" || val === "skip") out[k] = val
+        }
+        return out
+      }
+      const choices = {
+        agents: list(rec.agents),
+        commands: list(rec.commands),
+        skills: list(rec.skills),
+        mcpServers: list(rec.mcpServers),
+        hooks: list(rec.hooks),
+        decisions: decisionsOf(rec.decisions),
+        mcpDecisions: decisionsOf(rec.mcpDecisions),
+      }
+      const catalog = Array.isArray(input.catalog)
+        ? input.catalog.filter((x): x is string => typeof x === "string")
+        : undefined
+      const folderUri = vscode.workspace.workspaceFolders?.[0]?.uri
+      if (!folderUri) throw new Error("Sem pasta de projeto aberta para importar o plugin.")
+      // The test host records instead of throwing (fault 10): the result
+      // object carries the notice texts and the errors the host received.
+      const errors: string[] = []
+      const notices: Array<{ level: string; text: string }> = []
+      const host: PluginsHost = {
+        postError: (m) => {
+          errors.push(m)
+        },
+        log: (m) => undefined,
+        restartServer: async () => undefined,
+        postNotice: (level, text) => {
+          notices.push({ level, text })
+        },
+        baseFolderUri: () => folderUri,
+        modelCatalog: () => catalog,
+      }
+      const result = await importPluginFromFolder(host, folderUri, folder, choices)
+      return { result, errors, notices }
+    }),
+    // T72: `/plugins` list actions without input box or QuickPick (fault
+    // 10), through the same functions as the panel; the modals still come
+    // from `_test.modalAnswers`. `{list:true}` returns the rows of the
+    // first workspace folder's project config.
+    vscode.commands.registerCommand("opencodeChat._test.plugins", async (args?: unknown) => {
+      const input = (args ?? {}) as { add?: unknown; remove?: unknown; list?: unknown }
+      const folderUri = vscode.workspace.workspaceFolders?.[0]?.uri
+      if (!folderUri) throw new Error("Sem pasta de projeto aberta para gerir plugins.")
+      const errors: string[] = []
+      const host: PluginsHost = {
+        postError: (m) => {
+          errors.push(m)
+        },
+        log: (m) => undefined,
+        restartServer: async () => undefined,
+        postNotice: () => undefined,
+        baseFolderUri: () => folderUri,
+        modelCatalog: () => undefined,
+      }
+      if (input.list === true) {
+        let rows: ReturnType<typeof pluginListRows> = []
+        try {
+          const raw = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folderUri, "opencode.json"))
+          const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw)
+          rows = pluginListRows(parseProjectConfigOrEmpty(text) ?? {})
+        } catch {
+          rows = pluginListRows({})
+        }
+        return { rows, errors }
+      }
+      if (typeof input.add === "string" && input.add !== "") {
+        const changed = await addPluginEntry(host, folderUri, input.add, true)
+        return { changed, errors }
+      }
+      if (typeof input.remove === "number" && Number.isInteger(input.remove)) {
+        let rows: ReturnType<typeof pluginListRows> = []
+        try {
+          const raw = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folderUri, "opencode.json"))
+          const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw)
+          rows = pluginListRows(parseProjectConfigOrEmpty(text) ?? {})
+        } catch {
+          rows = []
+        }
+        const row = rows[input.remove]
+        if (!row) {
+          return { changed: false, errors: [...errors, `Sem plugin no índice ${input.remove}.`] }
+        }
+        const changed = await removePluginRow(host, folderUri, row, true)
+        return { changed, errors }
+      }
+      throw new Error('opencodeChat._test.plugins quer {add: entry}, {remove: index} ou {list: true}.')
     }),
   )
 }

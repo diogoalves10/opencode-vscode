@@ -24,6 +24,7 @@ import { isInsideFolders } from "./core/paths"
 import { realPathResolver } from "./fsPaths"
 import { OpencodeBridge } from "./opencodeClient"
 import { OpencodeServer } from "./server"
+import { PLUGIN_READONLY_SCHEME, pluginReadonlyProvider } from "./plugins"
 import { registerTestCommands } from "./testCommands"
 import { registerCompletions, type CompletionsFeature } from "./completions"
 import { queueModalAnswers } from "./testHooks"
@@ -128,6 +129,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.registerTextDocumentContentProvider("opencode-before", runtime),
     vscode.workspace.registerTextDocumentContentProvider("opencode-patch", runtime),
     vscode.workspace.registerTextDocumentContentProvider("opencode-apply", runtime),
+    // T72: documentos só de leitura da importação de plugins (lista de
+    // comandos e resumo) — nunca untitled editáveis.
+    vscode.workspace.registerTextDocumentContentProvider(PLUGIN_READONLY_SCHEME, pluginReadonlyProvider),
     vscode.commands.registerCommand("opencodeChat.newSession", () => provider.newSession()),
     vscode.commands.registerCommand("opencodeChat.showSessions", () => provider.showSessions()),
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),
@@ -164,6 +168,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.showAgents", () => provider.showAgents()),
     vscode.commands.registerCommand("opencodeChat.buildGraph", () => provider.buildGraph()),
     vscode.commands.registerCommand("opencodeChat.manageMcp", () => provider.manageMcp()),
+    vscode.commands.registerCommand("opencodeChat.showPlugins", () => provider.showPlugins()),
+    vscode.commands.registerCommand("opencodeChat.importCcPlugin", () => provider.importCcPlugin()),
     vscode.commands.registerCommand("opencodeChat.attachPageScreenshot", () => provider.attachPageScreenshot()),
     // T71: dictation toggle for the visible conversation (the mic
     // button in the composer sends `toggleDictation` to the same path).

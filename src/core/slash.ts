@@ -40,6 +40,7 @@ export type SlashKind =
   | "tasks"
   | "output-style"
   | "permissions"
+  | "plugins"
   | "command"
   | "unknown"
 
@@ -79,6 +80,7 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   tasks: "tasks",
   "output-style": "output-style",
   permissions: "permissions",
+  plugins: "plugins",
 }
 
 /** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
@@ -111,6 +113,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   { name: "tasks", description: "Tarefas em execução", source: "builtin" },
   { name: "output-style", description: "Escolher o estilo de saída", source: "builtin" },
   { name: "permissions", description: "Regras de permissão do projeto", source: "builtin" },
+  { name: "plugins", description: "Gerir plugins do projeto", source: "builtin" },
 ]
 
 const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"

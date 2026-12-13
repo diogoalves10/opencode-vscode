@@ -117,6 +117,16 @@
         "icon": "$(plug)"
       },
       {
+        "command": "opencodeChat.showPlugins",
+        "title": "OpenCode: Gerir plugins",
+        "icon": "$(extensions)"
+      },
+      {
+        "command": "opencodeChat.importCcPlugin",
+        "title": "OpenCode: Importar plugin do Claude Code…",
+        "icon": "$(folder-opened)"
+      },
+      {
         "command": "opencodeChat.attachPageScreenshot",
         "title": "OpenCode: Anexar captura de página",
         "icon": "$(device-camera)"

@@ -268,6 +268,7 @@ import {
   type MemoryHost,
 } from "./memory"
 import { GraphBuilder, readGraphSnapshot } from "./graphBuild"
+import { showPluginsPanel, importClaudeCodePlugin, type PluginsHost } from "./plugins"
 import { TracesServer } from "./traces"
 import { showModal } from "./testHooks"
 // T59: side questions (/btw) — pure helpers + the fork owner.
@@ -2766,6 +2767,28 @@ export class ConversationController implements vscode.Disposable {
   /** Comando `opencodeChat.manageMcp` / slash `/mcp` / clique na pílula (T53). */
   async manageMcp(): Promise<void> {
     await this.showMcpPanel()
+  }
+
+  /** Host for the plugins handling (T72): dialogs, notice rows and restart. */
+  private pluginsHost(): PluginsHost {
+    return {
+      postError: (m) => this.post({ type: "error", message: m }),
+      log: (m) => this.output.appendLine(m),
+      restartServer: () => this.runtime.restart(),
+      postNotice: (level, text) => this.postNotice(level, text),
+      baseFolderUri: () => this.baseFolder()?.uri,
+      modelCatalog: () => this.modelOptions().map((m) => m.modelID),
+    }
+  }
+
+  /** Painel `/plugins` (T72): lista, adiciona e remove pelo `opencode.json`. */
+  async showPlugins(): Promise<void> {
+    await showPluginsPanel(this.pluginsHost())
+  }
+
+  /** Comando da paleta "Importar plugin do Claude Code…" (T72). */
+  async importCcPlugin(): Promise<void> {
+    await importClaudeCodePlugin(this.pluginsHost())
   }
 
   /**
@@ -8331,6 +8354,9 @@ export class ConversationController implements vscode.Disposable {
       case "hooks":
         // `/hooks` (T62): local — painel de hooks e aprovação do conteúdo.
         return this.showHooksPanel()
+      case "plugins":
+        // `/plugins` (T72): local — painel de plugins do projeto.
+        return this.showPlugins()
       case "memory":
         // `/memory` (T66): local — QuickPick de memória/regras do projeto.
         return this.showMemory()

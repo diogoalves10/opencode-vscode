@@ -33,6 +33,7 @@
     { name: "tasks", description: "Tarefas em execução", source: "builtin" },
     { name: "output-style", description: "Escolher o estilo de saída", source: "builtin" },
     { name: "permissions", description: "Regras de permissão do projeto", source: "builtin" },
+    { name: "plugins", description: "Gerir plugins do projeto", source: "builtin" },
   ]
 
   const S = {

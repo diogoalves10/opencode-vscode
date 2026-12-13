@@ -126,6 +126,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.controller.manageMcp()
   }
 
+  /** Painel `/plugins` (T72): lista, adiciona e remove plugins do projeto. */
+  showPlugins(): Promise<void> {
+    return this.controller.showPlugins()
+  }
+
+  /** Comando "Importar plugin do Claude Code…" (T72). */
+  importCcPlugin(): Promise<void> {
+    return this.controller.importCcPlugin()
+  }
+
   /** Comando "Anexar captura de página" (T68): captura como chip de imagem da sidebar. */
   attachPageScreenshot(): Promise<void> {
     return this.controller.attachPageScreenshotCommand()
