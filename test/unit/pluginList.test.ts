@@ -6,7 +6,7 @@ import { pluginEntriesOf, withPluginEntryAdded, withPluginEntryRemoved } from ".
 test("pluginListRows: strings shown as-is, tuples marked, other shapes named", () => {
   const config = { plugin: ["opencode-plugin-x", ["@scope/pkg", { a: 1 }], 42, null] }
   const rows = pluginListRows(config)
-  assert.deepEqual(rows.map((r) => r.label), ["opencode-plugin-x", "[name, options]", "(entrada não reconhecida)", "(entrada não reconhecida)"])
+  assert.deepEqual(rows.map((r) => r.label), ["opencode-plugin-x", "@scope/pkg", "(entrada não reconhecida)", "(entrada não reconhecida)"])
   assert.deepEqual(rows.map((r) => r.isString), [true, false, false, false])
   assert.deepEqual(rows.map((r) => r.isTuple), [false, true, false, false])
   assert.deepEqual(rows.map((r) => r.index), [0, 1, 2, 3])

@@ -27,12 +27,6 @@ function shot(name) {
   assert.equal(out, "OK", out);
 }
 
-function keys(k) {
-  const args = ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", path.join(__dirname, "window.ps1"), "-Action", "keys", "-Keys", k];
-  const out = execFileSync("powershell.exe", args, { encoding: "utf8", windowsHide: true }).trim();
-  assert.equal(out, "OK", out);
-}
-
 async function until(what, test, timeoutMs = 120_000) {
   const end = Date.now() + timeoutMs;
   let state;
@@ -105,33 +99,21 @@ async function run() {
   await sleep(1500);
   const ext = vscode.extensions.all.find((e) => e.packageJSON && e.packageJSON.name === "opencode-chat");
   await ext.activate();
-  // A native dialog is a window of its own: no screenshot of the main window would show it.
-  await vscode.workspace.getConfiguration("window").update("dialogStyle", "custom", vscode.ConfigurationTarget.Global);
   await call("ensureServer");
   await vscode.commands.executeCommand("opencodeChat.view.focus");
   await sleep(4000);
 
   await step("cancelar o aviso dos comandos não escreve nada", async () => {
     const before = fs.readFileSync(cfgFile, "utf8");
-    const open = importar(all);
-    await sleep(2500);
-    // Two real modals: secrets first, then the commands.
-    shot("t72-secrets.png");
-    keys("{ESC}");
-    const r = await open;
-    assert.equal(r.result.kind, "stopped", JSON.stringify(r));
+    // VS Code refuses real dialogs in a test run: the refusal proves which dialog was asked for.
+    await assert.rejects(importar(all), /refused to show dialog[^]*segredo têm valores em texto simples/);
+    await assert.rejects(importar({ ...all, mcpServers: ["bom"] }), /refused to show dialog[^]*Estes comandos vão correr nesta máquina/);
+    await call("modalAnswers", ["Cancelar"]);
+    assert.equal((await importar(all)).result.kind, "stopped");
     await call("modalAnswers", ["Guardar mesmo assim", "Cancelar"]);
     assert.equal((await importar(all)).result.kind, "stopped");
     assert.equal(fs.readFileSync(cfgFile, "utf8"), before);
     assert.ok(!fs.existsSync(path.join(oc, "agent")) && !fs.existsSync(hooksFile), "nada devia ser escrito");
-  });
-
-  await step("o aviso mostra os comandos", async () => {
-    const open = importar({ ...all, mcpServers: ["bom"] });
-    await sleep(2500);
-    shot("t72-runs.png");
-    keys("{ESC}");
-    assert.equal((await open).result.kind, "stopped");
   });
 
   await step("importa tudo e recusa o servidor que lê ficheiros", async () => {
@@ -230,21 +212,28 @@ async function run() {
     assert.equal((await plugins({ add: "opencode-teste" })).changed, true);
     assert.deepEqual(readCfg().plugin, [["com-opcoes", { a: 1 }], "opencode-teste"]);
     await call("modalAnswers", ["Adicionar plugin"]);
+    // Compact text on purpose: a write would change the format of the file.
+    const compact = JSON.stringify(readCfg());
+    fs.writeFileSync(cfgFile, compact);
     const again = await plugins({ add: "opencode-teste" });
+    assert.equal(fs.readFileSync(cfgFile, "utf8"), compact);
     assert.ok(again.changed === false && again.errors.length === 1, JSON.stringify(again));
-    await post({ type: "slash", name: "plugins", args: "", modelID: MODEL, agent: "build" });
+    // Not awaited: the panel resolves only when its list closes.
+    const panel = post({ type: "slash", name: "plugins", args: "", modelID: MODEL, agent: "build" });
     await sleep(2500);
     shot("t72-plugins.png");
     assert.equal((await call("state")).history.length, 0, "o comando não pode ir para o modelo");
     await vscode.commands.executeCommand("workbench.action.closeQuickOpen");
+    await panel;
     await call("modalAnswers", ["Remover plugin"]);
     assert.equal((await plugins({ remove: 1 })).changed, true);
     assert.deepEqual(readCfg().plugin, [["com-opcoes", { a: 1 }]]);
-    fs.writeFileSync(cfgFile, JSON.stringify({ ...readCfg(), plugin: { a: 1 } }, null, 2));
+    fs.writeFileSync(cfgFile, JSON.stringify({ ...readCfg(), plugin: { a: 1 } }));
+    const kept = fs.readFileSync(cfgFile, "utf8");
     await call("modalAnswers", ["Adicionar plugin"]);
     const broken = await plugins({ add: "opencode-teste" });
     assert.ok(broken.changed === false && broken.errors.length === 1, JSON.stringify(broken));
-    assert.deepEqual(readCfg().plugin, { a: 1 });
+    assert.equal(fs.readFileSync(cfgFile, "utf8"), kept);
   });
 
   fs.writeFileSync(cfgFile, JSON.stringify(original, null, 2));

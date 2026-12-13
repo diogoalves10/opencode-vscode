@@ -144,7 +144,9 @@ export function withPluginEntryAdded(
     return { kind: "error", message: "A chave «plugin» do opencode.json não é uma lista: não substituo sem perguntar. Edita-a à mão ou apaga-a e tenta outra vez." }
   }
   const list = pluginEntriesOf(base)
-  if (!list.some((e) => e === entry)) list.push(entry)
+  // Already listed: the same object back, so the caller can skip the write.
+  if (list.some((e) => e === entry)) return { kind: "ok", config: config as Record<string, unknown> }
+  list.push(entry)
   base.plugin = list
   return { kind: "ok", config: base }
 }

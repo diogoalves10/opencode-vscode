@@ -28,7 +28,7 @@ export function pluginEntryLabel(entry: unknown): string {
   if (typeof entry === "string") {
     return entry.replace(/\r/g, "\\r").replace(/\n/g, "\\n").replace(/\t/g, "\\t")
   }
-  if (Array.isArray(entry)) return "[name, options]"
+  if (Array.isArray(entry) && typeof entry[0] === "string") return pluginEntryLabel(entry[0])
   return "(entrada não reconhecida)"
 }
 

@@ -89,7 +89,7 @@ test("plugin entries: adiciona sem duplicar, remove por índice, preserva tuplos
   const cfg = { plugin: ["a", ["b", { opt: 1 }]] }
   assert.deepEqual(pluginEntriesOf(cfg), ["a", ["b", { opt: 1 }]])
   assert.deepEqual(okPlugin(withPluginEntryAdded(cfg, "c")).plugin, ["a", ["b", { opt: 1 }], "c"])
-  assert.deepEqual(okPlugin(withPluginEntryAdded(cfg, "a")).plugin, ["a", ["b", { opt: 1 }]])
+  assert.equal(okPlugin(withPluginEntryAdded(cfg, "a")), cfg, "an entry already listed gives the same object: no write")
   assert.deepEqual(okPlugin(withPluginEntryRemoved(cfg, 0)).plugin, [["b", { opt: 1 }]])
   assert.equal(withPluginEntryRemoved(cfg, 99).kind, "error")
   assert.deepEqual(okPlugin(withPluginEntryAdded(null, "x")).plugin, ["x"])

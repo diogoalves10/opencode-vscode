@@ -190,7 +190,7 @@ export async function showPluginsPanel(host: PluginsHost): Promise<void> {
     ...rows.map((row) => ({
       label: row.label,
       description: row.isTuple
-        ? "Entrada [nome, opções]: mostrada tal como está; remover preserva as outras"
+        ? "Com opções próprias no opencode.json"
         : row.isString
           ? undefined
           : "Entrada não reconhecida: mostrada tal como está",
@@ -270,7 +270,7 @@ async function addPlugin(host: PluginsHost, folderUri: vscode.Uri): Promise<void
 /**
  * Adds one entry (shared by the panel item and `_test.plugins`): modal first
  * (unless skipped for tests), then the write. `writeError` is checked BEFORE
- * the result kind: an error inside `change` returns `current`, the result
+ * the result kind: an error inside `change` returns `undefined`, the result
  * would be "noop", and the user would see nothing (fault 2). A real noop
  * (already in the list) also gets a message. The restart notification is
  * fire-and-forget (fault 9): errors go to the log, nothing waits.
@@ -295,9 +295,9 @@ export async function addPluginEntry(
       const added = withPluginEntryAdded(current, entry)
       if (added.kind === "error") {
         writeError = added.message
-        return current
+        return undefined
       }
-      return added.config
+      return added.config === current ? undefined : added.config
     })
   } catch (err) {
     logError(host, err, "guardar o plugin no projeto")
@@ -373,7 +373,7 @@ export async function removePluginRow(
       const removed = withPluginEntryRemoved(current, row.index, expected)
       if (removed.kind === "error") {
         writeError = removed.message
-        return current
+        return undefined
       }
       return removed.config
     })
@@ -962,12 +962,12 @@ async function executeImport(
         const merged = plan.mergeMcpInto(current)
         if (merged.kind === "error") {
           mergeError = merged.message
-          return current
+          return undefined
         }
         mergeRan = true
         mergeWritten = merged.written
         mergeSkipped = merged.skipped
-        return merged.config
+        return merged.written.length > 0 ? merged.config : undefined
       })
       if (mergeError !== undefined) {
         mcpError = mergeError
