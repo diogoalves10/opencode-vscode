@@ -82,7 +82,7 @@ function asAgent(v: unknown): AgentName {
 }
 
 function asMode(v: unknown): PermissionMode {
-  return v === "acceptEdits" || v === "plan" ? v : "ask"
+  return v === "acceptEdits" || v === "auto" || v === "plan" ? v : "ask"
 }
 
 // ---------- descrição ----------
@@ -298,7 +298,7 @@ export function toolPermissionEffect(
   if (value === "pattern") return "pattern"
   if (value === "deny") return "deny"
   if (value === "allow") return "free"
-  return m === "acceptEdits" && key === "edit" ? "auto" : "ask"
+  return (m === "acceptEdits" && key === "edit") || m === "auto" ? "auto" : "ask"
 }
 
 /** Rótulo curto em português de Portugal de cada efeito, para a linha da tool. */

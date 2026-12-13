@@ -39,6 +39,7 @@ export type SlashKind =
   // T63: /tasks lists running subagents and bash tools (local only).
   | "tasks"
   | "output-style"
+  | "permissions"
   | "command"
   | "unknown"
 
@@ -77,6 +78,7 @@ const BUILTIN_KINDS: Record<string, SlashKind> = {
   // T63
   tasks: "tasks",
   "output-style": "output-style",
+  permissions: "permissions",
 }
 
 /** Comandos incorporados do menu, por esta ordem (o `/model` abre o seletor; `/plan`/`/build` mudam o agente). */
@@ -108,6 +110,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly SlashCommandOption[] = [
   // T63
   { name: "tasks", description: "Tarefas em execução", source: "builtin" },
   { name: "output-style", description: "Escolher o estilo de saída", source: "builtin" },
+  { name: "permissions", description: "Regras de permissão do projeto", source: "builtin" },
 ]
 
 const PROJECT_DESCRIPTION_FALLBACK = "Comando do projeto"

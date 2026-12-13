@@ -66,6 +66,16 @@ export interface QueuedSend {
    * `toQueuedMessage` não o projeta — a fila mostra a bolha como as outras.
    */
   shellCommand?: string
+  /**
+   * Extension-built prompt (T56 plan implement/feedback, T22/T23
+   * prepared prompts, compaction/test sends; review C1): the text was
+   * not typed by the user as-is, so it never enters the auto-mode
+   * classifier's recent-messages context. Stored on the entry itself
+   * so the provenance survives the queue (a queued synthetic prompt
+   * delivered later is still synthetic). Only on the extension side,
+   * like the model: `toQueuedMessage` never projects it.
+   */
+  synthetic?: boolean
 }
 
 /** Projeção de uma mensagem em fila para o webview: sem modelo, parts nem sessão. */

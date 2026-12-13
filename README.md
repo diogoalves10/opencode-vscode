@@ -77,7 +77,7 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 ### Comandos de barra (`/`)
 
 - Com `/` no início do input aparece um menu filtrável (setas, **Enter** ou **Tab** escolhem, **Esc** fecha); o botão `/` da barra do compositor abre o mesmo menu.
-- Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/effort` (escolher o esforço do modelo: sem argumentos mostra as opções, `/effort high` escolhe uma variante, `/effort default` volta ao `Padrão`), `/plan` e `/build` (mudar de agente), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/skills` (listar as skills carregadas pelo servidor — do projeto, globais como `~/.claude/skills` e incorporadas —, com descrição e ficheiro de cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
+- Comandos incorporados: `/new` (nova sessão), `/sessions`, `/compact` (resumir a sessão), `/model` (escolher o modelo), `/effort` (escolher o esforço do modelo: sem argumentos mostra as opções, `/effort high` escolhe uma variante, `/effort default` volta ao `Padrão`), `/plan` e `/build` (mudar de agente), `/permissions` (regras de permissão do projeto), `/tools` (listar as ferramentas do modelo activo, com o efeito do modo de permissão em cada uma), `/skills` (listar as skills carregadas pelo servidor — do projeto, globais como `~/.claude/skills` e incorporadas —, com descrição e ficheiro de cada uma), `/undo` (desfazer a última mensagem), `/redo`, e `/init` (criar ou atualizar o `AGENTS.md`). Os comandos do projeto vindos do servidor (`GET /command`) aparecem também no menu.
 
 #### `/tools`: ferramentas do modelo ativo
 
@@ -101,13 +101,20 @@ O toggle Build/Plan saiu do cabeçalho (o modo Plan substitui-o): entrar no modo
 
 ### Modos de permissão
 
-Um seletor de modo (pílula na barra do compositor ou `Shift+Tab` no input, que cicla `Perguntar → Aceitar edições → Plan`):
+Um seletor de modo (pílula na barra do compositor ou `Shift+Tab` no input, que cicla `Perguntar → Aceitar edições → Automático → Plan`):
 
 - **Perguntar** (o modo habitual): cada pedido de edição ou de `bash` aparece no chat para aprovar uma vez, sempre ou rejeitar — quando a configuração de permissões do servidor está em `ask`; por omissão o OpenCode permite tudo (sem `permission` em `opencode.jsonc` não chega a haver pedido, ver `/tools`);
 - **Aceitar edições**: responde automaticamente `always` às permissões `edit` desta sessão, **sem perguntar** — aviso: as edições do agente são aplicadas sem a tua aprovação prévia nesse modo; usa-o só quando quiseres mesmo esse comportamento;
+- **Automático**: cada pedido é julgado por um classificador **antes** de aparecer no chat — aviso: aprova sozinho pedidos que respondem `"allow"` (uma vez, nunca “sempre”), sem a tua aprovação prévia. Primeiro corre uma lista de negação (apagar recursivo forçado, `git push`, transferências executadas por interpretadores, elevação de privilégios, escrita fora do workspace, ficheiros de configuração/segredos, subagentes de outra pasta): qualquer correspondência, dúvida ou resposta inválida mostra o cartão normal. O resto vai a uma sessão temporária com o agente `plan` e **sem ferramentas**, que responde só `allow`/`ask` em JSON; um `allow` responde `once` e aparece como linha “Permitido automaticamente: …” no chat. O modelo é `opencodeChat.autoMode.model` (vazio = o modelo da conversa). Entrar neste modo nunca aprova pedidos que já estão no ecrã;
 - **Plan**: usa o agente `plan` (só planeia); sair deste modo volta ao agente `build`.
 
-Em qualquer modo, `bash` **nunca** é aprovado automaticamente: os comandos continuam a pedir aprovação. O modo não persiste entre reinícios do VS Code.
+Nos modos **Perguntar**, **Aceitar edições** e **Plan**, `bash` **nunca** é aprovado automaticamente (em **Aceitar edições** só as `edit` são auto-aprovadas). O modo não persiste entre reinícios do VS Code.
+
+#### Regras de permissão do projeto
+
+- O cartão de permissão tem dois botões “sempre”: **Sempre nesta sessão** (aprova pedidos iguais só nesta sessão do servidor) e **Sempre neste projeto** (escreve uma regra `allow` no `opencode.json` do projeto, depois de confirmares as linhas exatas; cancelar não responde nada e o cartão fica ativo).
+- O comando **`/permissions`** abre o editor das regras do projeto (ferramenta, padrão, ação `allow`/`ask`/`deny`): adicionar, editar (a posição mantém-se; a última regra que casa ganha) e apagar, sempre a preservar as outras chaves do ficheiro e a oferecer reiniciar o servidor. Um `allow` amplo (`bash`/`*` com padrão `*`) e uma regra que tira o efeito a um `deny` existente pedem confirmação modal explícita.
+- O editor só escreve no `opencode.json`: se o projeto tiver só `opencode.jsonc`, explica isso e não muda nada.
 
 ### Checkpoints
 

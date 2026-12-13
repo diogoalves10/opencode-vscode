@@ -98,11 +98,11 @@ export function validatePermissionReply(input: {
 // ---------- Modos de permissão (T14) ----------
 
 /** Modos pela ordem do ciclo do `Shift+Tab` (a mesma do seletor no cabeçalho). */
-export const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "acceptEdits", "plan"]
+export const PERMISSION_MODES: readonly PermissionMode[] = ["ask", "acceptEdits", "auto", "plan"]
 
-/** Verdadeiro só para os três modos conhecidos do contrato. */
+/** Verdadeiro só para os modos conhecidos do contrato. */
 export function isPermissionMode(value: unknown): value is PermissionMode {
-  return value === "ask" || value === "acceptEdits" || value === "plan"
+  return value === "ask" || value === "acceptEdits" || value === "auto" || value === "plan"
 }
 
 /** Rótulo em português de Portugal de cada modo, como no seletor. */
@@ -110,6 +110,8 @@ export function permissionModeLabel(mode: PermissionMode): string {
   switch (mode) {
     case "acceptEdits":
       return "Aceitar edições"
+    case "auto":
+      return "Automático"
     case "plan":
       return "Plan"
     default:
@@ -118,13 +120,14 @@ export function permissionModeLabel(mode: PermissionMode): string {
 }
 
 /**
- * Próximo modo do ciclo `ask -> acceptEdits -> plan -> ask` (o `Shift+Tab` do
- * input). Um valor desconhecido conta como sem modo e cai no primeiro (`ask`):
- * é o modo de hoje, o mais seguro.
+ * Próximo modo do ciclo `ask -> acceptEdits -> auto -> plan -> ask` (o
+ * `Shift+Tab` do input). Um valor desconhecido conta como sem modo e cai no
+ * primeiro (`ask`): é o modo de hoje, o mais seguro.
  */
 export function nextPermissionMode(mode: unknown): PermissionMode {
   if (mode === "ask") return "acceptEdits"
-  if (mode === "acceptEdits") return "plan"
+  if (mode === "acceptEdits") return "auto"
+  if (mode === "auto") return "plan"
   return "ask"
 }
 

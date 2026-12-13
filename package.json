@@ -368,6 +368,11 @@
           "default": "~\\.graphify\\venv\\Scripts\\graphify.exe",
           "description": "Caminho do executável do graphify (venv própria). Vazio (\"\") = procurar \"graphify\" no PATH. O servidor MCP usado é o graphify-mcp.exe ao lado deste executável."
         },
+        "opencodeChat.autoMode.model": {
+          "type": "string",
+          "default": "",
+          "description": "Modelo (provider/modelo) do classificador do modo Automático (T65): uma sessão temporária com o agente plan, sem ferramentas, julga cada pedido de permissão. Vazio (omissão) = o modelo da conversa."
+        },
         "opencodeChat.statusLine.command": {
           "type": "string",
           "default": "",

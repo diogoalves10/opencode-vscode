@@ -245,9 +245,12 @@ export interface ContextUsage {
  * - `ask`: perguntas como hoje (nada é aprovado automaticamente);
  * - `acceptEdits`: as permissões `edit` são aprovadas automaticamente com
  *   `always` (nesta sessão); as outras — `bash` incluído — continuam a perguntar;
+ * - `auto` (T65): cada pedido é julgado por um classificador em sessão
+ *   temporária (deny list primeiro, depois a resposta do modelo); um
+ *   `allow` responde `once` e um `ask` mostra o cartão normal;
  * - `plan`: agente `plan` (só planeia); permissões continuam a perguntar.
  */
-export type PermissionMode = "ask" | "acceptEdits" | "plan"
+export type PermissionMode = "ask" | "acceptEdits" | "auto" | "plan"
 
 /**
  * Efeito do modo/agente actual sobre uma tool (T39, `/tools`), calculado na
@@ -668,6 +671,16 @@ export type FromWebview =
    */
   | { type: "addUrlChip"; url: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
+  /**
+   * "Sempre neste projeto" do cartão de permissão (T65): o webview manda só
+   * o pedido e o âmbito; a extensão tira o tipo e os padrões do pedido que
+   * ela própria tem pendente, mostra as regras exactas numa confirmação
+   * modal e, só depois de confirmar, as escreve no `opencode.json` do
+   * projeto e responde `always` à sessão em curso. Cancelar ou falhar a
+   * escrita não responde nada — o cartão volta a ficar activo
+   * (`permissionFailed`), sem erro no caso de cancelamento.
+   */
+  | { type: "permissionAlwaysProject"; permissionID: string; sessionID: string }
   /**
    * Resposta a uma pergunta do agente: `answers` tem uma lista de rótulos
    * por pergunta, pela ordem do pedido (texto escrito entra como rótulo).

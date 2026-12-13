@@ -32,6 +32,7 @@
     // T63
     { name: "tasks", description: "Tarefas em execução", source: "builtin" },
     { name: "output-style", description: "Escolher o estilo de saída", source: "builtin" },
+    { name: "permissions", description: "Regras de permissão do projeto", source: "builtin" },
   ]
 
   const S = {
@@ -343,6 +344,7 @@
   const PERMISSION_MODES = [
     { id: "ask", label: "Perguntar" },
     { id: "acceptEdits", label: "Aceitar edições" },
+    { id: "auto", label: "Automático" },
     { id: "plan", label: "Plan" },
   ]
   function isPermissionMode(mode) {
@@ -350,12 +352,13 @@
   }
   function nextPermissionMode(mode) {
     if (mode === "ask") return "acceptEdits"
-    if (mode === "acceptEdits") return "plan"
+    if (mode === "acceptEdits") return "auto"
+    if (mode === "auto") return "plan"
     return "ask"
   }
   // Ícone da pílula do modo no compositor (T35): um glifo por modo, com o
   // nome ao lado — as cores vêm todas das variáveis do tema.
-  const PERMISSION_MODE_ICONS = { ask: "?", acceptEdits: "✓", plan: "◐" }
+  const PERMISSION_MODE_ICONS = { ask: "?", acceptEdits: "✓", auto: "⚡", plan: "◐" }
   function permissionModeLabel(mode) {
     const found = PERMISSION_MODES.find((m) => m.id === mode)
     return found ? found.label : "Perguntar"
@@ -5060,16 +5063,22 @@
       card.append(h("div", "perm-type", "Tipo: " + r.type))
       if (r.detail) card.append(h("pre", null, r.detail))
       const row = h("div", "perm-actions")
-      for (const [resp, label, cls] of [
+      const choices = [
         ["once", "Permitir uma vez", "primary"],
-        ["always", "Permitir sempre", "secondary"],
+        ["always", "Sempre nesta sessão", "secondary"],
+        ["project", "Sempre neste projeto", "secondary"],
         ["reject", "Rejeitar", "danger"],
-      ]) {
+      ]
+      for (const [resp, label, cls] of choices) {
         const b = h("button", "btn " + cls, label)
         b.type = "button"
         b.addEventListener("click", () => {
           for (const x of row.querySelectorAll("button")) x.disabled = true
-          post({ type: "permissionReply", permissionID: r.id, sessionID: r.sessionID, response: resp })
+          if (resp === "project") {
+            post({ type: "permissionAlwaysProject", permissionID: r.id, sessionID: r.sessionID })
+          } else {
+            post({ type: "permissionReply", permissionID: r.id, sessionID: r.sessionID, response: resp })
+          }
         })
         row.append(b)
       }

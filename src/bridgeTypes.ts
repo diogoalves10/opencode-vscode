@@ -71,6 +71,12 @@ export interface PromptArgs {
    */
   variant?: string
   /**
+   * Tool enable/disable map (T65): the SDK v1 prompt body declares
+   * `tools?: { [key: string]: boolean }`; `{ "*": false }` turns tools off
+   * for the auto-mode classifier session. Absent = server default.
+   */
+  tools?: Record<string, boolean>
+  /**
    * Instruções de estilo de saída (T70): texto do estilo activo da sessão,
    * enviado como campo `system` do corpo (`SessionPromptData.body.system`
    * do SDK v1, verificado). Só presente quando o estilo não é o "Padrão" —
@@ -205,6 +211,14 @@ export interface IOpencodeBridge extends vscode.Disposable {
   switchSession(sessionID: string): Promise<SessionSummary>
   /** Pai e título de uma sessão (`session.get`): para subir de um subagente até à conversa. */
   sessionParent(sessionID: string): Promise<{ parentID?: string; title: string }>
+  /**
+   * `directory` of a session (`session.get` of SDK v1, `Session.directory`;
+   * T65): the auto-mode deny list asks whenever a subagent request belongs
+   * to a different directory than this conversation's root. Optional on the
+   * interface so old test fakes keep compiling; the real client implements
+   * it always.
+   */
+  sessionDirectory?(sessionID: string): Promise<string | undefined>
   /** Comandos do projeto (`GET /command` do SDK v1), já convertidos para o menu. */
   listCommands(): Promise<SlashCommandOption[]>
   /**

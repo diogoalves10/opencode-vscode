@@ -11,6 +11,12 @@ import type { ChatViewProvider } from "./chatView"
 import type { ChatPanelManager } from "./chatPanels"
 import type { ChatRuntime } from "./conversation"
 import type { FromWebview } from "./protocol"
+import { classifierQueueLength, queueClassifierAnswer, setClassifierOverride } from "./autoMode"
+
+/** The partial PermissionRequest shape `testInjectPermission` accepts. */
+type PermissionRequestLike = Parameters<
+  ChatViewProvider["controller"]["testInjectPermission"]
+>[0]
 
 export function registerTestCommands(
   provider: ChatViewProvider,
@@ -90,6 +96,32 @@ export function registerTestCommands(
     // T62: últimas linhas de aviso (`noticeRow`) da conversa da sidebar.
     vscode.commands.registerCommand("opencodeChat._test.notices", () => {
       return provider.controller.testNotices()
+    }),
+    // T65: inject a permission request into the sidebar conversation
+    // (as if the server had sent it) without a real turn running.
+    vscode.commands.registerCommand("opencodeChat._test.injectPermission", (args?: unknown) => {
+      const input = (args ?? {}) as { request?: unknown }
+      const request = input.request
+      if (!request || typeof request !== "object") {
+        throw new Error("opencodeChat._test.injectPermission quer {request} com um PermissionRequest.")
+      }
+      return provider.controller.testInjectPermission(request as PermissionRequestLike)
+    }),
+    // T65: replace the classifier answer with a queued JSON text (or clear it).
+    vscode.commands.registerCommand("opencodeChat._test.classifierAnswer", (args?: unknown) => {
+      const input = (args ?? {}) as { text?: unknown }
+      const text = typeof input.text === "string" ? input.text : undefined
+      setClassifierOverride(text)
+      return { override: text ?? null }
+    }),
+    // T65: queue one classifier answer (consumed by the next classification).
+    vscode.commands.registerCommand("opencodeChat._test.queueClassifierAnswer", (args?: unknown) => {
+      const input = (args ?? {}) as { text?: unknown }
+      if (typeof input.text !== "string") {
+        throw new Error("opencodeChat._test.queueClassifierAnswer quer {text} com o JSON da resposta.")
+      }
+      queueClassifierAnswer(input.text)
+      return { queued: classifierQueueLength() }
     }),
   )
 }

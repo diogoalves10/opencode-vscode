@@ -225,6 +225,35 @@ import { showModal } from "./testHooks"
 // T59: side questions (/btw) — pure helpers + the fork owner.
 import { withoutSideQuestionSessions } from "./core/sideQuestions"
 import { SideQuestionOwner, cleanupSideQuestionSessions } from "./sideQuestions"
+import {
+  classifyPermission,
+  cleanupClassifierSessions,
+  consumeClassifierEvent,
+  withoutClassifierSessions,
+} from "./autoMode"
+import {
+  appendRecentUserText,
+  denyReason as autoDenyReason,
+  isTypedUserText,
+  makeInsideChecker,
+  pendingCardsToShow,
+  requestSubject,
+} from "./core/autoMode"
+import {
+  addPermissionRule,
+  applyPermissionRules,
+  deletePermissionRule,
+  editPermissionRule,
+  listPermissionRules,
+  permissionActionLabel,
+  validatePermissionRuleInput,
+  weakenedDenies,
+  type ExpectedPermissionRule,
+  type PermissionRuleRow,
+  type WeakenedDeny,
+} from "./core/permissionRules"
+import { parseProjectConfig } from "./core/mcp"
+import { PROJECT_CONFIG_JSONC_ONLY_MESSAGE } from "./core/projectConfig"
 import { listOutputStyles, readCustomStyleByID } from "./outputStyle"
 import {
   allOutputStyles,
@@ -953,6 +982,33 @@ export class ConversationController implements vscode.Disposable {
     })
   }
 
+  // ----- T65: modo automático + regras de permissão -----
+
+  /**
+   * Últimas mensagens digitadas pelo utilizador NESTA sessão (só texto
+   * digitado, para o classificador; revisão C1): limpa-se a cada troca
+   * de sessão (mensagens de outra sessão nunca são a intenção deste
+   * pedido) — a primeira mensagem digitada da sessão nova volta a
+   * enchê-lo. Textos sintéticos (hooks, comandos, resumos) nunca
+   * entram: a decisão é a pura `isTypedUserText` em `core/autoMode.ts`.
+   */
+  private recentUserTexts: string[] = []
+
+  /** Modelo do classificador (T65): `opencodeChat.autoMode.model` quando não vazio, senão o modelo da conversa. */
+  private autoModeModelLabel(): string {
+    const configured = vscode.workspace.getConfiguration("opencodeChat.autoMode").get<string>("model", "")
+    const clean = typeof configured === "string" ? configured.trim() : ""
+    if (clean !== "") return clean
+    return this.activeModelID ?? this.modelOptions()[0].modelID
+  }
+
+  /**
+   * Versão do classificador em curso por conversa (T65): bumpa a cada
+   * entrada/saída do modo `auto`, a cada Parar e a cada troca de sessão,
+   * para uma resposta tardia nunca aprovar um pedido já descartado.
+   */
+  private autoGeneration = 0
+
   /** Guarda o agente escolhido desta conversa e confirma-o ao webview. */
   private persistAgent(agent: AgentName): void {
     const current = this.context.workspaceState.get<Record<string, unknown>>(AGENT_BY_CONVERSATION_KEY)
@@ -1675,6 +1731,8 @@ export class ConversationController implements vscode.Disposable {
       text,
       modelID,
       agent,
+      // Prompt de teste interno (C1): nunca é intenção digitada.
+      synthetic: true,
       chips: [],
       parts: [{ type: "text", text }],
     }
@@ -1796,6 +1854,11 @@ export class ConversationController implements vscode.Disposable {
         modelID: preparedModelID,
         agent,
         ...(preparedVariant ? { variant: preparedVariant } : {}),
+        // Inline/código (C1): o texto é preparado pela extensão (a
+        // instrução digitada no Ctrl+I vai dentro de um template com o
+        // contexto do editor) — não é texto digitado tal qual, por isso
+        // nunca entra no contexto do classificador.
+        synthetic: true,
         chips: [item.chip],
         parts: [item.part, { type: "text", text }],
         // O rótulo da seleção traz `#L10-20`: para o casamento com o diff
@@ -1858,7 +1921,8 @@ export class ConversationController implements vscode.Disposable {
       const bridge = this.bridge
       if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
       // T59: forks de pergunta lateral não são sessões do utilizador.
-      const sessions = withoutSideQuestionSessions(await bridge.listSessions())
+      // T65: sessões de classificador também ficam fora da lista.
+      const sessions = withoutClassifierSessions(withoutSideQuestionSessions(await bridge.listSessions()))
       if (this.bridge !== bridge) return
       if (sessions.length === 0) {
         void vscode.window.showInformationMessage("Não há sessões para mostrar.")
@@ -2969,6 +3033,10 @@ export class ConversationController implements vscode.Disposable {
         this.stopCountInRow = 0
         this.hookActivity++
         this.hookStops++
+        // T65: Parar invalida classificações em curso (nunca aprova depois de parar).
+        this.autoGeneration++
+        // C2: o cartão volta já — ninguém espera pelo veredicto tardio.
+        this.showPendingPermissionCards()
         // T62: Parar também mata o hook de submissão/Stop desta conversa que
         // esteja a correr (o resultado dele fica obsoleto com a actividade).
         this.runtime.hookRunner.killForSession(this.sessionID)
@@ -3000,6 +3068,10 @@ export class ConversationController implements vscode.Disposable {
         return this.addUrlChip(msg.url)
       case "permissionReply":
         return this.permissionReply(msg.sessionID, msg.permissionID, msg.response)
+      case "permissionAlwaysProject":
+        // T65: "Sempre neste projeto" — the extension takes type/patterns
+        // from its own pending request, never from the webview.
+        return this.permissionAlwaysProject(msg.sessionID, msg.permissionID)
       case "questionReply":
         return this.questionReply(msg.questionID, msg.answers)
       case "questionReject":
@@ -3571,9 +3643,7 @@ export class ConversationController implements vscode.Disposable {
     // subagentes desta conversa: herança das permissões do pai.
     const request = this.pending.get(permissionID)
     if (response === "always" && request && this.sessionID) {
-      // O que o servidor guarda com "sempre" é `always`; sem ele, os padrões pedidos.
-      const granted = request.always?.length ? request.always : (request.patterns ?? [])
-      this.runtime.grants.grant(this.sessionID, request.type, granted)
+      this.grantAlways(this.sessionID, request)
     }
     // T62: a resposta manual começa agora — um hook PreToolUse a correr para
     // este pedido não pode responder também (o cartão foi postado outra vez).
@@ -3591,6 +3661,570 @@ export class ConversationController implements vscode.Disposable {
   /** Avisa o webview de que responder a uma permissão falhou: reactivar o cartão e mostrar o erro (T33). */
   private failPermissionReply(permissionID: string, message: string): void {
     this.post({ type: "permissionFailed", permissionID, message })
+  }
+
+  /**
+   * Shared "always" grant passed to subagents (D4): what the server
+   * stores with "always" is `always`; without it, the requested
+   * patterns. Both `permissionReply` (the card) and the "always in this
+   * project" path go through here so subagents inherit the same way.
+   */
+  private grantAlways(ownerSessionID: string, request: PermissionRequest): void {
+    const granted = request.always?.length ? request.always : (request.patterns ?? [])
+    this.runtime.grants.grant(ownerSessionID, request.type, granted)
+  }
+
+  /**
+   * "Sempre neste projeto" (T65): the webview sent only the ids. Type and
+   * patterns come from this controller's own pending request (`always`,
+   * else `patterns`); the exact rules are shown in a modal and only a
+   * confirmation writes them to the project `opencode.json` (via
+   * `updateProjectConfig`), after which the running session is answered
+   * `always`. Cancelling leaves the card active — `permissionFailed`
+   * re-enables the buttons without an error message. A failed write
+   * answers nothing and leaves the card active. For a subagent the
+   * rule is the same. (D points: every weakened deny is named — the
+   * pure `applyPermissionRules` collects them all — and the whole
+   * check runs again inside the write, refusing any that the modal did
+   * not name; the bridge/session/request identity is re-checked after
+   * the modal, before writing and before answering; rules already
+   * present and already last match are a success without a write.)
+   */
+  private async permissionAlwaysProject(sessionID: string, permissionID: string): Promise<void> {
+    const bridge = this.bridge
+    // D2: the OWNER is the conversation session, captured BEFORE the
+    // modal. For a subagent request `sessionID` is the child session, so
+    // comparing `this.sessionID !== sessionID` after the click would
+    // always fail: nothing written, nothing answered, buttons stuck
+    // disabled. Validate like `permissionReply` (fromSubagent), grant
+    // to the owner, and answer the CHILD session.
+    const owner = this.sessionID
+    const request = typeof permissionID === "string" ? this.pending.get(permissionID) : undefined
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    const fromSubagent =
+      typeof sessionID === "string" && this.runtime.ancestry.isDescendantOf(sessionID, owner)
+    const invalid = validatePermissionReply({
+      activeSessionID: owner,
+      hasBridge: bridge !== undefined,
+      sessionID,
+      permissionID,
+      fromSubagent,
+    })
+    if (invalid) {
+      this.failPermissionReply(permissionID, invalid)
+      return
+    }
+    if (!folder || !request || request.sessionID !== sessionID) {
+      this.failPermissionReply(
+        permissionID,
+        "Este pedido de permissão já não está pendente: não foi possível guardar a regra no projeto.",
+      )
+      return
+    }
+    const patterns = (request.always?.length ? request.always : (request.patterns ?? [])).filter(
+      (p) => typeof p === "string" && p.trim() !== "",
+    )
+    if (patterns.length === 0) {
+      this.failPermissionReply(permissionID, "Este pedido não tem padrões para guardar como regra do projeto.")
+      return
+    }
+    const tool = request.type
+    const rulesToAdd = patterns.map((pattern) => ({ tool, pattern, action: "allow" }))
+    // Read the fresh config first so the modal names the exact rules and
+    // every weakened deny — the write itself re-checks inside the
+    // change. Only "file not found" counts as an empty config; any
+    // other read error leaves the card active with an error. If only
+    // `opencode.jsonc` exists, refuse BEFORE the modal.
+    let fresh: Record<string, unknown> | undefined
+    try {
+      const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, "opencode.json"))
+      const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)
+      fresh = text.trim() === "" ? {} : parseProjectConfig(text)
+    } catch (err) {
+      if (!isFileNotFoundError(err)) {
+        this.failPermissionReply(
+          permissionID,
+          "Não foi possível ler o opencode.json do projeto: não foi possível guardar a regra.",
+        )
+        return
+      }
+      try {
+        await vscode.workspace.fs.stat(vscode.Uri.joinPath(folder.uri, "opencode.jsonc"))
+        this.failPermissionReply(permissionID, PROJECT_CONFIG_JSONC_ONLY_MESSAGE)
+        return
+      } catch {
+        fresh = {}
+      }
+    }
+    if (fresh === undefined) {
+      this.failPermissionReply(
+        permissionID,
+        "O opencode.json do projeto não é JSON válido: não foi possível guardar a regra.",
+      )
+      return
+    }
+    // Every weakened deny across ALL patterns, each named once (D1).
+    const preview = applyPermissionRules(fresh, rulesToAdd)
+    if (preview.kind === "error") {
+      this.failPermissionReply(permissionID, preview.message)
+      return
+    }
+    const conflicts = preview.denies
+    const ruleLines = patterns.map((p) => `"${tool}" → "${p}" = permitir (allow)`)
+    const detail = [
+      "Estas regras vão ser escritas no opencode.json do projeto:",
+      ...ruleLines.map((l) => `  ${l}`),
+      ...conflicts.map((c) =>
+        c.kind === "replaced"
+          ? `Atenção: isto SUBSTITUI a regra existente "${c.deny.tool}" → "${c.deny.pattern}" (negar) — a regra «negar» desaparece.`
+          : `Atenção: isto faz a regra existente "${c.deny.tool}" → "${c.deny.pattern}" (negar) perder o efeito, no todo ou em parte.`,
+      ),
+      "",
+      "Depois de guardar, esta sessão responde automaticamente «always» a pedidos iguais. Reinicia o servidor para as regras novas valerem para o agente.",
+    ].join("\n")
+    const choice = await showModal(
+      "Guardar permissões sempre neste projeto?",
+      { modal: true, detail },
+      "Guardar e permitir sempre",
+      "Cancelar",
+    )
+    if (choice !== "Guardar e permitir sempre") {
+      // Cancel: card stays active, no error shown (empty message).
+      this.failPermissionReply(permissionID, "")
+      return
+    }
+    // After the modal the bridge, OWNER session and pending request
+    // must be the same objects; if the request is gone, write nothing
+    // and answer nothing — but when this conversation still owns a
+    // pending request, re-enable its card (D2: `failPermissionReply`)
+    // instead of leaving the buttons disabled forever.
+    if (
+      this.bridge !== bridge ||
+      this.sessionID !== owner ||
+      this.pending.get(permissionID) !== request
+    ) {
+      if (this.pending.get(permissionID) !== undefined) {
+        this.failPermissionReply(permissionID, "")
+      }
+      return
+    }
+    // Write through the shared project-config updater; the conflict
+    // check runs again inside the change against the freshest config
+    // and refuses any weakened deny the modal did not name (D1). Rules
+    // that already exist and are already the last match write nothing
+    // and still answer "always" — success, not a refusal (D3).
+    let unnamedInside = false
+    let alreadyInside = false
+    const written = await updateProjectConfig(folder.uri, (config) => {
+      const applied = applyPermissionRules(config, rulesToAdd)
+      if (applied.kind === "error") return undefined
+      const unnamed = applied.denies.filter(
+        (d) =>
+          !conflicts.some(
+            (c) => c.deny.tool === d.deny.tool && c.deny.pattern === d.deny.pattern && c.deny.action === d.deny.action,
+          ),
+      )
+      if (unnamed.length > 0) {
+        unnamedInside = true
+        return undefined
+      }
+      if (applied.kind === "unchanged") {
+        alreadyInside = true
+        return undefined
+      }
+      return applied.config
+    })
+    // Re-check identity before answering (D2): if the request is gone
+    // (resolved elsewhere, session switched, bridge replaced), answer
+    // nothing — but re-enable a still-pending card in this conversation.
+    if (
+      this.bridge !== bridge ||
+      this.sessionID !== owner ||
+      this.pending.get(permissionID) !== request
+    ) {
+      if (this.pending.get(permissionID) !== undefined) {
+        this.failPermissionReply(permissionID, "")
+      }
+      return
+    }
+    // Only a real write — or rules already present as the last match —
+    // may proceed to answer `always`; everything else re-enables the
+    // card with nothing answered.
+    if (written.kind !== "written" && !alreadyInside) {
+      if (written.kind === "error") {
+        this.failPermissionReply(permissionID, written.message)
+      } else if (written.kind === "readError") {
+        this.failPermissionReply(
+          permissionID,
+          "Não foi possível ler o opencode.json do projeto: não foi possível guardar a regra.",
+        )
+      } else if (unnamedInside) {
+        this.failPermissionReply(
+          permissionID,
+          "Uma destas regras faz perder o efeito a uma regra «negar» existente que não foi nomeada: nada foi guardado.",
+        )
+      } else {
+        this.failPermissionReply(permissionID, "Não foi possível guardar a regra no projeto.")
+      }
+      return
+    }
+    if (written.kind === "written") {
+      this.output.appendLine(
+        `[chat] regra de projeto guardada: ${tool} -> ${patterns.join(", ")} (allow)`,
+      )
+    }
+    // Subagents inherit the grant exactly like the card's "always" (D4):
+    // the grant is keyed by the OWNER session, like `permissionReply`.
+    this.grantAlways(owner as string, request)
+    // Reply `always` for the running session (the CHILD, for a subagent
+    // request); if that fails the card is re-enabled by the webview
+    // handler and nothing else is answered.
+    this.manualReplied.add(permissionID)
+    try {
+      await bridge?.replyPermission(sessionID, permissionID, "always")
+    } catch (err) {
+      this.manualReplied.delete(permissionID)
+      this.failPermissionReply(
+        permissionID,
+        `Não foi possível responder ao pedido de permissão: ${errorMessage(err)}`,
+      )
+      return
+    }
+    if (written.kind === "written") {
+      void offerRestartAfterConfigWrite(
+        "Regras de permissão guardadas no opencode.json do projeto.",
+        () => this.runtime.restart(),
+      )
+    }
+  }
+
+  /**
+   * `/permissions` editor (T65): QuickPick over the project `opencode.json`
+   * `permission` key (style of `showMcpPanel`), via the shared
+   * `updateProjectConfig`. When only `opencode.jsonc` exists, explains
+   * that it is not supported and changes nothing. An `allow` for `bash`
+   * or `*` with pattern `*` needs a modal warning; an `allow` winning
+   * over an overlapping `deny` needs a modal naming the deny rule.
+   */
+  private async showPermissionsPanel(): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) {
+      this.post({ type: "error", message: "Abre uma pasta do projeto primeiro." })
+      return
+    }
+    let config: Record<string, unknown> | undefined
+    let jsoncOnly = false
+    try {
+      const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, "opencode.json"))
+      // Empty file counts as `{}` (the shared updater's rule); only a
+      // non-empty invalid JSON is an error here.
+      const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)
+      config = text.trim() === "" ? {} : parseProjectConfig(text)
+    } catch {
+      try {
+        await vscode.workspace.fs.stat(vscode.Uri.joinPath(folder.uri, "opencode.jsonc"))
+        jsoncOnly = true
+      } catch {
+        config = {}
+      }
+    }
+    if (jsoncOnly) {
+      this.post({
+        type: "error",
+        message:
+          "Existe um opencode.jsonc nesta pasta, mas não um opencode.json. O editor de permissões só escreve no opencode.json: cria esse ficheiro (vazio ou {}) ou converte o .jsonc primeiro.",
+      })
+      return
+    }
+    if (config === undefined) {
+      this.post({
+        type: "error",
+        message:
+          "O opencode.json do projeto não é JSON válido (comentários não são aceites aqui). Corrige-o e tenta outra vez.",
+      })
+      return
+    }
+    const rows = listPermissionRules(config)
+    type PermItem = vscode.QuickPickItem & { index?: number; add?: boolean }
+    const items: PermItem[] = rows.map((row, index) => ({
+      label: `${row.tool} → ${row.pattern}`,
+      description: permissionActionLabel(row.action),
+      detail: `regra ${index + 1} de ${rows.length} (Enter edita, botão apaga)`,
+      index,
+      buttons: [
+        {
+          iconPath: new vscode.ThemeIcon("trash"),
+          tooltip: "Apagar regra",
+        } as vscode.QuickInputButton,
+      ],
+    }))
+    items.push({
+      label: "$(add) Adicionar regra…",
+      description: "ferramenta, padrão e ação (allow/ask/deny)",
+      add: true,
+    })
+    const picker = vscode.window.createQuickPick<PermItem>()
+    picker.title = "Permissões do projeto (opencode.json)"
+    picker.placeholder = "Regras atuais · a última que casa ganha"
+    picker.items = items
+    picker.onDidAccept(() => {
+      const selected = picker.selectedItems[0]
+      picker.hide()
+      if (!selected) return
+      if (selected.add) void this.permissionRuleForm("add")
+      else if (selected.index !== undefined) {
+        const row = rows[selected.index]
+        void this.permissionRuleForm(
+          "edit",
+          selected.index,
+          row ? { tool: row.tool, pattern: row.pattern, action: String(row.action) } : undefined,
+        )
+      }
+    })
+    picker.onDidTriggerItemButton((ev) => {
+      const idx = ev.item.index
+      picker.hide()
+      if (idx === undefined) return
+      const row = rows[idx]
+      void this.deletePermissionRuleInteractive(
+        idx,
+        row ? { tool: row.tool, pattern: row.pattern, action: String(row.action) } : undefined,
+      )
+    })
+    picker.onDidHide(() => picker.dispose())
+    picker.show()
+  }
+
+  /** Add/edit form of `/permissions` (T65): tool, pattern, action; broad allows warn modally. */
+  private async permissionRuleForm(
+    mode: "add" | "edit",
+    index?: number,
+    expected?: ExpectedPermissionRule,
+  ): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) return
+    let current: PermissionRuleRow | undefined
+    if (mode === "edit" && index !== undefined) {
+      // The expected row (tool/pattern/action seen in the dialog) is the
+      // identity check: re-reading here only prefills, and the write
+      // re-checks expected-vs-fresh at the SAME index (review E point 6).
+      try {
+        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, "opencode.json"))
+        const cfg = parseProjectConfig(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes))
+        current = cfg ? listPermissionRules(cfg)[index] : undefined
+      } catch {
+        current = undefined
+      }
+      if (!current) {
+        this.post({
+          type: "error",
+          message: "Essa regra já não existe (o ficheiro pode ter mudado). Abre outra vez o editor de permissões.",
+        })
+        return
+      }
+    }
+    const tool = await vscode.window.showInputBox({
+      title: mode === "add" ? "Adicionar regra de permissão" : "Editar regra de permissão",
+      prompt: "Ferramenta (ex.: edit, bash, webfetch ou *)",
+      value: current?.tool ?? "",
+      validateInput: (v) => validatePermissionRuleInput(v, current?.pattern ?? "*", current?.action ?? "ask"),
+    })
+    if (tool === undefined) return
+    const pattern = await vscode.window.showInputBox({
+      title: mode === "add" ? "Adicionar regra de permissão" : "Editar regra de permissão",
+      prompt: "Padrão (ex.: *, src/**, git push *)",
+      value: current?.pattern ?? "*",
+      validateInput: (v) => validatePermissionRuleInput(tool.trim(), v, current?.action ?? "ask"),
+    })
+    if (pattern === undefined) return
+    const actionPick = await vscode.window.showQuickPick(
+      [
+        { label: "permitir (allow)", action: "allow" },
+        { label: "perguntar (ask)", action: "ask" },
+        { label: "negar (deny)", action: "deny" },
+      ].map((a) => ({ ...a, description: String(a.action) === current?.action ? "atual" : undefined })),
+      { title: "Ação da regra", placeHolder: "Escolhe a ação" },
+    )
+    if (!actionPick) return
+    const action = actionPick.action
+    const invalid = validatePermissionRuleInput(tool, pattern, action)
+    if (invalid) {
+      this.post({ type: "error", message: invalid })
+      return
+    }
+    // Broad allows and deny-overrides need an explicit modal.
+    const broadAllow =
+      action === "allow" &&
+      (tool.trim().toLowerCase() === "*" || tool.trim().toLowerCase() === "bash") &&
+      pattern.trim() === "*"
+    if (broadAllow) {
+      const warned = await showModal(
+        `Permitir tudo (${tool.trim()} → *) sem perguntar? Isto aprova automaticamente todos os pedidos "${tool.trim()}".`,
+        "Permitir tudo",
+        "Cancelar",
+      )
+      if (warned !== "Permitir tudo") return
+    }
+    // Saving an unchanged rule is a silent no-op (review E point 8).
+    if (
+      mode === "edit" &&
+      current !== undefined &&
+      tool.trim() === current.tool &&
+      pattern.trim() === current.pattern &&
+      action === current.action
+    ) {
+      return
+    }
+    let conflictDenies: WeakenedDeny[] = []
+    let editError: string | undefined
+    const attemptWrite = (config: Record<string, unknown>) => {
+      if (mode === "edit" && index !== undefined) {
+        const edited = editPermissionRule(config, index, tool, pattern, action, expected)
+        if (edited.kind === "error") editError = edited.message
+        if (edited.kind === "conflict") conflictDenies = [...edited.denies]
+        return edited.kind === "error" ? undefined : edited.config
+      }
+      const added = addPermissionRule(config, tool, pattern, action)
+      if (added.kind === "error") editError = added.message
+      if (added.kind === "conflict") conflictDenies = [...added.denies]
+      return added.kind === "error" ? undefined : added.config
+    }
+    // First try writes NOTHING when a deny would be overridden: the
+    // change records ALL of them and the modal names them all.
+    let conflictSeen = false
+    const result = await updateProjectConfig(folder.uri, (config) => {
+      const attempted = attemptWrite(config)
+      if (conflictDenies.length > 0) {
+        conflictSeen = true
+        return undefined
+      }
+      return attempted
+    })
+    if (conflictSeen) {
+      const names = conflictDenies
+        .map(
+          (d) =>
+            d.kind === "replaced"
+              ? `"${d.deny.tool}" → "${d.deny.pattern}" (negar) — será SUBSTITUÍDA e desaparece`
+              : `"${d.deny.tool}" → "${d.deny.pattern}" (negar) — perde o efeito, no todo ou em parte`,
+        )
+        .join("\n")
+      const actionLabel = action === "allow" ? "permitir" : action === "ask" ? "perguntar" : "negar"
+      const confirmed = await showModal(
+        `Esta regra "${actionLabel}" afeta estas regras existentes (negar):\n${names}\nGuardar na mesma?`,
+        "Guardar na mesma",
+        "Cancelar",
+      )
+      if (confirmed !== "Guardar na mesma") return
+      // The retry writes only when every weakened deny was named in
+      // the modal: a deny the modal did not name refuses the write.
+      let retryUnnamed = false
+      const retry = await updateProjectConfig(folder.uri, (config) => {
+        const attempt =
+          mode === "edit" && index !== undefined
+            ? editPermissionRule(config, index, tool, pattern, action, expected)
+            : addPermissionRule(config, tool, pattern, action)
+        if (attempt.kind === "error") {
+          editError = attempt.message
+          return undefined
+        }
+        if (attempt.kind === "conflict") {
+          const unnamed = attempt.denies.filter(
+            (d) =>
+              !conflictDenies.some(
+                (c) =>
+                  c.deny.tool === d.deny.tool &&
+                  c.deny.pattern === d.deny.pattern &&
+                  c.deny.action === d.deny.action,
+              ),
+          )
+          if (unnamed.length > 0) {
+            retryUnnamed = true
+            return undefined
+          }
+        }
+        return attempt.config
+      })
+      // Only a real write offers the restart: `noop` means the retry
+      // refused (index moved, uneditable shape, …) and nothing was saved.
+      if (retry.kind === "written") {
+        void offerRestartAfterConfigWrite(
+          "Regra de permissão guardada no opencode.json do projeto.",
+          () => this.runtime.restart(),
+        )
+      } else if (retry.kind === "error") {
+        this.post({ type: "error", message: retry.message })
+      } else if (retry.kind === "readError") {
+        this.post({ type: "error", message: "Não foi possível ler o opencode.json do projeto." })
+      } else if (retryUnnamed) {
+        this.post({
+          type: "error",
+          message:
+            "Uma regra existente (negar) perderia o efeito e não foi nomeada: nada foi guardado. Abre outra vez o editor de permissões.",
+        })
+      } else {
+        this.post({ type: "error", message: "A regra não foi guardada. Abre outra vez o editor de permissões." })
+      }
+      return
+    }
+    if (result.kind === "written") {
+      void offerRestartAfterConfigWrite(
+        "Regra de permissão guardada no opencode.json do projeto.",
+        () => this.runtime.restart(),
+      )
+    } else if (result.kind === "error") {
+      this.post({ type: "error", message: result.message })
+    } else if (result.kind === "readError") {
+      this.post({ type: "error", message: "Não foi possível ler o opencode.json do projeto." })
+    } else if (result.kind === "noop") {
+      this.post({
+        type: "error",
+        message: editError ?? "A regra não foi guardada. Abre outra vez o editor de permissões.",
+      })
+    }
+  }
+
+  /** Delete flow of `/permissions` (T65): modal confirmation naming the rule. */
+  private async deletePermissionRuleInteractive(
+    index: number,
+    expected?: ExpectedPermissionRule,
+  ): Promise<void> {
+    const folder = vscode.workspace.workspaceFolders?.[0]
+    if (!folder) return
+    let row: PermissionRuleRow | undefined
+    try {
+      const bytes = await vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder.uri, "opencode.json"))
+      const cfg = parseProjectConfig(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes))
+      row = cfg ? listPermissionRules(cfg)[index] : undefined
+    } catch {
+      row = undefined
+    }
+    if (!row) {
+      this.post({
+        type: "error",
+        message: "Essa regra já não existe (o ficheiro pode ter mudado). Abre outra vez o editor de permissões.",
+      })
+      return
+    }
+    const confirmed = await showModal(
+      `Apagar a regra "${row.tool}" → "${row.pattern}" (${permissionActionLabel(row.action)}) do opencode.json?`,
+      "Apagar regra",
+      "Cancelar",
+    )
+    if (confirmed !== "Apagar regra") return
+    const result = await updateProjectConfig(folder.uri, (config) => {
+      const deleted = deletePermissionRule(config, index, expected)
+      return deleted.kind === "ok" ? deleted.config : undefined
+    })
+    if (result.kind === "written") {
+      void offerRestartAfterConfigWrite(
+        "Regra de permissão apagada do opencode.json do projeto.",
+        () => this.runtime.restart(),
+      )
+    } else if (result.kind === "error") {
+      this.post({ type: "error", message: result.message })
+    }
+    void this.showPermissionsPanel()
   }
 
   /**
@@ -3724,6 +4358,53 @@ export class ConversationController implements vscode.Disposable {
   /** Mensagem como se viesse do webview (só testes de integração). */
   testWebviewMessage(msg: FromWebview): Promise<void> {
     return this.onMessage(msg)
+  }
+
+  /**
+   * Injects a permission request as if the server had just sent it (T65,
+   * integration builds only): the request goes through `pending` and the
+   * normal `offerPermission` path (hook > grant/autoReply > classifier >
+   * card), so suites can drive auto mode without a real turn. Missing
+   * ids are filled from the active session so a minimal `{type, …}`
+   * fixture works too.
+   */
+  testInjectPermission(request: {
+    id?: string
+    sessionID?: string
+    type?: string
+    title?: string
+    detail?: string
+    patterns?: string[]
+    always?: string[]
+    command?: string
+    filepath?: string
+  }): { id: string; sessionID: string } {
+    const full: PermissionRequest = {
+      id: typeof request.id === "string" && request.id !== "" ? request.id : `test-${randomUUID()}`,
+      sessionID:
+        typeof request.sessionID === "string" && request.sessionID !== ""
+          ? request.sessionID
+          : (this.sessionID ?? ""),
+      type: typeof request.type === "string" && request.type !== "" ? request.type : "edit",
+      title:
+        typeof request.title === "string" && request.title !== ""
+          ? request.title
+          : (request.type ?? "edit"),
+      ...(request.detail ? { detail: request.detail } : {}),
+      ...(request.patterns && request.patterns.length > 0 ? { patterns: request.patterns } : {}),
+      ...(request.always && request.always.length > 0 ? { always: request.always } : {}),
+      ...(request.command ? { command: request.command } : {}),
+      ...(request.filepath ? { filepath: request.filepath } : {}),
+    }
+    const isSubagent = full.sessionID !== this.sessionID
+    if (isSubagent) {
+      this.pending.add(full, true)
+      this.onSubagentPermission(full)
+    } else {
+      this.pending.add(full)
+      this.offerPermission(full)
+    }
+    return { id: full.id, sessionID: full.sessionID }
   }
 
   // ----- T62: hooks do ciclo de vida -----
@@ -5019,6 +5700,9 @@ export class ConversationController implements vscode.Disposable {
       modelID,
       agent,
       ...(variant ? { variant } : {}),
+      // Prompt montado pela extensão a partir do plano (C1): o texto
+      // traz conteúdo do servidor, nunca é intenção digitada tal qual.
+      synthetic: true,
       chips: [],
       parts: [{ type: "text", text }],
     }
@@ -5507,6 +6191,10 @@ export class ConversationController implements vscode.Disposable {
       this.postSessionTime()
       // A variante ao vivo era da sessão anterior (T41): cai com ela.
       this.liveTurnVariant = undefined
+      // C1: as mensagens digitadas eram da sessão anterior — nunca são
+      // a intenção de um pedido desta sessão. A primeira mensagem
+      // digitada da sessão nova volta a enchê-las (`deliverPrompt`).
+      this.recentUserTexts = []
       // A revisão do plano era da sessão anterior (T56): cai com ela.
       this.planReviewState = undefined
       this.liveTurnAgent = undefined
@@ -5523,6 +6211,8 @@ export class ConversationController implements vscode.Disposable {
       if (sid === undefined) this.sessionTitle = undefined
     }
     this.sessionID = sid
+    // T65: troca de sessão invalida classificações da sessão anterior.
+    this.autoGeneration++
     this.pending.setSession(sid)
     if (sid !== undefined && this.kind === "sidebar") {
       void this.context.workspaceState.update(ACTIVE_SESSION_KEY, sid)
@@ -5566,11 +6256,204 @@ export class ConversationController implements vscode.Disposable {
   }
 
   /**
+   * Deny-list check of auto mode (T65, pure core + host resolution): a hit
+   * goes straight to the card and the classifier is never called. The
+   * inside check resolves against `validationFolders()` with the
+   * real-path resolver; a subagent request whose session belongs to
+   * another directory asks (checked via `session.get` `directory`).
+   */
+  private async denyReasonFor(
+    request: PermissionRequest,
+    isSubagent: boolean,
+  ): Promise<{ code: string; label: string } | undefined> {
+    let otherDirectory = false
+    if (isSubagent) {
+      // A subagent request whose session belongs to another directory must
+      // ask. When the directory cannot be read reliably (no bridge method,
+      // empty result, throw), that is itself a reason to ask — never treat
+      // an unreadable directory as "same directory".
+      let dir: string | undefined
+      try {
+        const bridge = this.bridge
+        dir = bridge?.sessionDirectory ? await bridge.sessionDirectory(request.sessionID) : undefined
+      } catch {
+        dir = undefined
+      }
+      const folders = this.validationFolders()
+      if (typeof dir === "string" && dir !== "" && folders.length > 0) {
+        const inside = makeInsideChecker(folders, process.platform, realPathResolver)
+        otherDirectory = !inside(dir)
+      } else {
+        otherDirectory = true
+      }
+    }
+    return autoDenyReason(
+      {
+        type: request.type,
+        command: request.command,
+        filepath: request.filepath,
+        patterns: request.patterns,
+      },
+      {
+        inside: makeInsideChecker(this.validationFolders(), process.platform, realPathResolver),
+        platform: process.platform,
+        resolver: realPathResolver,
+        root: this.validationFolders()[0],
+        subagentOtherDirectory: otherDirectory,
+      },
+    )
+  }
+
+  /** Short subject for the approval row (T65): type + first pattern/file/command head. */
+  private autoSubject(request: PermissionRequest): string {
+    const subject = requestSubject({
+      type: request.type,
+      command: request.command,
+      filepath: request.filepath,
+      patterns: request.patterns,
+    })
+    return subject !== "" ? subject : request.title
+  }
+
+  /** Mostra o cartão normal de um pedido ainda pendente (T65): nunca deixa um pedido sem dono quando a classificação é invalidada. */
+  private showPermissionCardIfPending(request: PermissionRequest): void {
+    if (this.bridge && this.pending.get(request.id) !== undefined) {
+      this.post({ type: "permission", request })
+    }
+  }
+
+  /**
+   * C2: mostra já o cartão de TODOS os pedidos pendentes desta conversa
+   * que ainda não foram respondidos à mão nem auto-respondidos. Chamado
+   * quando o modo muda, no Parar e numa falha de classificação: o
+   * utilizador nunca fica sem cartão até 30 s à espera de um veredicto
+   * que já foi invalidado — e o veredicto tardio, ao chegar, NÃO faz
+   * nada (a geração já mudou; ver `offerPermissionAuto`, que re-checa
+   * geração/modo/stops e só mostra o cartão outra vez, nunca aprova nem
+   * responde). O `pending` continua a ser a fonte: um pedido já
+   * resolvido/respondido não volta.
+   */
+  private showPendingPermissionCards(): void {
+    const sid = this.sessionID
+    if (!sid || !this.bridge) return
+    const answered = new Set<string>([...this.autoReplied, ...this.manualReplied])
+    for (const request of pendingCardsToShow(this.pending.forSession(sid), answered)) {
+      this.post({ type: "permission", request })
+    }
+  }
+
+  /**
+   * Auto mode (T65): deny list first, then the classifier session. `allow`
+   * answers `once` — never `always` — after re-checking bridge, session,
+   * pending state, mode and user stop. While judging, the request stays
+   * in `pending`; a manual answer on a re-posted card wins (the
+   * `manualReplied` set). Never answers twice (`autoReplied`).
+   */
+  private async offerPermissionAuto(
+    request: PermissionRequest,
+    isSubagent: boolean,
+  ): Promise<void> {
+    const bridge = this.bridge
+    const sid = this.sessionID
+    if (!bridge || !sid) {
+      this.post({ type: "permission", request })
+      return
+    }
+    const generation = this.autoGeneration
+    const stopsBefore = this.hookStops
+    const deny = await this.denyReasonFor(request, isSubagent)
+    // Invalidated while deciding (mode/session/bridge changed or Stop):
+    // never approve, but never strand the request either — the card shows.
+    if (this.bridge !== bridge || this.sessionID !== sid || this.autoGeneration !== generation) {
+      this.showPermissionCardIfPending(request)
+      return
+    }
+    if (this.pending.get(request.id) === undefined || this.autoReplied.has(request.id) || this.manualReplied.has(request.id)) {
+      return
+    }
+    if (deny) {
+      this.output.appendLine(`[chat] auto: ${request.id} -> ask (${deny.code}: ${deny.label})`)
+      this.postNotice("info", `Modo automático: ${request.type} ${this.autoSubject(request)} — pergunta (${deny.label}).`)
+      this.post({ type: "permission", request })
+      return
+    }
+    const model = this.parseModel(this.autoModeModelLabel())
+    const cwd =
+      this.validationFolders()[0] ?? this.runtime.worktreeRoot ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? ""
+    const verdict = await classifyPermission({
+      bridge,
+      request,
+      providerID: model.providerID,
+      modelID: model.modelID,
+      cwd,
+      recentUserMessages: [...this.recentUserTexts],
+    })
+    // Re-check everything before answering: same bridge, same session,
+    // still pending, mode still `auto`, turn not stopped by the user. When
+    // the classification was invalidated, the card was ALREADY shown at
+    // the moment of invalidation (C2: mode change / Parar) — the late
+    // verdict must do NOTHING here: no second card, no answer, no
+    // re-posted notice. The only exception is a card that was never
+    // shown because invalidation happened before the classifier even
+    // started (the deny-check re-check above already covers that path
+    // by posting once and returning).
+    const invalidated =
+      this.bridge !== bridge ||
+      this.sessionID !== sid ||
+      this.autoGeneration !== generation ||
+      this.permissionMode !== "auto" ||
+      this.hookStops !== stopsBefore
+    if (invalidated) {
+      return
+    }
+    if (this.pending.get(request.id) === undefined || this.autoReplied.has(request.id) || this.manualReplied.has(request.id)) {
+      return
+    }
+    if (verdict.decision !== "allow") {
+      this.output.appendLine(
+        `[chat] auto: ${request.id} -> ask (${verdict.reason ?? "classificador"})`,
+      )
+      this.postNotice(
+        "info",
+        verdict.reason
+          ? `Modo automático: ${request.type} ${this.autoSubject(request)} — pergunta (${verdict.reason}).`
+          : `Modo automático: ${request.type} ${this.autoSubject(request)} — pergunta ao utilizador.`,
+      )
+      this.post({ type: "permission", request })
+      return
+    }
+    this.autoReplied.add(request.id)
+    try {
+      await bridge.replyPermission(request.sessionID, request.id, "once")
+      this.output.appendLine(
+        `[chat] permissão ${request.type} permitida automaticamente: ${request.id} (${verdict.reason})`,
+      )
+      if (this.bridge === bridge && this.sessionID === sid) {
+        this.postNotice(
+          "info",
+          `Permitido automaticamente: ${request.type} ${this.autoSubject(request)}: ${verdict.reason}`,
+        )
+        this.pending.resolve(request.id)
+        this.autoReplied.delete(request.id)
+        this.manualReplied.delete(request.id)
+        this.post({ type: "permissionResolved", permissionID: request.id })
+      }
+    } catch (err) {
+      this.autoReplied.delete(request.id)
+      this.output.appendLine(`[chat] auto-resposta falhou: ${errorMessage(err)}`)
+      if (this.bridge === bridge && this.sessionID === sid && this.pending.get(request.id) !== undefined) {
+        this.post({ type: "permission", request })
+      }
+    }
+  }
+
+  /**
    * Mostra um pedido de permissão que acabou de chegar, ou auto-responde-lhe
    * quando o modo manda (`autoReply` em `src/core/permissions.ts`): em
    * `acceptEdits` só as `edit` levam `always`; `bash` nunca é aprovado
    * automaticamente. Só é chamado para eventos novos (`forward`) — a
    * reposição de pendentes (`postPendingPermissions`) mostra sempre o cartão.
+   * T65: em `auto`, a ordem é hook > herança/autoReply > classificador > cartão.
    */
   private offerPermission(request: PermissionRequest): void {
     // T62: hook primeiro quando o ficheiro de hooks existe; ausente, o
@@ -5583,14 +6466,21 @@ export class ConversationController implements vscode.Disposable {
     this.offerPermissionAfterHook(request)
   }
 
-  /** Caminho pós-hook de um pedido desta sessão (T62): a lógica existente, intacta. */
+  /**
+   * Caminho pós-hook de um pedido desta sessão (T62): a lógica existente,
+   * intacta — e, em `auto` (T65), o classificador depois da herança.
+   */
   private offerPermissionAfterHook(request: PermissionRequest): void {
     const response = autoReply(this.permissionMode, request.type)
-    if (!response) {
-      this.post({ type: "permission", request })
+    if (response) {
+      void this.autoReplyPermission(request, response)
       return
     }
-    void this.autoReplyPermission(request, response)
+    if (this.permissionMode === "auto") {
+      void this.offerPermissionAuto(request, false)
+      return
+    }
+    this.post({ type: "permission", request })
   }
 
   /**
@@ -5711,7 +6601,10 @@ export class ConversationController implements vscode.Disposable {
     this.onSubagentPermissionAfterHook(request)
   }
 
-  /** Caminho pós-hook de um pedido de subagente (T62): herança/modo/cartão, intactos. */
+  /**
+   * Caminho pós-hook de um pedido de subagente (T62): herança/modo/cartão,
+   * intactos — e, em `auto` (T65), o classificador depois da herança.
+   */
   private onSubagentPermissionAfterHook(request: PermissionRequest): void {
     const root = this.sessionID
     if (!root) return
@@ -5721,6 +6614,11 @@ export class ConversationController implements vscode.Disposable {
       : autoReply(this.permissionMode, request.type)
     if (inherited) {
       void this.replySubagentPermission(request, inherited)
+      return
+    }
+    if (this.permissionMode === "auto") {
+      this.pending.add(request, true)
+      void this.offerPermissionAuto(request, true)
       return
     }
     this.pending.add(request, true)
@@ -5792,6 +6690,15 @@ export class ConversationController implements vscode.Disposable {
     const previous = this.permissionMode
     if (mode === "plan" && previous !== "plan") this.modeBeforePlan = previous
     this.permissionMode = mode
+    // T65: entering/leaving `auto` invalidates classifications in flight;
+    // entering `auto` never approves requests already on screen (they stay
+    // in `pending` for the user, exactly like entering `acceptEdits`).
+    if (mode !== previous) {
+      this.autoGeneration++
+      // C2: sair de `auto` mostra já o cartão dos pendentes (sem esperar
+      // até 30 s pelo classificador); o veredicto tardio não faz nada.
+      if (previous === "auto") this.showPendingPermissionCards()
+    }
     this.output.appendLine(`[chat] modo de permissão: ${mode}`)
     this.post({ type: "modeChanged", mode })
     if (mode === "plan" && previous !== "plan") {
@@ -6152,6 +7059,23 @@ export class ConversationController implements vscode.Disposable {
     const previousVariant = this.liveTurnVariant
     const previousAgent = this.liveTurnAgent
     this.pendingUserMessages.add(tempID, sid)
+    // T65/C1: últimas mensagens digitadas do utilizador, para o
+    // classificador de auto mode. Só texto DIGITADO conta (decisão pura
+    // `isTypedUserText`): shell (`!…`), continuações do hook Stop
+    // (`fromStop`), prompts sintéticos da extensão (`entry.synthetic`:
+    // plano, inline/código, teste) e vazios ficam de fora — o contexto
+    // do hook (`additionalContext`) vai em parts sintéticas separadas e
+    // nunca é o `entry.text`, por isso também nunca entra aqui.
+    if (
+      isTypedUserText({
+        text: entry.text,
+        shell: entry.shellCommand !== undefined,
+        fromStop,
+        synthetic: entry.synthetic === true,
+      })
+    ) {
+      this.recentUserTexts = appendRecentUserText(this.recentUserTexts, entry.text)
+    }
     // Primeira mensagem da sessão: o tempo da pílula começa já (T35), antes
     // de a bolha chegar ao webview.
     this.noteFirstUserMessage()
@@ -6422,6 +7346,9 @@ export class ConversationController implements vscode.Disposable {
         // `/tools` (T39): local, como `/model` — lista as ferramentas do
         // modelo activo no chat e nunca é enviado ao servidor como prompt.
         return this.showTools(modelID, agent)
+      case "permissions":
+        // `/permissions` (T65): local — editor QuickPick das regras do projeto.
+        return this.showPermissionsPanel()
       case "agents":
         // `/agents` (T52): local — bloco com todos os agentes configurados.
         return this.showAgentsListBlock(modelID, agent)
@@ -9143,7 +10070,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         .map((id) => this.registry.sessionOf(id))
         .filter((sid): sid is string => sid !== undefined)
       // T59: forks de pergunta lateral fora da contagem/retenção normal.
-      const sessions = withoutSideQuestionSessions(await bridge.listSessions())
+      // T65: sessões de classificador idem (nunca contam nem são retidas).
+      const sessions = withoutClassifierSessions(withoutSideQuestionSessions(await bridge.listSessions()))
       if (this.bridge !== bridge || this.disposed) return
       // Metadados de sessões que já não existem no servidor: limpeza (T57).
       const keptMeta = pruneSessionMeta(this.sessionMeta, sessions.map((s) => s.id))
@@ -9372,6 +10300,9 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         [...this.controllers.values()].map((c) => c.sideQuestions.forkSessionID).filter((id): id is string => !!id),
       )
       void cleanupSideQuestionSessions(created, (m) => this.output.appendLine(m), liveForks)
+      // T65: limpeza de sessões do classificador esquecidas (crash a meio):
+      // as vivas ficam (estão no conjunto do módulo), as outras apagam-se.
+      void cleanupClassifierSessions(created, (m) => this.output.appendLine(m))
       // Modelos dos providers + limites (T26/T15): uma leitura por ligação,
       // já no arranque, para o primeiro `init` trazer a lista real.
       await this.loadProviderCatalog()
@@ -9497,6 +10428,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * sessão do evento, pela regra pura de `routeEvent`.
    */
   private dispatchBridgeEvent(ev: BridgeEvent): void {
+    // T65: eventos da sessão temporária do classificador são consumidos
+    // aqui (as permissões dela são recusadas, nunca aprovadas nem mostradas).
+    if (
+      consumeClassifierEvent(ev, () => this.bridge, (m) => this.output.appendLine(m))
+    ) {
+      return
+    }
     // T59: eventos do fork de uma pergunta lateral vão só ao cartão dela —
     // nunca ao transcript, à fila, ao diff inline nem às permissões da
     // conversa principal.

@@ -240,9 +240,10 @@ test("autoReply: modo desconhecido em runtime pergunta sempre", () => {
 
 // ---------- ciclo e rótulos (T14) ----------
 
-test("nextPermissionMode: cicla ask -> acceptEdits -> plan -> ask (Shift+Tab)", () => {
+test("nextPermissionMode: cicla ask -> acceptEdits -> auto -> plan -> ask (Shift+Tab)", () => {
   assert.equal(nextPermissionMode("ask"), "acceptEdits")
-  assert.equal(nextPermissionMode("acceptEdits"), "plan")
+  assert.equal(nextPermissionMode("acceptEdits"), "auto")
+  assert.equal(nextPermissionMode("auto"), "plan")
   assert.equal(nextPermissionMode("plan"), "ask")
 })
 
@@ -252,9 +253,10 @@ test("nextPermissionMode: valor desconhecido cai em ask (o modo de hoje)", () =>
   assert.equal(nextPermissionMode("sempre"), "ask")
 })
 
-test("isPermissionMode: só os três modos do contrato", () => {
+test("isPermissionMode: só os quatro modos do contrato", () => {
   assert.equal(isPermissionMode("ask"), true)
   assert.equal(isPermissionMode("acceptEdits"), true)
+  assert.equal(isPermissionMode("auto"), true)
   assert.equal(isPermissionMode("plan"), true)
   assert.equal(isPermissionMode("Ask"), false)
   assert.equal(isPermissionMode("always"), false)
@@ -264,6 +266,7 @@ test("isPermissionMode: só os três modos do contrato", () => {
 test("permissionModeLabel: rótulos em português do seletor", () => {
   assert.equal(permissionModeLabel("ask"), "Perguntar")
   assert.equal(permissionModeLabel("acceptEdits"), "Aceitar edições")
+  assert.equal(permissionModeLabel("auto"), "Automático")
   assert.equal(permissionModeLabel("plan"), "Plan")
 })
 
@@ -277,6 +280,7 @@ test("agentAfterModeChange: entrar em plan põe o agente plan", () => {
 test("agentAfterModeChange: sair de plan volta ao agente build", () => {
   assert.equal(agentAfterModeChange("plan", "ask", "plan"), "build")
   assert.equal(agentAfterModeChange("plan", "acceptEdits", "plan"), "build")
+  assert.equal(agentAfterModeChange("plan", "auto", "plan"), "build")
 })
 
 test("agentAfterModeChange: entre ask e acceptEdits o agente mantém-se", () => {

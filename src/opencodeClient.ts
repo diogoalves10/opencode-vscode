@@ -274,6 +274,14 @@ export class OpencodeBridge implements IOpencodeBridge {
     return parentID ? { parentID, title } : { title }
   }
 
+  /** `Session.directory` do SDK v1 (`session.get`, T65): pasta da sessão no servidor. */
+  async sessionDirectory(sessionID: string): Promise<string | undefined> {
+    const res = await this.client.session.get({ path: { id: sessionID }, query: this.query })
+    if (res.error || !res.data) throw new Error(`Não foi possível ler a sessão: ${errText(res.error)}`)
+    const directory = (res.data as { directory?: unknown }).directory
+    return typeof directory === "string" && directory !== "" ? directory : undefined
+  }
+
   async listCommands(): Promise<SlashCommandOption[]> {
     const res = await this.client.command.list({ query: this.query })
     if (res.error || !res.data) throw new Error(`Não foi possível listar os comandos: ${errText(res.error)}`)
@@ -492,6 +500,10 @@ export class OpencodeBridge implements IOpencodeBridge {
       agent: args.agent,
       parts: args.parts,
       ...(args.variant ? { variant: args.variant } : {}),
+      // T65: `tools` (SDK v1 `SessionPromptData.body.tools`, verificado em
+      // `types.gen.d.ts`) só quando pedido — o classificador pede
+      // `{"*": false}` para uma sessão sem ferramentas.
+      ...(args.tools ? { tools: args.tools } : {}),
       // T70: `system` (SDK v1 `SessionPromptData.body.system`, verificado em
       // `types.gen.d.ts`) só quando há estilo ≠ "Padrão"; nunca vazio.
       ...(args.system ? { system: args.system } : {}),
