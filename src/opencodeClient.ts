@@ -15,6 +15,7 @@ import { validStartedAt } from "./core/composerBar"
 import { toContextLimits } from "./core/contextUsage"
 import { variantFromMessageInfo } from "./core/effort"
 import { imagesOfParts } from "./core/attachments"
+import { providerSummaries } from "./core/completions"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
 import { toMcpServers } from "./core/mcp"
@@ -347,20 +348,52 @@ export class OpencodeBridge implements IOpencodeBridge {
     // chamada: chamadas repetidas (mesma bridge = mesma ligação) reutilizam a
     // promessa; quem chama guarda-a por ligação e a descarta com ela.
     if (!this.catalogPromise) {
-      this.catalogPromise = this.client
-        .config.providers({ query: this.query })
-        .then((res) => {
-          if (res.error) {
-            throw new Error(`Não foi possível ler os modelos do servidor: ${errText(res.error)}`)
-          }
-          return { models: toModelOptions(res.data), contextLimits: toContextLimits(res.data) }
-        })
+      this.catalogPromise = this.rawProvidersOnce()
+        .then((raw) => ({
+          models: toModelOptions(raw),
+          contextLimits: toContextLimits(raw),
+        }))
         .catch((err: unknown) => {
           this.catalogPromise = undefined
           throw err
         })
     }
     return this.catalogPromise
+  }
+
+  /**
+   * Providers reduzidos a `{id, baseURL}` (T61): sai da MESMA leitura crua
+   * de `config.providers` que alimenta o catálogo (uma resposta por
+   * ligação, partilhada), projectada por `providerSummaries` — o `apiKey`
+   * cru das options fica dentro da bridge e nunca sai daqui.
+   */
+  async providerSummaries(): Promise<Array<{ id: string; baseURL?: string }>> {
+    try {
+      return providerSummaries(await this.rawProvidersOnce())
+    } catch {
+      return []
+    }
+  }
+
+  private rawProvidersPromise: Promise<unknown> | undefined
+
+  /** A resposta crua de `config.providers`, uma vez por ligação (mesma leitura do catálogo). */
+  private rawProvidersOnce(): Promise<unknown> {
+    if (!this.rawProvidersPromise) {
+      this.rawProvidersPromise = this.client
+        .config.providers({ query: this.query })
+        .then((res) => {
+          if (res.error) {
+            throw new Error(`Não foi possível ler os modelos do servidor: ${errText(res.error)}`)
+          }
+          return res.data as unknown
+        })
+        .catch((err: unknown) => {
+          this.rawProvidersPromise = undefined
+          throw err
+        })
+    }
+    return this.rawProvidersPromise
   }
 
   async serverInstructions(): Promise<string[]> {
@@ -500,13 +533,12 @@ export class OpencodeBridge implements IOpencodeBridge {
       agent: args.agent,
       parts: args.parts,
       ...(args.variant ? { variant: args.variant } : {}),
-      // T65: `tools` (SDK v1 `SessionPromptData.body.tools`, verificado em
-      // `types.gen.d.ts`) só quando pedido — o classificador pede
-      // `{"*": false}` para uma sessão sem ferramentas.
-      ...(args.tools ? { tools: args.tools } : {}),
       // T70: `system` (SDK v1 `SessionPromptData.body.system`, verificado em
       // `types.gen.d.ts`) só quando há estilo ≠ "Padrão"; nunca vazio.
       ...(args.system ? { system: args.system } : {}),
+      // T68: `tools` (SDK v1 `SessionPromptData.body.tools`) só no classificador (T65) e na sessão
+      // temporária da captura de página; vazio/ausente nos prompts normais.
+      ...(args.tools && Object.keys(args.tools).length > 0 ? { tools: args.tools } : {}),
     }
     const res = await this.client.session.promptAsync({
       path: { id: sessionID },

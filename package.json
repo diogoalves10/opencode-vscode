@@ -61,6 +61,15 @@
         "title": "OpenCode: Chat inline"
       },
       {
+        "command": "opencodeChat.terminalAsk",
+        "title": "OpenCode: Pedir comando para o terminal"
+      },
+      {
+        "command": "opencodeChat.quickChat",
+        "title": "OpenCode: Chat rápido",
+        "icon": "$(zap)"
+      },
+      {
         "command": "opencodeChat.generateCommitMessage",
         "title": "OpenCode: Gerar mensagem de commit",
         "icon": "$(git-commit)"
@@ -108,6 +117,16 @@
         "icon": "$(plug)"
       },
       {
+        "command": "opencodeChat.attachPageScreenshot",
+        "title": "OpenCode: Anexar captura de página",
+        "icon": "$(device-camera)"
+      },
+      {
+        "command": "opencodeChat.toggleDictation",
+        "title": "OpenCode: Ditar por voz",
+        "icon": "$(mic)"
+      },
+      {
         "command": "opencodeChat.openInEditor",
         "title": "OpenCode: Abrir chat num separador",
         "icon": "$(open-preview)"
@@ -138,9 +157,48 @@
         "icon": "$(code)"
       },
       {
+        "command": "opencodeChat.setCompletionsKey",
+        "title": "OpenCode: Definir chave das sugestões",
+        "icon": "$(key)"
+      },
+      {
+        "command": "opencodeChat.toggleCompletions",
+        "title": "OpenCode: Alternar sugestões"
+      },
+      {
+        "command": "opencodeChat.toggleCompletionsLanguage",
+        "title": "OpenCode: Alternar sugestões nesta linguagem"
+      },
+      {
+        "command": "opencodeChat.nextEditJump",
+        "title": "OpenCode: Saltar para a próxima edição"
+      },
+      {
+        "command": "opencodeChat.nextEditAccept",
+        "title": "OpenCode: Aplicar próxima edição"
+      },
+      {
+        "command": "opencodeChat.nextEditDismiss",
+        "title": "OpenCode: Dispensar próxima edição"
+      },
+      {
         "command": "opencodeChat.newWorktreeConversation",
         "title": "OpenCode: Nova conversa numa worktree",
         "icon": "$(git-branch)"
+      },
+      {
+        "command": "opencodeChat.addDiffComment",
+        "title": "OpenCode: Adicionar comentário"
+      },
+      {
+        "command": "opencodeChat.deleteDiffComment",
+        "title": "OpenCode: Apagar comentário",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "opencodeChat.sendDiffComments",
+        "title": "OpenCode: Enviar comentários ao agente",
+        "icon": "$(send)"
       }
     ],
     "menus": {
@@ -152,6 +210,45 @@
         {
           "command": "opencodeChat.moveConversationToEditor",
           "when": "false"
+        },
+        {
+          "command": "opencodeChat.nextEditJump",
+          "when": "false"
+        },
+        {
+          "command": "opencodeChat.nextEditAccept",
+          "when": "false"
+        },
+        {
+          "command": "opencodeChat.nextEditDismiss",
+          "when": "false"
+        },
+        {
+          "command": "opencodeChat.addDiffComment",
+          "when": "false"
+        },
+        {
+          "command": "opencodeChat.deleteDiffComment",
+          "when": "false"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "opencodeChat.addDiffComment",
+          "when": "commentController == opencodeChat.diff && commentThreadIsEmpty",
+          "group": "navigation"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "opencodeChat.deleteDiffComment",
+          "when": "commentController == opencodeChat.diff && !commentThreadIsEmpty",
+          "group": "navigation"
+        },
+        {
+          "command": "opencodeChat.sendDiffComments",
+          "when": "commentController == opencodeChat.diff && !commentThreadIsEmpty",
+          "group": "navigation"
         }
       ],
       "editor/title": [
@@ -204,6 +301,11 @@
         }
       ]
     },
+    "configurationDefaults": {
+      "terminal.integrated.commandsToSkipShell": [
+        "opencodeChat.terminalAsk"
+      ]
+    },
     "keybindings": [
       {
         "command": "opencodeChat.addSelection",
@@ -214,6 +316,15 @@
         "command": "opencodeChat.inlineChat",
         "key": "ctrl+i",
         "when": "editorTextFocus && !inlineChatVisible"
+      },
+      {
+        "command": "opencodeChat.terminalAsk",
+        "key": "ctrl+i",
+        "when": "terminalFocus"
+      },
+      {
+        "command": "opencodeChat.quickChat",
+        "key": "ctrl+shift+alt+l"
       },
       {
         "command": "opencodeChat.previousPrompt",
@@ -234,6 +345,21 @@
         "command": "opencodeChat.nextCodeBlock",
         "key": "ctrl+alt+shift+down",
         "when": "webviewFocus"
+      },
+      {
+        "command": "opencodeChat.nextEditJump",
+        "key": "tab",
+        "when": "opencodeChat.nextEditVisible && !opencodeChat.nextEditAtCursor && editorTextFocus && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !hasOtherSuggestions && !editorReadonly && !editorHasSelection && !editorTabMovesFocus && !renameInputVisible && !findWidgetVisible"
+      },
+      {
+        "command": "opencodeChat.nextEditAccept",
+        "key": "tab",
+        "when": "opencodeChat.nextEditAtCursor && editorTextFocus && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !hasOtherSuggestions && !editorReadonly && !editorHasSelection && !editorTabMovesFocus && !renameInputVisible && !findWidgetVisible"
+      },
+      {
+        "command": "opencodeChat.nextEditDismiss",
+        "key": "escape",
+        "when": "opencodeChat.nextEditVisible && editorTextFocus && !suggestWidgetVisible && !inlineSuggestionVisible && !inSnippetMode && !hasOtherSuggestions && !editorReadonly && !editorHasSelection && !editorTabMovesFocus && !renameInputVisible && !findWidgetVisible"
       }
     ],
     "configuration": {
@@ -372,6 +498,55 @@
           "type": "string",
           "default": "",
           "description": "Modelo (provider/modelo) do classificador do modo Automático (T65): uma sessão temporária com o agente plan, sem ferramentas, julga cada pedido de permissão. Vazio (omissão) = o modelo da conversa."
+        },
+        "opencodeChat.completions.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Sugestões de código inline (texto fantasma) do OpenCode. Desligado por omissão. A chave é guardada por origem do endpoint e um repositório não pode mudar estas definições."
+        },
+        "opencodeChat.completions.baseURL": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "URL base do endpoint compatível com OpenAI das sugestões. Vazio = o baseURL do provider do modelo activo no chat (config do servidor). http só em loopback. Um repositório não pode mudar isto."
+        },
+        "opencodeChat.completions.model": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Modelo rápido para as sugestões (id do modelo no endpoint). Vazio = sem sugestões (aviso único por sessão). Um repositório não pode mudar isto."
+        },
+        "opencodeChat.completions.debounceMs": {
+          "type": "number",
+          "default": 250,
+          "minimum": 0,
+          "description": "Espera (ms) após a última tecla antes de pedir uma sugestão inline."
+        },
+        "opencodeChat.completions.maxTokens": {
+          "type": "number",
+          "default": 128,
+          "minimum": 1,
+          "description": "Tokens máximos de cada sugestão inline."
+        },
+        "opencodeChat.completions.markdown": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permitir sugestões em documentos markdown. Os documentos de texto plano (plaintext) nunca recebem sugestões. Por omissão as sugestões são só para código."
+        },
+        "opencodeChat.completions.nextEdit": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Sugestões de próxima edição (seta na margem + diff fantasma, Tab salta/aplica, Esc dispensa). Desligado por omissão."
+        },
+        "opencodeChat.completions.disabledLanguages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Linguagens do editor sem sugestões de código (ex.: [\"json\", \"yaml\"]). O comando \"Alternar sugestões nesta linguagem\" mantém esta lista."
         },
         "opencodeChat.statusLine.command": {
           "type": "string",

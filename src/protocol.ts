@@ -48,7 +48,7 @@ export interface ContextChip {
   id: string
   /** Texto curto mostrado no chip, ex.: "src/a.ts#L10-20". */
   label: string
-  kind: "selection" | "file" | "image" | "folder" | "symbol" | "terminal" | "problems" | "url"
+  kind: "selection" | "file" | "image" | "folder" | "symbol" | "terminal" | "problems" | "url" | "browser"
   /** Só nas imagens (T51): `data:` URL da miniatura. */
   thumb?: string
 }
@@ -63,7 +63,7 @@ export interface ContextChip {
  * e `detail`, guarda `value` para escolher e nunca monta caminhos.
  */
 export interface UiMentionItem {
-  kind: "file" | "folder" | "symbol" | "terminal" | "problems" | "problemsAll"
+  kind: "file" | "folder" | "symbol" | "terminal" | "problems" | "problemsAll" | "browser"
   /** Texto principal mostrado na linha. */
   label: string
   /** Segunda linha/subtítulo (ex.: container e ficheiro do símbolo); ausente sem detalhe. */
@@ -428,6 +428,20 @@ export interface UiFileChange {
    * marca-o como novo. Omitido nos restantes casos.
    */
   isNew?: boolean
+  /**
+   * `true` quando o utilizador marcou o ficheiro como revisto (T69): a
+   * marca vive na extensão (por sessão, em `workspaceState`, com um hash
+   * do conteúdo revisto) e o webview só a mostra — a linha colapsa. Omitido
+   * nos restantes casos.
+   */
+  reviewed?: boolean
+  /**
+   * `true` quando o ficheiro é de teste (T69: `*.test.*`, `*.spec.*` ou um
+   * segmento `test`/`tests`/`__tests__`): decidido na extensão
+   * (`isTestFile` em `src/core/changesView.ts`) e agrupado no fim, sob o
+   * subtítulo "Testes". Omitido nos restantes casos.
+   */
+  isTest?: boolean
 }
 
 /**
@@ -670,6 +684,25 @@ export type FromWebview =
    * o agente ir buscar o URL — nunca o busca ela própria.
    */
   | { type: "addUrlChip"; url: string }
+  /**
+   * Item `@browser` do menu `@` (T68): a extensão pede o URL num
+   * InputBox (http/https apenas, validado com `safeExternalUrl`), lê o
+   * estado do MCP `playwright` com `mcpStatus()` e, só quando ele está
+   * `connected`, anexa um chip de texto (`browser`/`browserAttachmentText`)
+   * que pede ao agente para abrir o URL com as ferramentas Playwright.
+   * Quando não está ligado, nenhum chip é anexado e um aviso pt-PT
+   * oferece "Adicionar preset" (ou "Ligar" quando ele existe desligado).
+   * Cancelar não faz nada. O webview nunca manda URL aqui: o URL é
+   * pedido e validado na extensão.
+   */
+  | { type: "addBrowserChip" }
+  /**
+   * URL fechado `@browser:<https URL>` (T68): a extensão valida com
+   * `safeExternalUrl`, lê o estado do MCP `playwright` e anexa o mesmo
+   * chip de texto do `addBrowserChip` — sem chip quando não está ligado,
+   * com o mesmo aviso pt-PT.
+   */
+  | { type: "addBrowserUrlChip"; url: string }
   | { type: "permissionReply"; permissionID: string; sessionID: string; response: "once" | "always" | "reject" }
   /**
    * "Sempre neste projeto" do cartão de permissão (T65): o webview manda só
@@ -748,6 +781,25 @@ export type FromWebview =
   | { type: "setMode"; mode: PermissionMode }
   /** Botão "Ver diff" de um ficheiro da secção "Alterações" (T20): abre `vscode.diff` entre o documento virtual `opencode-before:` (conteúdo de antes reconstruído do patch) e o ficheiro actual; se o patch já não bater, mostra o patch cru (linguagem `diff`) em vez do diff. */
   | { type: "viewFileDiff"; file: string }
+  /**
+   * Botão "Ver todas" da barra de alterações (T69): a extensão abre o
+   * multi-diff do VS Code (`vscode.changes`) com todas as alterações
+   * visíveis da sessão, original contra o ficheiro em disco.
+   */
+  | { type: "viewAllChanges" }
+  /**
+   * Checkbox "Revisto" de um ficheiro da barra de alterações (T69): a
+   * extensão valida que o ficheiro é uma alteração visível, guarda a
+   * marca (com um hash do conteúdo) por sessão em `workspaceState` e
+   * confirma com `fileChanges`.
+   */
+  | { type: "setFileReviewed"; file: string; reviewed: boolean }
+  /**
+   * Botão "Enviar comentários (N)" da barra de alterações (T69): pede à
+   * extensão que envie os comentários pendentes dos diffs como um só
+   * prompt ao agente desta conversa.
+   */
+  | { type: "sendDiffComments" }
   /** Botão "Manter" de um ficheiro da secção "Alterações" (T20): tira-o da lista sem tocar no disco; a extensão confirma com `fileChanges`. */
   | { type: "keepFileChange"; file: string }
   /**
@@ -880,8 +932,28 @@ export type FromWebview =
    | { type: "implementPlan"; messageID: string; modelID: string; agent: AgentName }
    | { type: "sendPlanFeedback"; messageID: string; modelID: string; agent: AgentName }
    | { type: "rejectPlan"; messageID: string }
+  /**
+   * Botão "Manter" da barra da quick chat (T60): torna a conversa ordinária
+   * — a sessão criada aqui deixa de ser apagada ao fechar e a barra some.
+   * Sem campos: a extensão sabe da conversa que recebeu a mensagem.
+   */
+   | { type: "keepQuickChat" }
    // T59: dismiss the side-question card; the extension deletes the fork.
    | { type: "dismissSideQuestion" }
+  /**
+   * Microphone button of the composer (T71): asks to start or stop
+   * dictation for this conversation. `recording` is the state the
+   * button shows (`dictationState`, never a webview guess): the
+   * extension starts only when asked to start and stops only when
+   * asked to stop; a stop request with nothing active does nothing.
+   * The extension (`src/voice.ts`) owns the untitled document, the
+   * dictation start/stop commands and the silence timers. The
+   * dictated text itself only ever comes back as `dictatedText`
+   * (inserted at the caret), never from the webview. The palette
+   * command `opencodeChat.toggleDictation` has no such state: it
+   * toggles whatever the active conversation is doing.
+   */
+  | { type: "toggleDictation"; recording: boolean }
 
 /**
  * Estado do grafo do projeto (T45) para a pílula da barra do compositor,
@@ -1042,6 +1114,13 @@ export type ToWebview =
    */
   | { type: "fileChanges"; files: UiFileChange[] }
   /**
+   * Número de comentários pendentes nos diffs desta conversa (T69):
+   * `count > 0` mostra o botão "Enviar comentários (N)" na barra de
+   * alterações; `0` esconde-o. Reenviado quando a vista é recriada
+   * (`ready`) e quando a sessão muda.
+   */
+  | { type: "diffComments"; count: number }
+  /**
    * Marcadores da conversa activa (T50): a lista completa dos marcadores
    * desta sessão (`{sessionID, messageID, excerpt, createdAt}`), que
    * substitui a anterior, como os `todos`/`fileChanges`. Vai no
@@ -1167,6 +1246,12 @@ export type ToWebview =
     * plano (ou depois de "Rejeitar"), `null` esconde-a.
     */
    | { type: "planReview"; review: UiPlanReview | null }
+  /**
+   * Barra da quick chat (T60): `quick: true` mostra a barra efémera
+   * ("a sessão é apagada ao fechar" + "Manter"); `false` esconde-a (depois
+   * de "Manter"). Substitui a anterior, como os `bookmarks`/`todos`.
+   */
+   | { type: "quickChat"; quick: boolean }
    /**
     * Linha compacta genérica no chat (T62): aviso informativo ou de erro,
     * renderizada com `textContent`. Reutilizada por tarefas futuras (T65);
@@ -1195,4 +1280,20 @@ export type ToWebview =
     * vazia/espaços escondem a linha na barra do compositor.
     */
    | { type: "statusLine"; text: string }
+  /**
+   * Dictation state (T71), from the extension only: the microphone
+   * button's `aria-pressed`/title come from here, never from a
+   * webview guess. `error` (pt-PT) is the failure that stopped the
+   * dictation, shown in the chat by the webview.
+   */
+  | { type: "dictationState"; recording: boolean; error?: string }
+  /**
+   * Dictated text finished (T71): the webview inserts it at the
+   * composer caret (never replacing, never sending automatically).
+   * The extension validates nothing here — the webview only ever
+   * receives this message, it never sends dictated text back.
+   */
+  | { type: "dictatedText"; text: string }
+  /** The chat view has the focus again (T71): put the caret in the composer. */
+  | { type: "focusComposer" }
    | { type: "error"; message: string }

@@ -50,6 +50,8 @@ import * as vscode from "vscode"
 import { OpencodeBridge } from "./opencodeClient"
 import { OpencodeServer } from "./server"
 import { ChatRuntime, type ConversationController } from "./conversation"
+import type { DictationController } from "./voice"
+import type { DiffCommentsManager } from "./diffComments"
 import type { FileChange } from "./core/diff"
 import {
   WorktreeServers,
@@ -85,6 +87,10 @@ export interface WorktreeManagerDeps {
   context: vscode.ExtensionContext
   output: vscode.OutputChannel
   mainRuntime: ChatRuntime
+  /** The ONE extension-wide dictation controller (T71), shared with the main runtime. */
+  dictation: DictationController
+  /** The ONE extension-wide diff-comments manager (T69), shared with the main runtime. */
+  diffComments: DiffCommentsManager
   makeBridge: (baseUrl: string, password: string, directory: string) => OpencodeBridge
 }
 
@@ -306,6 +312,8 @@ export class WorktreeManager implements vscode.Disposable {
         worktreeRoot: root,
         sharedEditorChanges: this.deps.mainRuntime.editorChanges,
         sharedTerminalCapture: true,
+        dictation: this.deps.dictation,
+        diffComments: this.deps.diffComments,
       },
     )
     const entry: WorktreeEntry = { root, repoRoot, branch, server, runtime, port }

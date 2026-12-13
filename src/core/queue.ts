@@ -60,6 +60,13 @@ export interface QueuedSend {
    */
   inlineFileCandidates?: string[]
   /**
+   * Âncora do editor para o pedido inline (T60): ficheiro/linha/coluna
+   * fotografados pelo chamador (extension.ts/chatView.ts), para mostrar o
+   * "a trabalhar…" na linha original e revelar a primeira edição desta
+   * volta. Só na extensão, nunca para o webview.
+   */
+  inlineAnchor?: import("./inlineRequest").InlineAnchor
+  /**
    * Comando shell do modo `!` (T48): quando presente, `text` é a bolha
    * (`! <comando>`) e `command` é o comando sem o `!`, para a entrega
    * chamar `runShell` em vez de `prompt`. Só na extensão, como o modelo:

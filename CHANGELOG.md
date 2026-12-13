@@ -4,6 +4,17 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Modo Automático (no seletor de modos): cada pedido passa por uma lista de recusa e depois por um classificador sem ferramentas; só um "allow" claro aprova, uma vez, e fica uma linha no chat. Qualquer dúvida mostra o cartão normal.
+- Permissões do projeto: "Sempre neste projeto" no cartão e o editor `/permissions` guardam regras no `opencode.json`, e avisam antes de tirar o efeito a uma regra `deny`.
+- Alterações da sessão: "Ver todas" abre todos os ficheiros num só editor multi-diff; cada ficheiro tem uma caixa "Revisto", que cai se o agente o voltar a mudar, e os testes ficam agrupados no fim.
+- Comentários nos diffs: comenta linhas num diff aberto pelo chat e envia tudo ao agente num só pedido com "Enviar comentários (N)". A linha acompanha o texto se o ficheiro mudar entretanto.
+- Sugestões de código no editor (desligadas por omissão): texto fantasma enquanto escreves, com um modelo rápido e um endpoint à tua escolha. `Tab` aceita; a chave fica só no cofre do VS Code e só vai para a origem desse endpoint. Ficheiros sensíveis nunca são enviados.
+- Próxima edição (opcional): depois de uma edição, uma seta na margem mostra a mudança seguinte provável; `Tab` salta e aplica, `Esc` dispensa.
+- Chat inline no editor: o pedido do `Ctrl+I` mostra "OpenCode: a trabalhar…" na linha do cursor e revela o bloco alterado quando a edição chega, em vez de abrir um separador de diff no fim. Com alterações por guardar, pergunta antes de enviar.
+- Comandos no terminal: `Ctrl+I` com o foco no terminal pede um comando em linguagem natural e deixa inseri-lo, executá-lo (com confirmação) ou copiá-lo.
+- Chat rápido: `Ctrl+Shift+Alt+L` abre uma conversa num separador cuja sessão é apagada ao fechar, salvo se clicares em "Manter".
+- Voz: o botão do microfone dita para o compositor com a extensão VS Code Speech (só é instalada se quiseres) e nunca envia sozinho; "Ler em voz alta" lê uma resposta, sem os blocos de código, com as vozes do sistema.
+- Navegador: preset "Navegador (Playwright)" em `/mcp` (confirma antes de gravar; nada é descarregado sem aceitares), `@browser` e `@browser:<URL>` para o agente abrir uma página, e o comando "OpenCode: Anexar captura de página", que junta a captura como imagem.
 - Hooks: `.opencode/chat-hooks.json` corre comandos teus em `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop` e `SessionStart`. Só correm num workspace confiado e depois de aprovares o conteúdo exato do ficheiro em `/hooks`; se ele mudar, os pedidos de permissão voltam a mostrar o cartão. Uma resposta inválida, um erro ou 30 s sem resposta nunca aprovam nada.
 - Memória e regras: `/memory` mostra os ficheiros de instruções do projeto e cria regras. Uma mensagem começada por `#` guarda uma nota no `AGENTS.md` ou em `.opencode/rules/notes.md`, sem a enviar ao agente. As regras de `.opencode/rules/*.md` (`paths:`) e `.github/instructions/*.instructions.md` (`applyTo:`) só vão com a mensagem quando o contexto casa com os globs, uma vez por sessão.
 - Estilos de saída: `/output-style` escolhe Padrão, Conciso, Explicativo, Aprendizagem ou um estilo de `.opencode/styles/*.md`, guardado por conversa e visível na barra do compositor.

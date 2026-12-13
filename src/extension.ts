@@ -17,13 +17,18 @@ import {
   type TextRangeLike,
 } from "./core/codeActions"
 import { prepareInlineChat } from "./core/inlineChat"
+import type { InlineAnchor } from "./core/inlineRequest"
+import { buildTerminalPrompt, extractSingleCommand } from "./core/terminalAsk"
 import { statusBarText, statusBarTooltip } from "./core/statusBar"
 import { isInsideFolders } from "./core/paths"
 import { realPathResolver } from "./fsPaths"
 import { OpencodeBridge } from "./opencodeClient"
 import { OpencodeServer } from "./server"
 import { registerTestCommands } from "./testCommands"
+import { registerCompletions, type CompletionsFeature } from "./completions"
 import { queueModalAnswers } from "./testHooks"
+import { DictationController, vscodeDictationDeps } from "./voice"
+import { DiffCommentsManager } from "./diffComments"
 // T67: conversas isoladas em worktrees (servidor dedicado por worktree).
 import { WorktreeManager } from "./worktrees"
 
@@ -49,6 +54,19 @@ export function activate(context: vscode.ExtensionContext): void {
   statusBar.text = statusBarText({ activity: "off" })
   statusBar.tooltip = statusBarTooltip({ activity: "off" })
   statusBar.show()
+  // T71: ONE dictation controller for the whole extension (the
+  // microphone is unique): created here, disposed with the context,
+  // and handed to every runtime (main + worktrees, T67).
+  const dictation = new DictationController(
+    vscodeDictationDeps((line) => output.appendLine(line)),
+  )
+  context.subscriptions.push(dictation)
+  // T69: ONE diff-comments manager for the whole extension (one
+  // CommentController); created here, disposed with the context, and
+  // handed to every runtime (main + worktrees, T67). Each conversation
+  // registers its own host with the manager (see conversation.ts).
+  const diffComments = new DiffCommentsManager()
+  context.subscriptions.push(diffComments)
   // Runtime partilhada (T42): uma ligação/servidor para a sidebar e todos
   // os separadores; cada anfitrião tem o seu controlador por conversa.
   const runtime = new ChatRuntime(
@@ -61,7 +79,11 @@ export function activate(context: vscode.ExtensionContext): void {
       statusBar.tooltip = statusBarTooltip(snapshot)
       statusBar.show()
     },
+    { dictation, diffComments },
   )
+  // Sugestões (T61): a feature fica guardada para os comandos internos de
+  // teste lerem o seu estado (`registerTestCommands`, spec 25).
+  let completionsFeature: CompletionsFeature | undefined
   const provider = new ChatViewProvider(runtime, context)
   const panels = new ChatPanelManager(runtime, context)
   // T67: conversas em worktrees — um `OpencodeServer` dedicado por
@@ -71,6 +93,8 @@ export function activate(context: vscode.ExtensionContext): void {
     context,
     output,
     mainRuntime: runtime,
+    dictation,
+    diffComments,
     makeBridge: (baseUrl, password, directory) => new OpencodeBridge(baseUrl, password, directory, output),
   })
   // Servidor do agent-traces (T44): vive na runtime (o botão "Agentes" das
@@ -109,6 +133,11 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.addSelection", () => addSelection(provider)),
     vscode.commands.registerCommand("opencodeChat.addFile", (uri?: vscode.Uri) => addFile(provider, uri)),
     vscode.commands.registerCommand("opencodeChat.inlineChat", () => inlineChat(provider)),
+    // Terminal inline (T60): Ctrl+I no terminal pede um comando ao agente
+    // `plan` numa sessão temporária e deixa-o escolher no QuickPick.
+    vscode.commands.registerCommand("opencodeChat.terminalAsk", () => terminalAsk(provider)),
+    // Quick Chat (T60): separador efémero (viewType próprio, sem serializador).
+    vscode.commands.registerCommand("opencodeChat.quickChat", () => panels.openQuickChat()),
     // Acções de código (T23): comando interno, sem entrada na paleta —
     // só o `CodeActionProvider` abaixo o invoca, com o payload validado
     // pelo núcleo (`parseCodeActionPayload`).
@@ -135,6 +164,26 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("opencodeChat.showAgents", () => provider.showAgents()),
     vscode.commands.registerCommand("opencodeChat.buildGraph", () => provider.buildGraph()),
     vscode.commands.registerCommand("opencodeChat.manageMcp", () => provider.manageMcp()),
+    vscode.commands.registerCommand("opencodeChat.attachPageScreenshot", () => provider.attachPageScreenshot()),
+    // T71: dictation toggle for the visible conversation (the mic
+    // button in the composer sends `toggleDictation` to the same path).
+    vscode.commands.registerCommand("opencodeChat.toggleDictation", () =>
+      runtime.activeController()?.toggleDictationFromCommand(),
+    ),
+    // T69: diff comments — one CommentController for the whole extension.
+    // `comments/commentThread/context` passes a CommentReply (thread + the
+    // text already typed); the title menus pass the thread itself. Every
+    // argument is revalidated inside the manager (a keybinding can call
+    // these without any argument).
+    vscode.commands.registerCommand("opencodeChat.addDiffComment", (reply?: vscode.CommentReply) =>
+      diffComments.addCommentCommand(reply as vscode.CommentReply),
+    ),
+    vscode.commands.registerCommand("opencodeChat.deleteDiffComment", (thread?: unknown) =>
+      diffComments.deleteCommentCommand(thread as vscode.CommentThread | undefined),
+    ),
+    vscode.commands.registerCommand("opencodeChat.sendDiffComments", (thread?: unknown) =>
+      diffComments.sendFromCommand(thread as vscode.CommentThread | undefined),
+    ),
     vscode.commands.registerCommand("opencodeChat.openInEditor", () => panels.openInEditor()),
     // T67: nova conversa isolada numa worktree (ramo novo + servidor
     // dedicado + separador do editor).
@@ -164,6 +213,18 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("opencodeChat.restartServer", () => provider.restart()),
     vscode.commands.registerCommand("opencodeChat.showLogs", () => output.show()),
+    // Sugestões inline + próxima edição (T61): registo isolado em
+    // `src/completions.ts`/`src/nextEdit.ts`; usa só os providers já lidos
+    // pela runtime para o fallback de baseURL e nunca arranca o servidor.
+    (() => {
+      const registered = registerCompletions(context, {
+        providerSummaries: () => runtime.providerSummaries(),
+        activeModelID: () => runtime.activeModelID(),
+        log: (line) => output.appendLine(line),
+      })
+      completionsFeature = registered.feature
+      return registered.disposable
+    })(),
   )
 
   // Comandos de teste (T30, `test:integration`): dupla guarda (T32).
@@ -182,7 +243,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // recebendo de volta a sessão e as parts do assistente.
   const testRegistrar = __OPENCODE_TEST__ ? registerTestCommands : undefined
   if (testRegistrar && process.env.OPENCODE_CHAT_TEST === "1") {
-    testRegistrar(provider, runtime, panels, context)
+    testRegistrar(provider, runtime, panels, context, completionsFeature)
     // T67: worktrees abertas (raiz, porta, servidor a correr) para a suite.
     context.subscriptions.push(
       vscode.commands.registerCommand("opencodeChat._test.worktrees", () => worktrees?.testSnapshot() ?? []),
@@ -234,9 +295,14 @@ async function addFile(provider: ChatViewProvider, uri?: vscode.Uri): Promise<vo
  * havendo uma, ou o ficheiro inteiro) antes de a caixa roubar o foco,
  * pede a instrução numa `InputBox` e entrega tudo ao `sendInlineChat` do
  * provider — agente `build`, modelo predefinido, fila de T18 se estiver
- * ocupado e diff do ficheiro no fim da volta pelo "Ver diff" do T20.
- * Cancelar a caixa (Esc) não envia nada. Só ficheiros do workspace entram,
- * pela mesma guarda do contexto implícito (T21).
+ * ocupado e, no fim da volta, as decorações do editor (T60, sem abrir o
+ * separador de diff). Cancelar a caixa (Esc) não envia nada. Só ficheiros
+ * do workspace entram, pela mesma guarda do contexto implícito (T21).
+ *
+ * Documento com alterações não guardadas (T60): antes da caixa (para não
+ * perder texto já escrito), uma confirmação modal "Guardar e continuar";
+ * guardar falhar ou cancelar pára tudo — o agente leria o texto antigo do
+ * disco e a edição colidiria com o buffer.
  */
 async function inlineChat(provider: ChatViewProvider): Promise<void> {
   const editor = vscode.window.activeTextEditor
@@ -258,7 +324,27 @@ async function inlineChat(provider: ChatViewProvider): Promise<void> {
     void vscode.window.showInformationMessage("Este ficheiro está fora do projeto.")
     return
   }
+  if (editor.document.isDirty) {
+    const choice = await vscode.window.showWarningMessage(
+      "Este ficheiro tem alterações não guardadas. O agente lê o texto do disco e a edição pode colidir com as tuas alterações.",
+      { modal: true },
+      "Guardar e continuar",
+    )
+    if (choice !== "Guardar e continuar") return
+    try {
+      await editor.document.save()
+    } catch {
+      void vscode.window.showErrorMessage("Não foi possível guardar o ficheiro. Continua a editar ou guarda manualmente.")
+      return
+    }
+    if (editor.document.isDirty) {
+      void vscode.window.showErrorMessage("Não foi possível guardar o ficheiro. Continua a editar ou guarda manualmente.")
+      return
+    }
+  }
+  // Fotografado antes de a caixa roubar o foco.
   const item = editor.selection.isEmpty ? fileToPart(editor.document.uri) : selectionToPart(editor)
+  const anchor = inlineAnchor(editor)
   const instruction = await vscode.window.showInputBox({
     prompt: `OpenCode inline — ${item.chip.label}`,
     placeHolder: "O que queres fazer com isto?",
@@ -266,7 +352,31 @@ async function inlineChat(provider: ChatViewProvider): Promise<void> {
       prepareInlineChat(value, item.chip.kind === "selection") ? undefined : "Escreve uma instrução.",
   })
   if (instruction === undefined) return
-  await provider.sendInlineChat(item, instruction, [item.chip.label, editor.document.uri.fsPath])
+  await provider.sendInlineChat(item, instruction, [...anchor.candidates], anchor)
+}
+
+/**
+ * O envio inline a partir de um editor já aberto e com a instrução dada,
+ * sem a `InputBox`: só para o comando interno de teste `_test.inlineChat`.
+ */
+export async function sendInlineFromEditor(
+  provider: ChatViewProvider,
+  editor: vscode.TextEditor,
+  instruction: string,
+): Promise<void> {
+  const item = editor.selection.isEmpty ? fileToPart(editor.document.uri) : selectionToPart(editor)
+  const anchor = inlineAnchor(editor)
+  await provider.sendInlineChat(item, instruction, [...anchor.candidates], anchor)
+}
+
+/** Âncora do editor para o pedido inline (T60): ficheiro + linha/coluna do cursor. */
+function inlineAnchor(editor: vscode.TextEditor): InlineAnchor {
+  return {
+    fsPath: editor.document.uri.fsPath,
+    line: editor.selection.active.line,
+    character: editor.selection.active.character,
+    candidates: [relativePath(editor.document.uri), editor.document.uri.fsPath],
+  }
 }
 
 /** O URI está dentro de alguma pasta do workspace pelo caminho real? (a guarda de T21/T22, com symlinks resolvidos desde a T32). */
@@ -422,7 +532,138 @@ async function runCodeAction(provider: ChatViewProvider, raw: unknown): Promise<
     payload.diagnostics.length === 1 && clampedFirst
       ? rangeToPart(document, toVscodeRange(clampedFirst))
       : fileToPart(uri)
-  await provider.sendCodeAction(item, text, agent, [payload.fileLabel, uri.fsPath])
+  // A mesma pré-visualização no editor do inline (T60): âncora = o cursor
+  // (ou o início do diagnóstico, sem selecção) no ficheiro do payload.
+  const active = vscode.window.visibleTextEditors.find(
+    (e) => e.document.uri.fsPath === uri.fsPath,
+  )
+  const anchor: InlineAnchor = {
+    fsPath: uri.fsPath,
+    line: active?.selection.active.line ?? clampedFirst?.startLine ?? 0,
+    character: active?.selection.active.character ?? clampedFirst?.startCharacter ?? 0,
+    candidates: [payload.fileLabel, uri.fsPath],
+  }
+  await provider.sendCodeAction(item, text, agent, [payload.fileLabel, uri.fsPath], anchor)
+}
+
+/**
+ * Terminal inline (T60): `Ctrl+I` com o terminal em foco. Captura o terminal
+ * activo ANTES da caixa; pede o pedido numa InputBox; gera um comando com o
+ * agente `plan` numa sessão temporária (modelo activo do chat e variante,
+ * apagada no fim, progresso cancelável) e deixa escolher no QuickPick:
+ * inserir (sem executar), executar (com confirmação modal do comando
+ * completo) ou copiar. Cancelar em qualquer passo pára tudo.
+ */
+async function terminalAsk(provider: ChatViewProvider): Promise<void> {
+  const terminal = vscode.window.activeTerminal
+  if (!terminal) {
+    void vscode.window.showInformationMessage("Abre um terminal primeiro.")
+    return
+  }
+  const request = await vscode.window.showInputBox({
+    prompt: "OpenCode: pedir comando para o terminal",
+    placeHolder: "O que queres correr?",
+    validateInput: (value) => (value.trim() === "" ? "Escreve um pedido." : undefined),
+  })
+  if (request === undefined) return
+  const text = request.trim()
+  if (text === "") return
+  // `shellPath` só existe em `TerminalOptions` (o `ExtensionTerminalOptions`
+  // não o tem): estreita com `in` antes de ler.
+  const creationOptions = terminal.creationOptions
+  const shellPath = "shellPath" in creationOptions ? creationOptions.shellPath : undefined
+  const shellBase = shellPath ? shellPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() : undefined
+  const shell =
+    (shellBase && shellBase.trim() !== "" ? shellBase.trim() : undefined) ??
+    (terminal.name && terminal.name.trim() !== "" ? terminal.name.trim() : undefined) ??
+    vscode.env.shell
+  const cwd =
+    terminal.shellIntegration?.cwd?.fsPath ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+  const prompt = buildTerminalPrompt(text, { shell, platform: process.platform, cwd })
+
+  let command: string | undefined
+  let cancelled = false
+  try {
+    command = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "OpenCode: a pedir o comando…",
+        cancellable: true,
+      },
+      async (_progress, token) => {
+        const controller = new AbortController()
+        const sub = token.onCancellationRequested(() => {
+          cancelled = true
+          controller.abort()
+        })
+        try {
+          const raw = await provider.generateTerminalCommand(prompt, controller.signal)
+          return extractSingleCommand(raw)
+        } finally {
+          sub.dispose()
+        }
+      },
+    )
+  } catch (err) {
+    // Cancelar é silencioso, qualquer que seja o erro que daí venha.
+    if (cancelled) return
+    void vscode.window.showErrorMessage(
+      `Não foi possível pedir o comando: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return
+  }
+  if (cancelled) return
+  if (command === undefined) {
+    void vscode.window.showErrorMessage(
+      "O modelo não devolveu um único comando numa linha. Tenta outra vez com um pedido mais directo.",
+    )
+    return
+  }
+
+  const stillOpen = (): boolean => vscode.window.terminals.includes(terminal)
+  type TerminalPick = vscode.QuickPickItem & { choice: "insert" | "run" | "copy" }
+  const picks: TerminalPick[] = stillOpen()
+    ? [
+        { label: "Inserir no terminal", detail: command, choice: "insert" },
+        { label: "Executar", detail: command, choice: "run" },
+        { label: "Copiar", detail: command, choice: "copy" },
+      ]
+    : [{ label: "Copiar", detail: command, choice: "copy" }]
+  const pick = await vscode.window.showQuickPick(picks, {
+    title: "Comando para o terminal",
+    placeHolder: command,
+    matchOnDetail: true,
+  })
+  if (!pick) return
+  if (pick.choice === "copy") {
+    await vscode.env.clipboard.writeText(command)
+    void vscode.window.showInformationMessage("Comando copiado.")
+    return
+  }
+  if (!stillOpen()) {
+    void vscode.window.showInformationMessage("O terminal fechou. O comando foi copiado para o clipboard.")
+    await vscode.env.clipboard.writeText(command)
+    return
+  }
+  if (pick.choice === "insert") {
+    terminal.show(true)
+    terminal.sendText(command, false)
+    return
+  }
+  // Executar: confirmação modal com o comando completo antes de qualquer envio.
+  const confirm = await vscode.window.showWarningMessage(
+    `Executar este comando no terminal?\n\n${command}`,
+    { modal: true },
+    "Executar",
+  )
+  if (confirm !== "Executar") return
+  if (!stillOpen()) {
+    void vscode.window.showInformationMessage("O terminal fechou. O comando foi copiado para o clipboard.")
+    await vscode.env.clipboard.writeText(command)
+    return
+  }
+  terminal.show(true)
+  terminal.sendText(command, true)
 }
 
 /** API `vscode.git` (só a parte usada aqui): repositórios e a caixa de input de cada um. */

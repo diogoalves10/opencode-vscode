@@ -71,18 +71,20 @@ export interface PromptArgs {
    */
   variant?: string
   /**
-   * Tool enable/disable map (T65): the SDK v1 prompt body declares
-   * `tools?: { [key: string]: boolean }`; `{ "*": false }` turns tools off
-   * for the auto-mode classifier session. Absent = server default.
-   */
-  tools?: Record<string, boolean>
-  /**
    * Instruções de estilo de saída (T70): texto do estilo activo da sessão,
    * enviado como campo `system` do corpo (`SessionPromptData.body.system`
    * do SDK v1, verificado). Só presente quando o estilo não é o "Padrão" —
    * nunca uma string vazia.
    */
   system?: string
+  /**
+   * Tool enable/disable map of the prompt body (SDK v1
+   * `SessionPromptData.body.tools`: tool id -> enabled). Only temporary
+   * sessions use it: the screenshot session (T68), to allow just the two
+   * Playwright tools, and the auto-mode classifier (T65), with
+   * `{ "*": false }` for no tools. Every other prompt omits it.
+   */
+  tools?: Record<string, boolean>
 }
 
 /** Argumentos de um comando do projeto (`session.command` do SDK v1). */
@@ -279,6 +281,13 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * saem daqui — não há outra leitura de `config.providers` na extensão.
    */
   providerCatalog(): Promise<ProviderCatalog>
+  /**
+   * Providers reduzidos a `{id, baseURL}` (T61): o `options.baseURL` de cada
+   * provider de `config.providers`, para a reserva das sugestões inline. A
+   * resposta crua pode trazer um `apiKey` nas options: ele nunca sai da
+   * bridge — só id e baseURL são mapeados (`providerSummaries`).
+   */
+  providerSummaries?(): Promise<Array<{ id: string; baseURL?: string }>>
   /**
    * `Config.instructions` entries of the server (`client.config.get()`,
    * SDK v1; T66): the instruction files/patterns the server loads, for the

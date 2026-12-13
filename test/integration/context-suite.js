@@ -68,7 +68,7 @@ const cancel = () => exec("workbench.action.closeQuickOpen");
 const failures = [];
 const ONLY = (process.env.OPENCODE_INT_STEP || "").trim();
 async function step(name, fn) {
-  if (ONLY && !name.includes(ONLY)) return;
+  if (ONLY && !ONLY.split(",").some((part) => name.includes(part))) return;
   try {
     await fn();
     console.log(`[integration] PASS ${name}`);
@@ -139,6 +139,7 @@ async function run() {
     await sleep(500);
     shot("d-quick-memory-restored.png");
     // The composer has the focus and holds the cancelled text: type the new note for real.
+    // VS Code closes a QuickPick when another app takes the focus: do not touch the PC here.
     keys("^a{#} usa tabs{ENTER}".replace("{#}", "#"));
     await sleep(2000);
     shot("d-quick-memory-typed.png");

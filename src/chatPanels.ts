@@ -28,6 +28,9 @@ export interface ConversationTestSnapshot {
 
 export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelState>, vscode.Disposable {
   static readonly viewType = "opencodeChat.panel"
+  /** Quick Chat (T60): viewType próprio, SEM serializador — um reload da
+   *  janela não traz de volta um separador efémero como conversa normal. */
+  static readonly quickViewType = "opencodeChat.quickPanel"
 
   private readonly panels = new Map<string, OpenPanel>()
 
@@ -40,7 +43,7 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
     // Título do separador = título da sessão: sempre que a conversa do
     // painel muda de sessão ou aprende o título, refresca-se o título dele.
     this.runtime.onSessionChanged = (controller) => {
-      if (controller.kind === "panel") void this.refreshTitle(controller)
+      if (controller.kind === "panel" || controller.kind === "quick") void this.refreshTitle(controller)
     }
     // T47: um ramo ("Ramificar aqui"/ao fim do fork) pode abrir num separador.
     this.runtime.openSessionInEditor = (sessionID, title) =>
@@ -160,11 +163,61 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
     return controller
   }
 
+  /**
+   * Quick Chat (T60): abre uma conversa efémera nova num separador próprio
+   * (`opencodeChat.quickPanel`, sem serializador — um reload não a repõe).
+   * O controlador difere só no `kind`: nasce efémero e a sessão que criar é
+   * apagada ao fechar, a menos que o utilizador clique "Manter".
+   */
+  async openQuickChat(): Promise<ConversationController> {
+    const column = vscode.window.activeTextEditor
+      ? vscode.ViewColumn.Beside
+      : vscode.ViewColumn.Active
+    const panel = vscode.window.createWebviewPanel(
+      ChatPanelManager.quickViewType,
+      "Chat rápido",
+      column,
+      {
+        enableScripts: true,
+        localResourceRoots: [this.mediaRoot],
+        retainContextWhenHidden: true,
+      },
+    )
+    const controller = this.adoptPanel(panel, {})
+    panel.reveal(column, false)
+    return controller
+  }
+
   /** Último separador aberto (para os comandos internos de teste). */
   latestPanelController(): ConversationController | undefined {
     let latest: ConversationController | undefined
     for (const entry of this.panels.values()) latest = entry.controller
     return latest
+  }
+
+  /** O controlador do separador com este id (para os comandos internos de teste, T60). */
+  panelController(id: string): ConversationController | undefined {
+    return this.panels.get(id)?.controller
+  }
+
+  /** Fecha um separador pelo id (para os comandos internos de teste, T60). */
+  closePanel(id: string): void {
+    this.panels.get(id)?.panel.dispose()
+  }
+
+  /** Fotografia das quick chats abertas (comandos internos de teste, T60). */
+  quickChatsSnapshot(): Array<{ id: string; sessionID?: string; created: string[]; kept: boolean }> {
+    const out: Array<{ id: string; sessionID?: string; created: string[]; kept: boolean }> = []
+    for (const entry of this.panels.values()) {
+      if (entry.panel.viewType !== ChatPanelManager.quickViewType) continue
+      out.push({
+        id: entry.controller.id,
+        ...(entry.controller.activeSessionID ? { sessionID: entry.controller.activeSessionID } : {}),
+        created: entry.controller.quickCreatedSessionIDs(),
+        kept: !entry.controller.quickEphemeral,
+      })
+    }
+    return out
   }
 
   /** Fotografia de todas as conversas (só testes de integração T42). */
@@ -207,8 +260,11 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
     panel.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] }
     panel.iconPath = this.iconPath
     const id = `panel-${randomUUID()}`
+    const isQuick = panel.viewType === ChatPanelManager.quickViewType
     const controller = this.runtime.createController(id, {
-      kind: "panel",
+      kind: isQuick ? "quick" : "panel",
+      // (o kind "quick" só existe para este viewType; os outros painéis
+      // continuam "panel" e nunca são efémeros)
       initialSessionID: state.sessionID,
       focus: () => panel.reveal(panel.viewColumn, false),
       isVisible: () => panel.visible,
@@ -216,7 +272,10 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
       onFocused: () => this.runtime.noteFocusedController(id),
     })
     this.panels.set(id, { panel, controller })
-    panel.title = panelTitle(controller.sessionTitle, state.sessionID)
+    // Quick Chat (T60): título fixo "Chat rápido" (não o da sessão efémera).
+    panel.title = isQuick
+      ? "Chat rápido"
+      : panelTitle(controller.sessionTitle, state.sessionID)
     panel.webview.html = controller.renderHtml(panel.webview, mediaRoot)
     controller.attachWebview(panel.webview)
     panel.onDidChangeViewState(() => {
@@ -239,6 +298,13 @@ export class ChatPanelManager implements vscode.WebviewPanelSerializer<PanelStat
   private async refreshTitle(controller: ConversationController): Promise<void> {
     const entry = this.panels.get(controller.id)
     if (!entry) return
+    // Quick Chat (T60): enquanto efémera, o título é fixo; depois do
+    // "Manter" (`quickEphemeral` false) passa a ser o título da sessão,
+    // como nos outros separadores.
+    if (entry.panel.viewType === ChatPanelManager.quickViewType && controller.quickEphemeral) {
+      entry.panel.title = "Chat rápido"
+      return
+    }
     if (!controller.sessionTitle) {
       const sid = controller.activeSessionID ?? controller.desiredInitialSession()
       if (sid) {

@@ -97,6 +97,9 @@
     // working set (T37): recolhida por omissão, expande para a lista.
     changes: [],
     changesOpen: false,
+    // Comentários pendentes nos diffs (T69): o número vem da extensão
+    // (`diffComments`); > 0 mostra o botão "Enviar comentários (N)".
+    diffCommentsCount: 0,
     // Diff inline (T37): blocos já mantidos/desfeitos (recolhidos a uma
     // linha, por id de part), cliques Manter/Desfazer à espera da
     // confirmação da extensão (`fileChanges` sem o ficheiro) e blocos com
@@ -158,6 +161,11 @@
     outputStyleID: "",
     outputStyleLabel: "",
     statusLineText: "",
+    // Voz (T71): gravação do ditado (vem só da extensão em
+    // `dictationState`, nunca um palpite daqui) e leitura em voz alta
+    // deste webview (que turno está a ler; um de cada vez).
+    dictationRecording: false,
+    speakingTurnID: "",
     // Respostas marcadas (T50): a lista da sessão vem da extensão
     // (`bookmarks`, substitui a anterior); aqui só se marca o turno e se
     // mantém o botão "Desmarcar". Turnos hoje sem barra (ainda a chegar)
@@ -174,6 +182,10 @@
     // extensão. Não entra no estado guardado da vista: a extensão
     // repõe-a no `init`/reposição (planReview, substitui a anterior).
     planReview: null,
+    // Quick Chat (T60): a barra efémera aparece só quando a extensão manda
+    // `quickChat` com `quick: true` (esta conversa é uma quick chat); o
+    // "Manter" pede `keepQuickChat` e a extensão confirma com `quick: false`.
+    quickChat: false,
     // T59: cartão de pergunta lateral (/btw) acima do compositor; a
     // fotografia vem da extensão (`sideQuestion`, substitui a anterior).
     sideQuestion: null,
@@ -256,6 +268,233 @@
     return typeof text === "string" && text.trimStart().startsWith("!")
   }
 
+  // ---------- voz (T71; duplica src/core/voice.ts: JS puro sem imports) ----------
+  // A extracção do texto de leitura (Markdown -> fala), os pedaços de
+  // ≤200 chars, a escolha da voz pt-PT/pt/predefinida e a regra de
+  // inserção do ditado no cursor vivem no núcleo; aqui repetem-se
+  // porque o webview não importa módulos. Manter em sincronia.
+  // BEGIN VOICE COPY
+  const SPEECH_CHUNK_MAX_JS = 200
+  function dropCodeBlocksJs(text) {
+    const lines = text.split("\n")
+    const kept = []
+    let fence = ""
+    let inIndented = false
+    let prevBlank = true
+    let listOpen = false
+    for (const line of lines) {
+      if (fence) {
+        const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)
+        if (close && close[1][0] === fence[0] && close[1].length >= fence.length) {
+          fence = ""
+          prevBlank = true
+          listOpen = false
+        }
+        continue
+      }
+      const open = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (open && !(open[1][0] === "`" && open[2].indexOf("`") >= 0)) {
+        fence = open[1]
+        inIndented = false
+        prevBlank = true
+        listOpen = false
+        continue
+      }
+      const isListItem = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.test(line)
+      const indented = line.trim() !== "" && /^(\t| {4})/.test(line)
+      if (indented && (prevBlank || inIndented) && !listOpen) {
+        inIndented = true
+        prevBlank = false
+        continue
+      }
+      if (line.trim() === "" && inIndented) {
+        inIndented = false
+        prevBlank = true
+        kept.push(line)
+        continue
+      }
+      inIndented = false
+      if (line.trim() === "") {
+        prevBlank = true
+        kept.push(line)
+        continue
+      }
+      if (!indented && !isListItem) listOpen = false
+      else listOpen = true
+      prevBlank = false
+      kept.push(line)
+    }
+    return kept.join("\n")
+  }
+  function isBlockOpeningJs(line) {
+    return (
+      /^[ \t]{0,3}#{1,6}[ \t]+/.test(line) ||
+      /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.test(line) ||
+      /^[ \t]*\|/.test(line)
+    )
+  }
+  function isTableSeparatorJs(line) {
+    return /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/.test(line)
+  }
+  function endBlocksWithStopsJs(text) {
+    return text
+      .split("\n")
+      .map((line) => {
+        if (!isBlockOpeningJs(line) || isTableSeparatorJs(line)) return line
+        let body = line.replace(/[ \t]+$/, "")
+        body = body.replace(/(\|)\s*$/, "$1")
+        if (body === "" || /[.!?…:;]["»”)]*\|?\s*$/.test(body)) return line
+        if (body.endsWith("|")) body = body.slice(0, -1).replace(/[ \t]+$/, "") + ". |"
+        else body = body + "."
+        return body
+      })
+      .join("\n")
+  }
+  const CODE_OPEN_JS = "\uE000"
+  const CODE_CLOSE_JS = "\uE002"
+  function protectInlineCodeJs(text) {
+    const spans = []
+    const out = text.replace(/`([^`\n]+)`/g, (_m, inner) => {
+      spans.push(inner)
+      return CODE_OPEN_JS + String(spans.length - 1) + CODE_CLOSE_JS
+    })
+    return { text: out, spans }
+  }
+  function restoreInlineCodeJs(text, spans) {
+    return text.replace(/\uE000(\d+)\uE002/g, (_m, n) => spans[Number(n)] || "")
+  }
+  function stripEmphasisMarksJs(text) {
+    let out = text
+    out = out.replace(/(^|[\s(["'«“‘])([*_]{1,3})(?=\S)([^*\n]+?)\2(?=$|[\s)\]"'»”’.,;:!?])/g, "$1$3")
+    out = out.replace(/(\*\*\*|___)([^\n]+?)\1/g, "$2")
+    out = out.replace(/(\*\*|__)([^\n]+?)\1/g, "$2")
+    out = out.replace(/~~([^\n]+?)~~/g, "$1")
+    return out
+  }
+  function decodeHtmlEntitiesJs(text) {
+    return text
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&amp;/gi, "&")
+  }
+  function speechTextFromMarkdownJs(input) {
+    if (typeof input !== "string" || input === "") return ""
+    let text = input.replace(/\r\n?/g, "\n")
+    text = dropCodeBlocksJs(text)
+    text = endBlocksWithStopsJs(text)
+    const protectedCode = protectInlineCodeJs(text)
+    text = protectedCode.text
+    text = text.replace(/<!--[\s\S]*?-->/g, " ")
+    text = text.replace(/^\s*\[[^\]]+\]:\s*\S+.*$/gm, " ")
+    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    text = text.replace(/!\[([^\]]*)\]\[[^\]]*\]/g, "$1")
+    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    text = text.replace(/\[([^\]]+)\]\[[^\]]*\]/g, "$1")
+    text = text.replace(/<[a-z][a-z0-9+.-]*:[^>\s]*>/gi, " ")
+    text = text.replace(/<[^>\s]+@[^>\s]+>/g, " ")
+    text = text.replace(/\bhttps?:\/\/[^\s<>\]]+/gi, " ")
+    text = text.replace(/\bwww\.[^\s<>\]]+/gi, " ")
+    text = text.replace(/<\/?[a-z][^>]*>/gi, "")
+    text = decodeHtmlEntitiesJs(text)
+    text = text.replace(/\[([^\]\n]+)\]/g, "$1")
+    text = text.replace(/^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$/gm, " ")
+    text = text.replace(/^[ \t]*=+[ \t]*$/gm, " ")
+    text = text.replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, "")
+    text = text.replace(/^[ \t]{0,3}#{1,6}[ \t]*$/gm, " ")
+    text = text.replace(/^[ \t]{0,3}>[ \t]?/gm, "")
+    text = text.replace(/^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$/gm, " ")
+    text = text.replace(/\|/g, " ")
+    text = text.replace(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gm, "")
+    text = stripEmphasisMarksJs(text)
+    text = text.replace(/`/g, "")
+    text = restoreInlineCodeJs(text, protectedCode.spans)
+    return text.replace(/\s+/g, " ").trim()
+  }
+  function splitSentencesJs(text) {
+    const out = []
+    let start = 0
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (ch !== "." && ch !== "!" && ch !== "?" && ch !== "…") continue
+      let j = i
+      while (j < text.length && ".!?…".indexOf(text[j]) >= 0) j++
+      while (j < text.length && "\"»”)".indexOf(text[j]) >= 0) j++
+      if (j >= text.length || /\s/.test(text[j])) {
+        const piece = text.slice(start, j).trim()
+        if (piece) out.push(piece)
+        start = j
+        i = j - 1
+      } else {
+        i = j - 1
+      }
+    }
+    const tail = text.slice(start).trim()
+    if (tail) out.push(tail)
+    return out
+  }
+  function speechChunksJs(text, maxLength) {
+    if (typeof text !== "string") return []
+    const max =
+      typeof maxLength === "number" && Number.isFinite(maxLength) && maxLength > 0
+        ? Math.floor(maxLength)
+        : SPEECH_CHUNK_MAX_JS
+    const clean = text.replace(/\s+/g, " ").trim()
+    if (clean === "") return []
+    if (clean.length <= max) return [clean]
+    const pieces = []
+    for (const sentence of splitSentencesJs(clean)) {
+      let rest = sentence
+      while (rest.length > max) {
+        let cut = rest.lastIndexOf(" ", max)
+        if (cut <= 0) cut = max
+        const piece = rest.slice(0, cut).trim()
+        if (piece) pieces.push(piece)
+        rest = rest.slice(cut).trim()
+      }
+      if (rest) pieces.push(rest)
+    }
+    const chunks = []
+    let current = ""
+    for (const piece of pieces) {
+      if (current === "") current = piece
+      else if (current.length + 1 + piece.length <= max) current += " " + piece
+      else {
+        chunks.push(current)
+        current = piece
+      }
+    }
+    if (current) chunks.push(current)
+    return chunks
+  }
+  function voiceLangJs(voice) {
+    return voice && typeof voice.lang === "string" ? voice.lang.replace(/_/g, "-").toLowerCase() : ""
+  }
+  function pickSpeechVoiceJs(voices) {
+    const list = Array.isArray(voices) ? voices.filter((v) => !!v && typeof v === "object") : []
+    const ptPT = list.find((v) => voiceLangJs(v).startsWith("pt-pt"))
+    if (ptPT) return ptPT
+    const pt = list.find((v) => {
+      const lang = voiceLangJs(v)
+      return lang === "pt" || lang.startsWith("pt-")
+    })
+    if (pt) return pt
+    return list.find((v) => v.default === true) || list[0]
+  }
+  function dictatedInsertionJs(beforeCaret, dictated, afterCaret) {
+    if (typeof dictated !== "string") return ""
+    const text = dictated.trim()
+    if (text === "") return ""
+    const tail = typeof beforeCaret === "string" ? beforeCaret : ""
+    const head = typeof afterCaret === "string" ? afterCaret : ""
+    let out = tail === "" || /\s$/.test(tail) ? text : " " + text
+    if (head !== "" && !/[\s.,;:!?…)\]"'»”’]/.test(head[0])) out += " "
+    return out
+  }
+  // END VOICE COPY
+
   // ---------- pergunta lateral /btw (T59; duplica src/core/sideQuestions.ts) ----------
   // Só a formatação da citação para o compositor ("Perguntar sobre isto"):
   // prefixa /btw e cada linha com "> ", apara as pontas em branco e corta
@@ -313,6 +552,14 @@
     if (folded === "terminal") return { kind: "terminal" }
     if (folded === "problemas") return { kind: "problems", scope: "active" }
     if (folded === "problemas:todos") return { kind: "problems", scope: "workspace" }
+    // T68: `@browser` (imediato, duplica src/core/browser.ts) e
+    // `@browser:<https URL>` (fecha com Espaço/Enter, sem consulta:
+    // `addBrowserUrlChip` valida e pede o estado do MCP na extensão).
+    if (folded === "browser") return { kind: "browser" }
+    if (folded.startsWith("browser:")) {
+      const url = text.slice(text.indexOf(":") + 1).trim()
+      if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) return { kind: "browserUrl", url }
+    }
     if (folded.startsWith("url:")) {
       const url = text.slice(text.indexOf(":") + 1).trim()
       if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) return { kind: "url", url }
@@ -325,6 +572,7 @@
     if (kind === "terminal") return ">_"
     if (kind === "problems" || kind === "problemsAll") return "⚠"
     if (kind === "url") return "🔗"
+    if (kind === "browser") return "🌐"
     return "📄"
   }
   function chipIconJs(kind) {
@@ -333,6 +581,7 @@
     if (kind === "terminal") return ">_"
     if (kind === "problems") return "⚠"
     if (kind === "url") return "🔗"
+    if (kind === "browser") return "🌐"
     if (kind === "image") return "🖼"
     if (kind === "selection") return "✂"
     return "📄"
@@ -1394,7 +1643,10 @@
   const newBtn = h("button", "icon-btn", "Nova")
   newBtn.type = "button"
   newBtn.title = "Nova sessão"
-  newBtn.addEventListener("click", () => post({ type: "newSession" }))
+  newBtn.addEventListener("click", () => {
+    stopSpeaking()
+    post({ type: "newSession" })
+  })
   const sessionsBtn = h("button", "icon-btn", "Sessões")
   sessionsBtn.type = "button"
   sessionsBtn.title = "Sessões"
@@ -1520,6 +1772,8 @@
   redoBtn.title = "Refazer as mensagens revertidas (pede confirmação)"
   redoBtn.addEventListener("click", () => {
     if (!S.canRedo || S.busy) return
+    // Leitura (T71): refazer repõe mensagens; pára qualquer leitura.
+    stopSpeaking()
     post({ type: "redoRevert" })
   })
   redoWrap.append(redoText, redoBtn)
@@ -1598,6 +1852,17 @@
   attachBtn.title = "Anexar ficheiro (abre o menu do @)"
   attachBtn.setAttribute("aria-label", "Anexar ficheiro")
   attachBtn.addEventListener("click", () => openAttachMenu())
+  // Microphone (T71): compact, works at 270 px. The recording state
+  // comes only from the extension (`dictationState`); the click just
+  // toggles, and never steals the composer's text.
+  const micBtn = h("button", "composer-btn composer-mic", "🎤")
+  micBtn.type = "button"
+  micBtn.title = "Ditar por voz"
+  micBtn.setAttribute("aria-label", "Ditar por voz")
+  micBtn.setAttribute("aria-pressed", "false")
+  micBtn.addEventListener("click", () =>
+    post({ type: "toggleDictation", recording: S.dictationRecording === true }),
+  )
   const slashBtn = h("button", "composer-btn", "/")
   slashBtn.type = "button"
   slashBtn.title = "Comandos de barra"
@@ -1737,9 +2002,22 @@
   // com o agente ocupado (updateSend) e nunca sai da vista.
   const sendWrap = h("span", "composer-send-wrap")
   sendWrap.append(modeWrap, sendMenuBtn, sendBtn, sendPop)
-  composerBar.append(attachBtn, slashBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, tasksWrap, agentWrap, styleStatusWrap, sendWrap)
+  composerBar.append(attachBtn, slashBtn, micBtn, sessionTimeEl, agentsPill, modelPill, effortWrap, graphWrap, mcpWrap, tasksWrap, agentWrap, styleStatusWrap, sendWrap)
   footer.append(shellChip, input, agentsPop, composerBar)
-  app.append(header, usageWrap, list, planReviewWrap, redoWrap, findWrap, sideCardWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
+  // Barra da quick chat (T60): só quando a extensão manda `quickChat` com
+  // `quick: true` — texto via textContent, "Manter" pede `keepQuickChat`.
+  const quickBar = h("div", "quick-bar hidden")
+  const quickText = h("span", "quick-text", "Chat rápido: a sessão é apagada ao fechar")
+  const quickKeepBtn = h("button", "btn secondary quick-keep", "Manter")
+  quickKeepBtn.type = "button"
+  quickKeepBtn.title = "Manter a sessão depois de fechar (deixa de ser efémera)"
+  quickKeepBtn.setAttribute("aria-label", "Manter a sessão do chat rápido")
+  quickKeepBtn.addEventListener("click", () => post({ type: "keepQuickChat" }))
+  quickBar.append(quickText, quickKeepBtn)
+  function renderQuickBar() {
+    quickBar.classList.toggle("hidden", S.quickChat !== true)
+  }
+  app.append(header, quickBar, usageWrap, list, planReviewWrap, redoWrap, findWrap, sideCardWrap, chipsRow, implicitRow, changesWrap, todosWrap, queueWrap, slashMenu, mentionMenu, footer)
 
   // ---------- estado UI ----------
   function agentCleanName(v) {
@@ -2589,6 +2867,8 @@
     closeSendPop(false)
   })
   function sendSlash(name, args) {
+    // Leitura (T71): /undo e /redo podem remover o turno a ler.
+    if (name === "undo" || name === "redo" || name === "new") stopSpeaking()
     post({ type: "slash", name, args: args || "", modelID: S.model, agent: S.agent || "build" })
     // O comando enviado apaga também o rascunho guardado pelo botão `/` (T35).
     S.slashButtonDraft = null
@@ -2834,10 +3114,24 @@
   function chooseMention(indexOrPath) {
     const fragment = currentMention()
     if (!fragment) return false
-    // @url:<https URL> fechado com Espaço/Enter anexa sem consulta.
+    // @url:<https URL> e @browser:<https URL> fechados com Espaço/Enter
+    // anexam sem consulta (a extensão valida e, no browser, lê o MCP).
     const parsed = parseMentionQueryJs(fragment.query)
     if (parsed.kind === "url") {
       post({ type: "addUrlChip", url: parsed.url })
+      input.value = removeMentionFragment(input.value, fragment)
+      resetMention()
+      input.focus()
+      try {
+        input.setSelectionRange(fragment.start, fragment.start)
+      } catch (e) {}
+      autosize()
+      updateSend()
+      renderSlashMenu()
+      return true
+    }
+    if (parsed.kind === "browserUrl") {
+      post({ type: "addBrowserUrlChip", url: parsed.url })
       input.value = removeMentionFragment(input.value, fragment)
       resetMention()
       input.focus()
@@ -2856,7 +3150,14 @@
       entry = items.find((it) => it.value === indexOrPath) || items[Math.min(S.mentionIndex, items.length - 1)]
     } else entry = items[Math.min(S.mentionIndex, items.length - 1)]
     if (!entry) return false
-    if (entry.kind === "file" && typeof entry.value === "string" && /^https?:\/\//i.test(entry.value)) {
+    // T68: item browser — com `value` (URL de `@browser:<URL>`) anexa já;
+    // sem `value` (o `@browser` imediato) a extensão pede o URL. O `kind`
+    // tipado substitui a comparação com o texto `detail` em pt-PT (item 7).
+    if (entry.kind === "browser" && entry.value) {
+      post({ type: "addBrowserUrlChip", url: entry.value })
+    } else if (entry.kind === "browser") {
+      post({ type: "addBrowserChip" })
+    } else if (entry.kind === "file" && typeof entry.value === "string" && /^https?:\/\//i.test(entry.value)) {
       post({ type: "addUrlChip", url: entry.value })
     } else if (entry.kind === "file") {
       post({ type: "addFileChip", path: entry.value || entry.label || "" })
@@ -2970,10 +3271,11 @@
         return
       }
       if (e.key === "Enter" || e.key === "Tab" || e.key === " ") {
-        // T58: Espaço fecha `@url:<https URL>` (e escolhe o item activo).
+        // T58/T68: Espaço fecha `@url:<https URL>` e `@browser:<https URL>`
+        // (e escolhe o item activo).
         const frag = currentMention()
         const parsedUrl = frag ? parseMentionQueryJs(frag.query) : { kind: "search" }
-        if (e.key === " " && parsedUrl.kind !== "url") {
+        if (e.key === " " && parsedUrl.kind !== "url" && parsedUrl.kind !== "browserUrl") {
           // Espaço normal segue para o texto; só fecha o URL.
         } else {
           e.preventDefault()
@@ -2982,13 +3284,13 @@
         }
       }
     }
-    // T58: `@url:` fechado com Espaço/Enter mesmo sem menu aberto (a query
-    // pode estar a ser escrita sem resposta ainda).
+    // T58/T68: `@url:` e `@browser:` fechados com Espaço/Enter mesmo sem
+    // menu aberto (a query pode estar a ser escrita sem resposta ainda).
     if ((e.key === " " || e.key === "Enter") && !e.shiftKey) {
       const frag = currentMention()
       if (frag) {
         const parsedUrl = parseMentionQueryJs(frag.query)
-        if (parsedUrl.kind === "url") {
+        if (parsedUrl.kind === "url" || parsedUrl.kind === "browserUrl") {
           e.preventDefault()
           chooseMention()
           return
@@ -3646,6 +3948,13 @@
   // diff na extensão; "Manter" tira da lista; "Desfazer" repõe o conteúdo
   // de antes só desse ficheiro (a extensão confirma antes de escrever).
   function renderChanges() {
+    // T69: keep keyboard focus on the same file's checkbox when the DOM
+    // is rebuilt (a checkbox click republishes the list).
+    const activeEl = document.activeElement
+    const focusFile =
+      activeEl && activeEl.classList && activeEl.classList.contains("change-reviewed")
+        ? activeEl.getAttribute("data-file")
+        : null
     const items = (Array.isArray(S.changes) ? S.changes : []).filter(
       (it) => it && typeof it.file === "string" && it.file,
     )
@@ -3657,9 +3966,11 @@
     changesWrap.textContent = ""
     let totalAdd = 0
     let totalDel = 0
+    let reviewedCount = 0
     for (const it of items) {
       totalAdd += typeof it.additions === "number" && it.additions > 0 ? Math.floor(it.additions) : 0
       totalDel += typeof it.deletions === "number" && it.deletions > 0 ? Math.floor(it.deletions) : 0
+      if (it.reviewed === true) reviewedCount++
     }
     // Barra do working set (T37, substitui o painel "Alterações" do T20):
     // uma linha recolhível por cima do compositor com os totais e as
@@ -3680,10 +3991,17 @@
     const totals = h("span", "change-stats working-set-totals")
     totals.append(h("span", "change-add", "+" + totalAdd), h("span", "change-del", "−" + totalDel))
     toggle.append(totals)
+    if (reviewedCount > 0) {
+      toggle.append(h("span", "change-reviewed-count", reviewedCount + " de " + items.length + " revistos"))
+    }
     toggle.addEventListener("click", () => {
       S.changesOpen = !S.changesOpen
       renderChanges()
     })
+    const viewAllBtn = h("button", "btn secondary working-set-action", "Ver todas")
+    viewAllBtn.type = "button"
+    viewAllBtn.title = "Ver todas as alterações da sessão"
+    viewAllBtn.addEventListener("click", () => post({ type: "viewAllChanges" }))
     const keepAllBtn = h("button", "btn secondary working-set-action", "Manter tudo")
     keepAllBtn.type = "button"
     keepAllBtn.title = "Tirar todos os ficheiros da lista, sem desfazer nada"
@@ -3694,17 +4012,49 @@
     undoAllBtn.disabled = S.busy
     undoAllBtn.addEventListener("click", () => post({ type: "undoAllFileChanges" }))
     const headActions = h("span", "working-set-actions")
-    headActions.append(keepAllBtn, undoAllBtn)
+    headActions.append(viewAllBtn, keepAllBtn, undoAllBtn)
+    if (typeof S.diffCommentsCount === "number" && S.diffCommentsCount > 0) {
+      const sendCommentsBtn = h(
+        "button",
+        "btn secondary working-set-action",
+        "Enviar comentários (" + S.diffCommentsCount + ")",
+      )
+      sendCommentsBtn.type = "button"
+      sendCommentsBtn.title = "Enviar os comentários dos diffs ao agente"
+      sendCommentsBtn.addEventListener("click", () => post({ type: "sendDiffComments" }))
+      headActions.append(sendCommentsBtn)
+    }
     headRow.append(toggle, headActions)
     bar.append(headRow)
     if (S.changesOpen) {
-      const ul = h("ul", "change-list")
-      for (const it of items) {
+      // T69: test files grouped at the end under "Testes" — only when
+      // there are test files AND other files. `isTest` is decided in the
+      // extension; this only renders the flag.
+      const others = items.filter((it) => it.isTest !== true)
+      const tests = items.filter((it) => it.isTest === true)
+      const renderItem = (it) => {
         const add = typeof it.additions === "number" && it.additions > 0 ? Math.floor(it.additions) : 0
         const del = typeof it.deletions === "number" && it.deletions > 0 ? Math.floor(it.deletions) : 0
-        const li = h("li", "change-item")
+        const reviewed = it.reviewed === true
+        const li = h("li", reviewed ? "change-item change-item-reviewed" : "change-item")
+        // T69: reviewed files collapse — checkbox, stats and name only.
+        const checkbox = h("input", "change-reviewed")
+        checkbox.type = "checkbox"
+        checkbox.checked = reviewed
+        checkbox.setAttribute("aria-label", "Revisto: " + it.file)
+        checkbox.setAttribute("data-file", it.file)
+        checkbox.title = "Revisto"
+        checkbox.addEventListener("change", () => {
+          post({ type: "setFileReviewed", file: it.file, reviewed: checkbox.checked === true })
+        })
+        li.append(checkbox)
         const stats = h("span", "change-stats")
         stats.append(h("span", "change-add", "+" + add), h("span", "change-del", "-" + del))
+        li.append(stats)
+        if (reviewed) {
+          li.append(h("span", "change-file", it.file))
+          return li
+        }
         const actions = h("span", "change-actions")
         const viewBtn = h("button", "btn secondary change-action", "Ver diff")
         viewBtn.type = "button"
@@ -3725,15 +4075,27 @@
         undoBtn.disabled = S.busy || undoConflicts
         undoBtn.addEventListener("click", () => post({ type: "undoFileChange", file: it.file }))
         actions.append(viewBtn, keepBtn, undoBtn)
-        li.append(stats)
         if (it.isNew === true) li.append(h("span", "inline-diff-new", "novo"))
         li.append(h("span", "change-file", it.file), actions)
-        ul.append(li)
+        return li
       }
+      const ul = h("ul", "change-list")
+      for (const it of others) ul.append(renderItem(it))
+      if (tests.length > 0 && others.length > 0) {
+        const sub = h("li", "change-tests-heading")
+        sub.append(h("span", "change-tests-label", "Testes"))
+        ul.append(sub)
+      }
+      for (const it of tests) ul.append(renderItem(it))
       bar.append(ul)
     }
     changesWrap.append(bar)
     changesWrap.classList.remove("hidden")
+    // T69: restore focus to the same file's checkbox after the repaint.
+    if (focusFile) {
+      const again = changesWrap.querySelector('.change-reviewed[data-file="' + CSS.escape(String(focusFile)) + '"]')
+      if (again && typeof again.focus === "function") again.focus()
+    }
   }
 
   // ---------- fila de mensagens (T18/T55) ----------
@@ -4068,6 +4430,8 @@
     const ref = entry && entry.ref ? entry.ref : null
     const messageID = box.dataset.messageId || (ref && ref.id) || ""
     if (!messageID) return
+    // Leitura (T71): voltar a um ponto pode remover o turno a ler.
+    stopSpeaking()
     if (variant === "codeAndConversation") {
       post({ type: "revertToMessage", messageID })
     } else {
@@ -4238,14 +4602,216 @@
     const bookmarkBtn = h("button", "btn secondary turn-bookmark-btn msg-action-btn", "Marcar")
     bookmarkBtn.type = "button"
     bookmarkBtn.addEventListener("click", () => post({ type: "toggleBookmark", messageID }))
-    bar.append(copyBtn, bookmarkBtn)
+    // Read aloud (T71): one reading at a time, through the operating
+    // system's speechSynthesis; hidden when speech is unavailable
+    // (no API or no voices), with a pt-PT notice on click otherwise.
+    const speakBtn = h("button", "btn secondary turn-speak-btn msg-action-btn", "Ler em voz alta")
+    speakBtn.type = "button"
+    speakBtn.title = "Ler esta resposta em voz alta"
+    speakBtn.setAttribute("aria-label", "Ler em voz alta")
+    speakBtn.setAttribute("aria-pressed", "false")
+    speakBtn.addEventListener("click", () => toggleSpeakTurn(messageID))
+    bar.append(copyBtn, bookmarkBtn, speakBtn)
+    if (!speechAvailable()) speakBtn.classList.add("hidden")
     block.append(bar)
-    entry = { bar, copyBtn, bookmarkBtn }
+    entry = { bar, copyBtn, bookmarkBtn, speakBtn }
     S.turnActions.set(messageID, entry)
     const createdAt = S.turnCreatedAt.get(messageID)
     if (createdAt !== undefined) block.title = formatMessageTime(createdAt)
     refreshTurnBookmarkUI(messageID)
+    refreshSpeakUI(messageID)
     return entry
+  }
+
+  // ---------- leitura em voz alta (T71) ----------
+  // Text is the raw Markdown of the turn's `text` parts (not the
+  // rendered DOM; no reasoning, no tools), converted by the copy of
+  // `src/core/voice.ts` above and read in chunks of ≤200 chars with
+  // the pt-PT (then pt, then default) voice. One reading at a time:
+  // a second click on the same turn, a click on another turn, a new
+  // session or a speech error stops it.
+  let speechSeq = 0
+  // Chromium garbage-collects unreferenced utterances (then `onend`
+  // never fires and the button sticks on "Parar leitura"): keep the
+  // current utterances referenced here until they end or are cancelled.
+  let liveUtterances = []
+  function speechSynthesisApi() {
+    try {
+      return typeof window !== "undefined" && "speechSynthesis" in window ? window.speechSynthesis : undefined
+    } catch (e) {
+      return undefined
+    }
+  }
+  let speechVoicesCache = []
+  function speechVoices() {
+    const api = speechSynthesisApi()
+    if (!api || typeof api.getVoices !== "function") return []
+    try {
+      const voices = api.getVoices()
+      if (Array.isArray(voices)) speechVoicesCache = voices
+      return speechVoicesCache
+    } catch (e) {
+      return speechVoicesCache
+    }
+  }
+  function speechAvailable() {
+    const api = speechSynthesisApi()
+    if (!api) return false
+    if (typeof SpeechSynthesisUtterance === "undefined") return false
+    return speechVoices().length > 0
+  }
+  function refreshSpeakUI(messageID) {
+    const entry = S.turnActions.get(messageID)
+    if (!entry || !entry.speakBtn) return
+    const speaking = S.speakingTurnID === messageID
+    entry.speakBtn.textContent = speaking ? "Parar leitura" : "Ler em voz alta"
+    entry.speakBtn.title = speaking ? "Parar a leitura" : "Ler esta resposta em voz alta"
+    entry.speakBtn.setAttribute("aria-label", speaking ? "Parar leitura" : "Ler em voz alta")
+    entry.speakBtn.setAttribute("aria-pressed", speaking ? "true" : "false")
+    entry.speakBtn.classList.toggle("hidden", !speechAvailable())
+  }
+  function refreshAllSpeakUI() {
+    for (const messageID of S.turnActions.keys()) refreshSpeakUI(messageID)
+  }
+  function turnRawMarkdown(messageID) {
+    const texts = []
+    for (const entry of S.parts.values()) {
+      if (!entry || !entry.part) continue
+      if (entry.part.type !== "text" || entry.part.messageID !== messageID) continue
+      if (typeof entry.part.text === "string") texts.push(entry.part.text)
+    }
+    return texts.join("\n\n")
+  }
+  function stopSpeaking() {
+    speechSeq++
+    S.speakingTurnID = ""
+    liveUtterances = []
+    const api = speechSynthesisApi()
+    if (api && typeof api.cancel === "function") {
+      try {
+        api.cancel()
+      } catch (e) {
+        // Cancel failing is not worth a notice; the UI already stopped.
+      }
+    }
+    refreshAllSpeakUI()
+  }
+  function toggleSpeakTurn(messageID) {
+    if (typeof messageID !== "string" || messageID === "") return
+    if (S.speakingTurnID === messageID) {
+      stopSpeaking()
+      return
+    }
+    const api = speechSynthesisApi()
+    if (!api || typeof SpeechSynthesisUtterance === "undefined") {
+      notice("error-notice", "A leitura em voz alta não está disponível neste ambiente.")
+      return
+    }
+    const voices = speechVoices()
+    if (voices.length === 0) {
+      notice("error-notice", "Não há vozes de leitura disponíveis neste ambiente.")
+      return
+    }
+    stopSpeaking()
+    const text = speechTextFromMarkdownJs(turnRawMarkdown(messageID))
+    const chunks = speechChunksJs(text)
+    if (chunks.length === 0) {
+      notice("error-notice", "Esta resposta não tem texto para ler.")
+      return
+    }
+    const seq = ++speechSeq
+    S.speakingTurnID = messageID
+    const voice = pickSpeechVoiceJs(voices)
+    const utterances = chunks.map((chunk) => {
+      const u = new SpeechSynthesisUtterance(chunk)
+      u.lang = voice && typeof voice.lang === "string" && voice.lang ? voice.lang : "pt-PT"
+      if (voice) u.voice = voice
+      u.onend = () => {
+        // The last chunk ending (or a cancel landing here) resets the UI.
+        if (seq !== speechSeq) return
+        if (u === utterances[utterances.length - 1]) {
+          speechSeq++
+          S.speakingTurnID = ""
+          liveUtterances = []
+          refreshAllSpeakUI()
+        }
+      }
+      u.onerror = (ev) => {
+        if (seq !== speechSeq) return
+        speechSeq++
+        S.speakingTurnID = ""
+        liveUtterances = []
+        refreshAllSpeakUI()
+        if (!ev || ev.error !== "canceled" && ev.error !== "interrupted") {
+          notice("error-notice", "A leitura em voz alta parou com um erro.")
+        }
+      }
+      return u
+    })
+    liveUtterances = utterances
+    refreshAllSpeakUI()
+    try {
+      for (const u of utterances) api.speak(u)
+    } catch (e) {
+      speechSeq++
+      S.speakingTurnID = ""
+      liveUtterances = []
+      refreshAllSpeakUI()
+      notice("error-notice", "A leitura em voz alta parou com um erro.")
+    }
+  }
+  // Some browsers load voices asynchronously; re-evaluate availability
+  // (and the button visibility) when they arrive.
+  ;(function watchSpeechVoices() {
+    const api = speechSynthesisApi()
+    if (!api || typeof api.addEventListener !== "function") return
+    api.addEventListener("voiceschanged", () => {
+      speechVoices()
+      refreshAllSpeakUI()
+    })
+  })()
+
+  // ---------- ditado por voz (T71): botão e inserção no cursor ----------
+  function updateMicState() {
+    const recording = S.dictationRecording === true
+    micBtn.setAttribute("aria-pressed", recording ? "true" : "false")
+    micBtn.title = recording ? "Parar o ditado" : "Ditar por voz"
+    micBtn.setAttribute("aria-label", recording ? "Parar o ditado" : "Ditar por voz")
+    micBtn.textContent = recording ? "⏹" : "🎤"
+    micBtn.classList.toggle("recording", recording)
+  }
+  function insertDictatedText(raw) {
+    const dictated = typeof raw === "string" ? raw : ""
+    if (dictated.trim() === "") return
+    // Shell mode is KEPT: dictated text becomes a shell command, not a
+    // chat message — never switch the mode off here.
+    let start = input.value.length
+    let end = input.value.length
+    try {
+      if (typeof input.selectionStart === "number") start = input.selectionStart
+      if (typeof input.selectionEnd === "number") end = input.selectionEnd
+    } catch (e) {
+      // Sem seleção legível: insere no fim, sem tocar no resto.
+    }
+    if (start < 0 || start > input.value.length) start = input.value.length
+    if (end < start || end > input.value.length) end = start
+    // Insert at the END of the selection: the selected text survives.
+    const before = input.value.slice(0, end)
+    const after = input.value.slice(end)
+    const insertion = dictatedInsertionJs(before, dictated, after)
+    if (insertion === "") return
+    input.value = before + insertion + after
+    autosize()
+    updateSend()
+    resetMention()
+    renderSlashMenu()
+    try {
+      input.focus()
+      const caret = before.length + insertion.length
+      input.setSelectionRange(caret, caret)
+    } catch (e) {
+      // Sem seleção/foco disponível: o texto fica inserido na mesma.
+    }
   }
 
   function noteTurnCreatedAt(messageID, createdAt) {
@@ -5756,10 +6322,16 @@
         // repõe-na do histórico logo a seguir se esta sessão tiver um.
         S.planReview = null
         renderPlanReview()
+        // A barra da quick chat (T60) é da conversa, não da sessão: um
+        // reset de sessão dentro da quick chat não a esconde (a extensão
+        // volta a confirmar com `quickChat` se ela deixar de ser efémera).
         // T59: o cartão pertencia à sessão anterior; a extensão mánda-o
         // de novo se a pergunta lateral continuar (nunca o repõe daqui).
         S.sideQuestion = null
         renderSideQuestion()
+        // Leitura (T71): qualquer troca de sessão (nova sessão, abrir
+        // outra da lista, undo/revert que remove o turno a ler) pára.
+        stopSpeaking()
         S.dirty.clear()
         resetMention()
         list.append(h("div", "separator", m.label || "Nova sessão"))
@@ -5845,6 +6417,19 @@
         S.statusLineText = typeof m.text === "string" ? m.text : ""
         renderStyleStatus()
         break
+      case "dictationState":
+        // Ditado (T71): o estado do microfone vem só da extensão.
+        S.dictationRecording = m.recording === true
+        updateMicState()
+        if (typeof m.error === "string" && m.error) notice("error-notice", m.error)
+        break
+      case "dictatedText":
+        // Ditado (T71): insere no cursor do compositor, nunca envia.
+        insertDictatedText(m.text)
+        break
+      case "focusComposer":
+        input.focus()
+        break
       case "userMessage":
         userMessage(m)
         break
@@ -5880,6 +6465,12 @@
             ? { messageID: m.review.messageID, opened: m.review.opened === true }
             : null
         renderPlanReview()
+        break
+      case "quickChat":
+        // Barra da quick chat (T60): substitui a anterior; `false` (depois
+        // de "Manter") esconde-a porque a conversa já é ordinária.
+        S.quickChat = m.quick === true
+        renderQuickBar()
         break
       case "scrollToMessage":
         scrollToMessage(m.messageID)
@@ -5933,6 +6524,15 @@
         S.todos = Array.isArray(m.todos) ? m.todos : []
         renderTodos()
         break
+      case "diffComments": {
+        const count = typeof m.count === "number" && m.count > 0 ? Math.floor(m.count) : 0
+        // Only repaint the changes bar when the count actually changed.
+        if (count !== (S.diffCommentsCount || 0)) {
+          S.diffCommentsCount = count
+          renderChanges()
+        }
+        break
+      }
       case "fileChanges": {
         const prevChanges = Array.isArray(S.changes) ? S.changes : []
         const nextChanges = Array.isArray(m.files) ? m.files : []
@@ -6150,6 +6750,7 @@
   setAgent(S.agent || "build")
   applyMode(S.mode, false)
   updateSend()
+  updateMicState()
   renderComposerBar()
   // A pílula de tempo actualiza-se a cada minuto sobre o início guardado.
   setInterval(updateSessionTime, 60000)

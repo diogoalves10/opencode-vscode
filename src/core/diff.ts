@@ -592,6 +592,11 @@ export class WorkingSet {
       .map(([, change]) => change)
   }
 
+  /** Todas as alterações correntes (incluindo as mantidas): a base de entrega de um pedido inline (T60). */
+  all(): FileChange[] {
+    return [...this.byKey.values()]
+  }
+
   /** Lista visível para o webview: substitui a anterior, como `todos`. */
   list(): UiFileChange[] {
     return toUiFileChanges(this.visible())

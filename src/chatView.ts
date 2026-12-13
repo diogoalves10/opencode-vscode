@@ -15,6 +15,7 @@ import {
   type TestServerResult,
 } from "./conversation"
 import type { EditorChangeSnapshot } from "./editorDecorations"
+import type { InlineAnchor } from "./core/inlineRequest"
 
 /**
  * `ChatViewProvider` depois da extracção (T42): já não é o controlador —
@@ -70,8 +71,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.controller.addChip(item)
   }
 
-  sendInlineChat(item: ChipWithPart, instruction: string, candidates: readonly string[]): Promise<void> {
-    return this.controller.sendInlineChat(item, instruction, candidates)
+  sendInlineChat(
+    item: ChipWithPart,
+    instruction: string,
+    candidates: readonly string[],
+    anchor?: InlineAnchor,
+  ): Promise<void> {
+    return this.controller.sendInlineChat(item, instruction, candidates, anchor)
   }
 
   sendCodeAction(
@@ -79,12 +85,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     text: string,
     agent: AgentName,
     candidates?: readonly string[],
+    anchor?: InlineAnchor,
   ): Promise<void> {
-    return this.controller.sendCodeAction(item, text, agent, candidates)
+    return this.controller.sendCodeAction(item, text, agent, candidates, anchor)
   }
 
   generateCommitMessage(promptText: string, modelID: string): Promise<string> {
     return this.controller.generateCommitMessage(promptText, modelID)
+  }
+
+  /** Comando do terminal (T60): sessão temporária `plan` com o modelo activo. */
+  generateTerminalCommand(promptText: string, signal?: AbortSignal): Promise<string> {
+    return this.controller.generateTerminalCommand(promptText, signal)
   }
 
   newSession(): Promise<void> {
@@ -112,6 +124,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Comando/pílula MCP (T53): painel de servidores MCP da conversa da sidebar. */
   manageMcp(): Promise<void> {
     return this.controller.manageMcp()
+  }
+
+  /** Comando "Anexar captura de página" (T68): captura como chip de imagem da sidebar. */
+  attachPageScreenshot(): Promise<void> {
+    return this.controller.attachPageScreenshotCommand()
   }
 
   restart(): Promise<void> {

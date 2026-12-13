@@ -246,11 +246,11 @@ test("parseMentionQuery: immediates, problems scopes and url", () => {
   assert.deepEqual(parseMentionQuery(undefined), { kind: "search", query: "" })
 })
 
-test("immediateMentionItems: empty shows all three, filter narrows", () => {
+test("immediateMentionItems: empty shows all four (T68 browser), filter narrows", () => {
   const all = immediateMentionItems("")
   assert.deepEqual(
     all.map((i) => i.kind),
-    ["terminal", "problems", "problemsAll"],
+    ["terminal", "problems", "problemsAll", "browser"],
   )
   assert.deepEqual(
     immediateMentionItems("term").map((i) => i.kind),
@@ -260,6 +260,7 @@ test("immediateMentionItems: empty shows all three, filter narrows", () => {
     immediateMentionItems("prob").map((i) => i.kind),
     ["problems", "problemsAll"],
   )
+  assert.deepEqual(immediateMentionItems("brow").map((i) => i.kind), ["browser"])
   assert.deepEqual(immediateMentionItems("xyz"), [])
 })
 

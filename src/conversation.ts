@@ -74,7 +74,24 @@ import {
 } from "./core/effort"
 import { assistantTextFromHistory, cleanCommitMessage } from "./core/commit"
 import { ImplicitContextTracker } from "./core/implicitContext"
-import { InlineDiffWaiter, prepareInlineChat } from "./core/inlineChat"
+import { prepareInlineChat } from "./core/inlineChat"
+import {
+  InlineRequestTracker,
+  nearestChangedLine,
+  type InlineAnchor,
+  type PendingInlineRequest,
+} from "./core/inlineRequest"
+import {
+  addPendingDeleteIDs,
+  cleanPendingDeleteIDs,
+  deletablePendingIDs,
+  excludeIds,
+  isSessionGoneError,
+  QUICK_CHAT_PENDING_KEY,
+  removePendingDeleteIDs,
+  shouldDeleteQuickSession,
+  type QuickChatSessionOrigin,
+} from "./core/quickChat"
 import {
   fileChangeFromUiFileDiff,
   fileDiffFromFileChange,
@@ -91,6 +108,16 @@ import {
   WorkingSet,
   type FileChange,
 } from "./core/diff"
+import {
+  buildDiffCommentsPrompt,
+  cleanReviewedStore,
+  isReviewed as isFileReviewed,
+  isTestFile,
+  planChangesView,
+  REVIEWED_KEY,
+  setReviewed,
+  withoutSession as reviewedWithoutSession,
+} from "./core/changesView"
 import {
   editorHunksForChange,
   fileChangeWithoutEditorHunk,
@@ -128,6 +155,7 @@ import {
 import {
   buildWorkspaceMentionExcludeGlob,
   EMPTY_MENTION_MAX_FILES,
+  foldMentionQuery,
   FOLDER_MAX_BYTES,
   folderAttachmentText,
   folderCapWarning,
@@ -146,6 +174,25 @@ import {
   workspaceMentionResults,
   type ProblemDiag,
 } from "./core/mentions"
+import {
+  browserAttachmentText,
+  browserChipLabel,
+  cleanBrowserUrl,
+  parseBrowserMention,
+  PLAYWRIGHT_MCP_SERVER,
+  PLAYWRIGHT_PRESET_LABEL,
+  playwrightPresetConfig,
+  projectHasPlaywrightMcp,
+} from "./core/browser"
+import {
+  askBrowserUrl,
+  attachPageScreenshot,
+  playwrightNoticeAction,
+  projectConfigValidJson,
+  readProjectConfigs,
+  ScreenshotSession,
+  type BrowserHost,
+} from "./browser"
 import { normalizeDiagnostics, type DiagnosticLike } from "./core/codeActions"
 import { hasDirtyDocument, isFileNotFoundError, isInsideFolders, parseFileRef } from "./core/paths"
 import {
@@ -174,6 +221,7 @@ import {
   mcpProblemSummary,
   mcpRemoteUrlError,
   mergeMcpIntoProjectConfig,
+  parseProjectConfigOrEmpty,
   remoteMcpConfig,
   type McpServerConfig,
 } from "./core/mcp"
@@ -271,6 +319,8 @@ import {
   type OutputStyleInfo,
 } from "./core/outputStyle"
 import { StatusLineRunner, gitBranchOf } from "./statusLine"
+import { DictationController, type DictationHost } from "./voice"
+import { DiffCommentsManager, type DiffCommentHost } from "./diffComments"
 import { InheritedGrants, SessionAncestry } from "./core/subagentPermissions"
 import {
   decidePermissionAfterHook,
@@ -317,7 +367,7 @@ const DEFAULT_MODELS: ModelOption[] = [{ label: "executor · proxy", modelID: "g
 export const ACTIVE_SESSION_KEY = "opencodeChat.activeSessionID"
 
 /** Tipo de conversa (T42): a sidebar é a principal; os separadores são painéis. */
-export type ConversationKind = "sidebar" | "panel"
+export type ConversationKind = "sidebar" | "panel" | "quick"
 
 /** Opções de um controlador novo, dadas pelo anfitrião (sidebar ou separador). */
 export interface ConversationOptions {
@@ -353,13 +403,23 @@ export interface ConversationOptions {
  */
 
 // T67: opções partilhadas de uma runtime de worktree (segundo servidor).
-export interface WorktreeRuntimeOptions {
+/** Extra constructor options of a runtime (T67 worktree + T71 dictation). */
+export interface RuntimeOptions {
   /** Raiz da worktree: passa a ser a `cwd` e a pasta validada desta runtime. */
-  worktreeRoot: string
+  worktreeRoot?: string
   /** Gestor partilhado de decorações do editor (o da runtime principal). */
   sharedEditorChanges?: EditorChangesManager
+  /** Shared diff-comments manager (T69): ONE in the whole extension. */
+  diffComments?: DiffCommentsManager
   /** Gestor partilhado de terminais: a subscrição/entrega é da runtime principal. */
   sharedTerminalCapture?: boolean
+  /** The ONE extension-wide dictation controller (T71, from `extension.ts`). */
+  dictation?: DictationController
+}
+
+/** Options of a worktree runtime (T67): a `RuntimeOptions` with a root. */
+export interface WorktreeRuntimeOptions extends RuntimeOptions {
+  worktreeRoot: string
 }
 
 /**
@@ -416,6 +476,17 @@ function stripAnsi(text: string): string {
  */
 function isAbortError(ev: BridgeEvent): boolean {
   return ev.kind === "error" && ev.aborted === true
+}
+
+/** Cancelamento de uma sessão temporária (T60): distinto para o chamador calar. */
+const TEMP_CANCELLED = Symbol("temp-cancelled")
+function tempCancelledError(): Error & { [TEMP_CANCELLED]: true } {
+  const err = new Error("Cancelado.") as Error & { [TEMP_CANCELLED]: true }
+  ;(err as unknown as Record<symbol, boolean>)[TEMP_CANCELLED] = true
+  return err
+}
+function isTempCancelledError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as Record<symbol, unknown>)[TEMP_CANCELLED] === true
 }
 
 /**
@@ -526,6 +597,16 @@ export class ConversationController implements vscode.Disposable {
   private readonly openSessionInEditorHost: ConversationOptions["openSessionInEditor"]
   /** Anfitrião ganhou foco (T49): a runtime regista a conversa visível. */
   private readonly hostFocused: ConversationOptions["onFocused"]
+  /**
+   * Chat rápido (T60): esta conversa é efémera — a sessão que ela própria
+   * criar é apagada ao fechar (a menos que o utilizador clique "Manter").
+   * As que só adoptou (lista/fork/retoma) nunca entram no conjunto próprio.
+   */
+  readonly isQuickChat: boolean
+  /** Sessões criadas por esta quick chat (ids próprios, apagáveis ao fechar). */
+  private readonly quickCreated = new Set<string>()
+  /** `true` depois de "Manter": a sessão fica e nunca é apagada. */
+  private quickKept = false
   /**
    * Sessão a retomar quando a ligação (re)nasce: a inicial de um separador
    * restaurado/movido e, depois, a última sessão deste controlador — é o
@@ -719,6 +800,8 @@ export class ConversationController implements vscode.Disposable {
    * dizer "ainda não calculado" — ver `resolveBefore`.
    */
   private readonly beforeByKey = new Map<string, string | undefined>()
+  /** T69: um envio de comentários dos diffs em curso — dois cliques seguidos não enviam duas vezes. */
+  private sendingDiffComments = false
   /**
    * Conteúdo proposto pelo "Aplicar ao ficheiro" (T24), por ficheiro
    * (chave de `fileChangeKey` do caminho absoluto): é o que serve o
@@ -750,14 +833,17 @@ export class ConversationController implements vscode.Disposable {
   /** Subscrições do contexto implícito (editor activo, selecção, configuração). */
   private readonly implicitSubs: vscode.Disposable[]
   /**
-   * Esperas do "abrir o diff no fim" dos envios inline (T22): cada envio
-   * entregue regista a sua (em `deliverPrompt`, a partir dos candidatos da
-   * mensagem) e a primeira fotografia do `session.diff` a seguir ao `idle`
-   * da volta resolve-a, abrindo esse ficheiro com o mesmo `viewFileDiff` do
-   * T20. Cai com a sessão (`setSessionID`), com a ligação e com os erros que
-   * cancelam a volta — ver `InlineDiffWaiter` em `src/core/inlineChat.ts`.
+   * Pedidos inline entregues nesta conversa (T60): UM rastreador ordenado
+   * com semântica de `idle` — o "a trabalhar…", a primeira edição desta
+   * volta, a base de patches da entrega e o fim sem abrir o diff. Nasce na
+   * entrega (`deliverPrompt`), nunca na fila; cai com a sessão, a ligação e
+   * os erros que cancelam a volta — ver `InlineRequestTracker` em
+   * `src/core/inlineRequest.ts` (substitui a antiga dupla contabilidade
+   * `InlineDiffWaiter` + tracker, que resolvia pedidos a meio da volta).
    */
-  private readonly inlineDiff = new InlineDiffWaiter()
+  private readonly inlineRequests = new InlineRequestTracker()
+  /** Pedidos inline com a decoração "a trabalhar…" mostrada (para retirar sempre). */
+  private readonly inlineWorkingShown = new Set<number>()
   /**
    * Regras já enviadas por sessão (T66): uma regra casada é anexada uma só
    * vez por sessão; o registo só entra depois de o servidor aceitar o
@@ -888,6 +974,11 @@ export class ConversationController implements vscode.Disposable {
     log: (message) => this.output.appendLine(message),
     bridge: () => this.bridge,
   })
+  // ----- T68: browser (Playwright) -----
+  /** Active temporary screenshot session of this conversation, if any (T68). */
+  private screenshotSession: ScreenshotSession | undefined
+  /** A screenshot capture is already running in this conversation (T68). */
+  private screenshotInProgress = false
   // ----- T63: tarefas em execução + notificação de fundo -----
   /**
    * Tarefas em execução derivadas das parts desta sessão (T63): a
@@ -954,6 +1045,87 @@ export class ConversationController implements vscode.Disposable {
   }
   private set bookmarks(next: Bookmark[]) {
     this.runtime.bookmarks = next
+  }
+
+  // ----- T69: reviewed marks + diff comments -----
+
+  /**
+   * Reviewed marks (T69): read FRESH from `workspaceState` every time —
+   * the main runtime and the worktree runtimes share the same state, so
+   * a per-runtime cache would let one overwrite the other's marks.
+   * Callers that need the store for several files read it once (see
+   * `uiChanges`) and pass it along; writes go straight back with
+   * `update`, computed from the fresh read.
+   */
+  private reviewedStore(): ReturnType<typeof cleanReviewedStore> {
+    return cleanReviewedStore(this.context.workspaceState.get(REVIEWED_KEY))
+  }
+
+  /** Is `change` reviewed in this session, against an already-read store? */
+  private reviewedFor(change: FileChange, store: ReturnType<typeof cleanReviewedStore> = this.reviewedStore()): boolean {
+    return isFileReviewed(store, this.sessionID, change, process.platform)
+  }
+
+  /** Host of this conversation for the shared diff-comments manager (T69). */
+  private diffCommentHostInstance: DiffCommentHost | undefined
+
+  private diffCommentHost(): DiffCommentHost {
+    // One stable host per conversation (identity matters to the manager
+    // when it remembers which conversation opened a diff).
+    this.diffCommentHostInstance ??= {
+      conversationID: this.id,
+      sessionID: () => this.sessionID,
+      isVisibleChange: (file) => this.changes.isVisible(file),
+      displayFile: (file) => this.changes.find(file)?.file ?? file,
+      postCount: (count) => this.post({ type: "diffComments", count }),
+      send: () => this.sendDiffComments(),
+      disposed: () => this.disposed,
+    }
+    return this.diffCommentHostInstance
+  }
+
+  /** Registers this conversation's diff-comment host with the shared manager (T69). */
+  registerDiffCommentHost(): void {
+    this.runtime.diffComments.registerHost(this.diffCommentHost())
+  }
+
+  /** Test snapshot (T69): `{files: [{file, reviewed, isTest}], comments: [{file, line, text}]}`. */
+  testChangesView(): {
+    files: { file: string; reviewed: boolean; isTest: boolean }[]
+    comments: { file: string; line: number; text: string }[]
+  } {
+    const store = this.reviewedStore()
+    const files = this.changes.visible().map((c) => ({
+      file: c.file,
+      reviewed: this.reviewedFor(c, store),
+      isTest: isTestFile(c.file),
+    }))
+    return { files, comments: this.runtime.diffComments.testComments(this.id) }
+  }
+
+  /** Test support (T69): creates a diff comment as the UI would (same path after the reply). */
+  async testAddDiffComment(args: { file?: unknown; line?: unknown; text?: unknown }): Promise<void> {
+    const file = typeof args?.file === "string" ? args.file : ""
+    const text = typeof args?.text === "string" ? args.text : ""
+    const line = typeof args?.line === "number" && Number.isFinite(args.line) ? Math.floor(args.line) : 0
+    if (!file.trim() || !text.trim() || line < 1) {
+      throw new Error('opencodeChat._test.addDiffComment quer {file, line, text} válidos.')
+    }
+    const change = this.changes.visible().find((c) => fileChangeKey(c.file) === fileChangeKey(file)) ?? this.changes.find(file)
+    if (!change || !this.changes.isVisible(change.file)) {
+      throw new Error(`Alteração não encontrada nesta sessão: ${file}`)
+    }
+    const target = this.resolveChangeUri(change.file)
+    if (!target) throw new Error(`Não foi possível resolver o ficheiro: ${file}`)
+    // Open the diff exactly as the UI does (fires the before-change and
+    // notes the opened diff with the manager) — never a copy of it.
+    await this.viewFileDiff(change.file)
+    await this.runtime.diffComments.addCommentFromText(
+      this.id,
+      target,
+      new vscode.Range(line - 1, 0, line - 1, 0),
+      text,
+    )
   }
 
   // ----- T52: agentes configurados -----
@@ -1327,9 +1499,12 @@ export class ConversationController implements vscode.Disposable {
     this.hostVisible = options.isVisible
     this.openSessionInEditorHost = options.openSessionInEditor
     this.hostFocused = options.onFocused
+    this.isQuickChat = options.kind === "quick"
     this.desiredSessionID = options.initialSessionID
     this.context = runtime.context
     this.output = runtime.output
+    // T69: register this conversation's diff-comment host (stable identity).
+    this.registerDiffCommentHost()
     // Contexto implícito (T21): trocar de editor ou de selecção recalcula a
     // sugestão (a selecção substitui o ficheiro) e mudar a definição
     // `opencodeChat.implicitContext` liga/desliga-a já, sem reabrir a vista.
@@ -1339,6 +1514,24 @@ export class ConversationController implements vscode.Disposable {
     this.implicitSubs = [
       vscode.window.onDidChangeActiveTextEditor(() => this.refreshImplicitContext()),
       vscode.window.onDidChangeTextEditorSelection(() => this.refreshImplicitContext()),
+      // T60: "o utilizador mexeu no cursor" não se compara por posições —
+      // uma edição que insere linhas acima desloca o cursor sem o
+      // utilizador o mexer. Regista-se o movimento explícito (teclado,
+      // rato ou comando) no documento-alvo de cada pedido inline em curso.
+      vscode.window.onDidChangeTextEditorSelection((ev) => {
+        if (
+          ev.kind === vscode.TextEditorSelectionChangeKind.Keyboard ||
+          ev.kind === vscode.TextEditorSelectionChangeKind.Mouse ||
+          ev.kind === vscode.TextEditorSelectionChangeKind.Command
+        ) {
+          if (ev.textEditor.document.uri.scheme === "file") {
+            this.inlineRequests.noteCursorMoved(
+              ev.textEditor.document.uri.fsPath,
+              ev.selections[0].active.line,
+            )
+          }
+        }
+      }),
       vscode.workspace.onDidChangeConfiguration((ev) => {
         if (ev.affectsConfiguration("opencodeChat.implicitContext")) {
           this.refreshImplicitContext(true)
@@ -1422,6 +1615,53 @@ export class ConversationController implements vscode.Disposable {
     this.post(msg)
   }
 
+  // ----- T71: dictation host -----
+  /**
+   * Presents this conversation to the dictation controller (`src/voice.ts`):
+   * the text lands in this webview only (never in another conversation's),
+   * focus returns here, and a disposed conversation is never posted to —
+   * the controller then falls back to the clipboard instead of losing
+   * the dictated words. `beside` tells the controller to open the
+   * untitled dictation document beside an editor-tab chat.
+   */
+  private dictationHostInstance: DictationHost | undefined
+
+  dictationHost(): DictationHost {
+    // One stable host per conversation: the controller compares by
+    // identity to tell "my dictation" from another conversation's.
+    this.dictationHostInstance ??= {
+      postToWebview: (msg) => {
+        if (this.disposed || !this.webview || !this.webviewReady) return false
+        this.post(msg as ToWebview)
+        return true
+      },
+      focus: () => this.focusConversation(),
+      isDisposed: () => this.disposed,
+      beside: this.kind === "panel",
+    }
+    return this.dictationHostInstance
+  }
+
+  /**
+   * Microphone button (T71): the webview says what it wants
+   * (`recording` = the state the button shows); the shared controller
+   * starts only on an explicit start and stops only on an explicit
+   * stop (a stop with nothing active does nothing).
+   */
+  async toggleDictation(recording: boolean): Promise<void> {
+    await this.runtime.dictation.toggle(this.dictationHost(), recording !== true)
+  }
+
+  /** `opencodeChat.toggleDictation` from the palette (T71): toggles (no button state). */
+  async toggleDictationFromCommand(): Promise<void> {
+    await this.runtime.dictation.toggle(this.dictationHost())
+  }
+
+  /** Dictation snapshot for the integration tests (T71). */
+  testDictationState(): { recording: boolean; hasDocument: boolean; uri?: string; text?: string } {
+    return this.runtime.dictation.testState()
+  }
+
   /**
    * Navegação no transcript (T49): encaminha o pedido de um comando/keybinding
    * da extensão para o webview desta conversa, que resolve matches, destaque
@@ -1463,8 +1703,11 @@ export class ConversationController implements vscode.Disposable {
       return
     }
     const sid = await bridge.createSession()
-    if (this.bridge !== bridge || this.disposed) return
-    await this.adoptSession(bridge, sid, false)
+    if (this.bridge !== bridge || this.disposed) {
+      if (this.isQuickChat) await bridge.deleteSession(sid).catch(() => undefined)
+      return
+    }
+    await this.adoptSession(bridge, sid, false, undefined, "created")
   }
 
   /** Traz a sessão indicada para esta conversa depois de a apagar noutra (T42). */
@@ -1473,8 +1716,11 @@ export class ConversationController implements vscode.Disposable {
     if (this.disposed || !bridge) return
     try {
       const sid = await bridge.createSession()
-      if (this.bridge !== bridge || this.disposed) return
-      await this.adoptSession(bridge, sid, false)
+      if (this.bridge !== bridge || this.disposed) {
+        if (this.isQuickChat) await bridge.deleteSession(sid).catch(() => undefined)
+        return
+      }
+      await this.adoptSession(bridge, sid, false, undefined, "created")
     } catch (err) {
       this.output.appendLine(`[chat] conversa substituta após apagar a sessão falhou: ${errorMessage(err)}`)
     }
@@ -1506,10 +1752,11 @@ export class ConversationController implements vscode.Disposable {
     item: ChipWithPart,
     instruction: string,
     candidates: readonly string[],
+    anchor?: InlineAnchor,
   ): Promise<void> {
     const request = prepareInlineChat(instruction, item.chip.kind === "selection")
     if (!request) return
-    await this.sendPreparedPrompt(item, request.text, request.agent, candidates, "envio inline")
+    await this.sendPreparedPrompt(item, request.text, request.agent, candidates, "envio inline", anchor)
   }
 
   /**
@@ -1530,10 +1777,11 @@ export class ConversationController implements vscode.Disposable {
     text: string,
     agent: AgentName,
     candidates: readonly string[] = [],
+    anchor?: InlineAnchor,
   ): Promise<void> {
     const prepared = text.trim()
     if (!prepared) return
-    await this.sendPreparedPrompt(item, prepared, agent, candidates, "ação de código")
+    await this.sendPreparedPrompt(item, prepared, agent, candidates, "ação de código", anchor)
     await this.focusConversation()
   }
 
@@ -1552,6 +1800,38 @@ export class ConversationController implements vscode.Disposable {
    * diff do git e mete o resultado na caixa de input do repositório.
    */
   async generateCommitMessage(promptText: string, modelID: string): Promise<string> {
+    const raw = await this.runTempSession(promptText, modelID, "Mensagem de commit", undefined)
+    const cleaned = cleanCommitMessage(raw)
+    if (cleaned === "") throw new Error("O modelo não devolveu uma mensagem de commit.")
+    return cleaned
+  }
+
+  /**
+   * Comando para o terminal (T60): a mesma sessão temporária do commit —
+   * agente `plan`, modelo activo do chat (e a sua variante guardada),
+   * apagada no fim; cancelar aborta a espera e apaga a sessão. O prompt já
+   * diz para não usar ferramentas, por isso não há permissões para ver.
+   */
+  async generateTerminalCommand(promptText: string, signal?: AbortSignal): Promise<string> {
+    const modelID = this.activeModelID ?? this.modelOptions()[0].modelID
+    return this.runTempSession(promptText, modelID, "Comando do terminal", signal)
+  }
+
+  /**
+   * Sessão temporária partilhada (T25/T60): cria uma sessão só para este
+   * prompt (agente `plan`, o modelo dado e a sua variante guardada),
+   * espera a resposta de texto e apaga a sessão no fim, tenha corrido bem
+   * ou falhado — uma falha a apagar fica só no canal de saída. Usa polling
+   * ao histórico (os eventos SSE são filtrados por `sessionID` em
+   * `onEvent`, por isso a sessão temporária nunca aparece no chat nem pede
+   * permissões visíveis). `signal` aborta a espera quando o chamador cancela.
+   */
+  private async runTempSession(
+    promptText: string,
+    modelID: string,
+    title: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
     await this.ensureConnected()
     const bridge = this.bridge
     if (!bridge) throw new Error("Sem ligação ao servidor OpenCode.")
@@ -1559,8 +1839,20 @@ export class ConversationController implements vscode.Disposable {
     // Esforço guardado desse modelo (T41): este prompt também o leva.
     const variant = this.variantForModel(`${parsed.providerID}/${parsed.modelID}`)
     let tempID: string | undefined
+    let cancelled = false
+    let onAbort: (() => void) | undefined
     try {
-      tempID = await bridge.createSession("Mensagem de commit")
+      tempID = await bridge.createSession(title)
+      this.runtime.tempSessionIDs.add(tempID)
+      // Cancelar trabalhava só na espera: a volta tinha de parar no servidor
+      // mesmo com o prompt/getStatus ainda pendentes.
+      if (signal) {
+        onAbort = () => {
+          void bridge.abort(tempID as string).catch(() => undefined)
+        }
+        signal.addEventListener("abort", onAbort, { once: true })
+      }
+      if (signal?.aborted) throw tempCancelledError()
       await bridge.prompt(tempID, {
         parts: [{ type: "text", text: promptText }],
         providerID: parsed.providerID,
@@ -1568,17 +1860,23 @@ export class ConversationController implements vscode.Disposable {
         agent: "plan",
         ...(variant ? { variant } : {}),
       })
-      const raw = await this.waitForCommitText(bridge, tempID)
-      const cleaned = cleanCommitMessage(raw)
-      if (cleaned === "") throw new Error("O modelo não devolveu uma mensagem de commit.")
-      return cleaned
+      return await this.waitForCommitText(bridge, tempID, signal)
+    } catch (err) {
+      cancelled = isTempCancelledError(err) || signal?.aborted === true
+      throw err
     } finally {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort)
       if (tempID) {
+        this.runtime.tempSessionIDs.delete(tempID)
+        // Cancelar pára a volta no servidor ANTES de apagar a sessão.
+        if (cancelled || signal?.aborted) {
+          await bridge.abort(tempID).catch(() => undefined)
+        }
         try {
           await bridge.deleteSession(tempID)
         } catch (err) {
           this.output.appendLine(
-            `[chat] apagar a sessão temporária da mensagem de commit falhou: ${errorMessage(err)}`,
+            `[chat] apagar a sessão temporária "${title}" falhou: ${errorMessage(err)}`,
           )
         }
       }
@@ -1594,11 +1892,16 @@ export class ConversationController implements vscode.Disposable {
    * dela — e ainda assim com três leituras seguidas vazias. Timeout de
    * 180 s como o e2e.
    */
-  private async waitForCommitText(bridge: IOpencodeBridge, tempID: string): Promise<string> {
+  private async waitForCommitText(
+    bridge: IOpencodeBridge,
+    tempID: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
     const started = Date.now()
     let seenBusy = false
     let emptyIdlePolls = 0
     while (Date.now() - started < COMMIT_TIMEOUT_MS) {
+      if (signal?.aborted) throw tempCancelledError()
       const status = await bridge.getStatus(tempID)
       if (status === "busy") {
         seenBusy = true
@@ -1658,7 +1961,13 @@ export class ConversationController implements vscode.Disposable {
     finishNotice?: string
     outputStyle: string
     statusLine: string
+    /** Dictation snapshot (T71): recording? document left behind? */
+    dictation: { recording: boolean; hasDocument: boolean; uri?: string; text?: string }
   }> {
+    // Antes dos pedidos ao servidor: lido depois, um fim de volta a meio dava
+    // `busy: false` com um histórico ainda sem a resposta.
+    const busy = this.busy
+    const queue = this.messageQueue.list().map((m) => m.id)
     const history = this.bridge && this.sessionID ? await this.bridge.history(this.sessionID) : []
     const sid = this.sessionID
     const sessions = this.bridge ? await this.bridge.listSessions() : []
@@ -1669,9 +1978,9 @@ export class ConversationController implements vscode.Disposable {
       tasks: this.runningTaskList.map((t) => ({ kind: t.kind, title: t.title, ...(t.sessionID ? { sessionID: t.sessionID } : {}) })),
       sessions: sessions.map((x) => ({ id: x.id, title: x.title })),
       ...(this.lastFinishNotice ? { finishNotice: this.lastFinishNotice } : {}),
-      busy: this.busy,
+      busy,
       paused: this.messageQueue.paused,
-      queue: this.messageQueue.list().map((m) => m.id),
+      queue,
       chips: [...this.chips.values()].map((c) => ({
         label: c.chip.label,
         kind: c.chip.kind,
@@ -1693,6 +2002,7 @@ export class ConversationController implements vscode.Disposable {
       rulesSent: this.sessionID ? this.ruleTracker.sentFiles(this.sessionID) : [],
       outputStyle: this.activeStyleID,
       statusLine: this.statusLineText,
+      dictation: this.runtime.dictation.testState(),
     }
   }
 
@@ -1839,6 +2149,7 @@ export class ConversationController implements vscode.Disposable {
     agent: AgentName,
     candidates: readonly string[],
     logContext: string,
+    anchor?: InlineAnchor,
   ): Promise<void> {
     try {
       await this.ensureConnected()
@@ -1867,6 +2178,7 @@ export class ConversationController implements vscode.Disposable {
         ...(candidates.length > 0
           ? { inlineFileCandidates: candidates.map((c) => parseFileRef(c).path) }
           : {}),
+        ...(anchor ? { inlineAnchor: anchor } : {}),
       }
       // Enviar à mão retoma a fila pausada, como no `send` (T18).
       if (this.messageQueue.paused) this.messageQueue.resume()
@@ -1900,8 +2212,13 @@ export class ConversationController implements vscode.Disposable {
       }
     }
     const sid = await bridge.createSession()
-    if (this.bridge !== bridge) return
+    if (this.bridge !== bridge || this.disposed) {
+      if (this.isQuickChat) await bridge.deleteSession(sid).catch(() => undefined)
+      return
+    }
     this.setSessionID(sid)
+    // Quick chat (T60): sessão nascida aqui é própria (apagável ao fechar).
+    this.noteQuickCreatedSession(sid)
     this.busy = false
     this.setServerActivity("ready")
     this.post({ type: "sessionReset", sessionID: sid })
@@ -2138,11 +2455,14 @@ export class ConversationController implements vscode.Disposable {
         // (abortá-la falharia) e a bridge continua a mesma.
         try {
           const sid = await bridge.createSession()
-          if (this.bridge === bridge) {
+          if (this.bridge === bridge && !this.disposed) {
             this.busy = false
             this.setSessionID(sid)
+            this.noteQuickCreatedSession(sid)
             this.post({ type: "sessionReset", sessionID: sid })
             this.post({ type: "status", state: "ready" })
+          } else if (this.isQuickChat) {
+            await bridge.deleteSession(sid).catch(() => undefined)
           }
         } catch (err) {
           this.reportError(err, "criar sessão após apagar a activa falhou")
@@ -2456,7 +2776,7 @@ export class ConversationController implements vscode.Disposable {
    * extensão" e sem botões de ligar/desligar.
    */
   private async showMcpPanel(): Promise<void> {
-    type McpPickItem = vscode.QuickPickItem & { serverName?: string; add?: boolean }
+    type McpPickItem = vscode.QuickPickItem & { serverName?: string; add?: boolean; preset?: boolean }
     const connectButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("plug"), tooltip: "Ligar" }
     const disconnectButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("unplug"), tooltip: "Desligar" }
     const authButton: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon("key"), tooltip: "Autenticar" }
@@ -2490,6 +2810,7 @@ export class ConversationController implements vscode.Disposable {
       buttons.push(toolsButton)
       return buttons
     }
+    const hasPlaywright = servers.some((s) => s.name === PLAYWRIGHT_MCP_SERVER)
     picker.items = [
       ...servers.map((server) => ({
         label: server.name,
@@ -2498,11 +2819,22 @@ export class ConversationController implements vscode.Disposable {
         serverName: server.name,
         buttons: buttonsFor(server),
       })),
+      // T68: preset "Navegador (Playwright)" só quando ainda não existe
+      // um servidor com esse nome (nunca o sobrescreve).
+      ...(hasPlaywright
+        ? []
+        : [
+            {
+              label: `$(globe) ${PLAYWRIGHT_PRESET_LABEL}`,
+              description: "MCP local playwright (npx @playwright/mcp@latest --headless) no projeto",
+              preset: true,
+            } as McpPickItem,
+          ]),
       {
         label: "$(add) Adicionar servidor…",
         description: "Local ou remoto, só nesta sessão do servidor ou no projeto",
         add: true,
-      },
+      } as McpPickItem,
     ]
     picker.onDidAccept(() => {
       const selected = picker.selectedItems[0]
@@ -2510,6 +2842,10 @@ export class ConversationController implements vscode.Disposable {
       if (!selected) return
       if (selected.add) {
         void this.addMcpServer()
+        return
+      }
+      if (selected.preset) {
+        void this.addPlaywrightPreset()
         return
       }
       if (selected.serverName) void this.mcpServerActions(selected.serverName)
@@ -2534,6 +2870,91 @@ export class ConversationController implements vscode.Disposable {
     picker.show()
     // A pílula do compositor repinta-se com a mesma fotografia (T53).
     this.post({ type: "mcpChanged", servers, summary: mcpProblemSummary(servers) })
+  }
+
+  /**
+   * Preset "Navegador (Playwright)" (T68): the ONE flow, used by both the
+   * `/mcp` panel and the `@browser`/`attachPageScreenshot` notice. Refuses
+   * a lone `opencode.jsonc` (never creates a second config file), refuses
+   * an existing `mcp.playwright`, reports an invalid `opencode.json`
+   * BEFORE the confirmation, shows a pt-PT error on a read failure (never
+   * an unhandled rejection), asks the modal pt-PT confirmation before
+   * writing anything (it downloads and runs `@playwright/mcp` with npx at
+   * the next server start, may need a browser), then saves through the
+   * existing `saveMcpToProject` (which offers the restart). Cancel writes
+   * nothing. Returns whether the preset was written.
+   */
+  private async addPlaywrightPreset(): Promise<boolean> {
+    const folder = this.baseFolder()
+    if (!folder) {
+      this.post({ type: "error", message: "Abre uma pasta primeiro para guardar o preset do navegador." })
+      return false
+    }
+    let cfgExists: boolean
+    let jsoncExists: boolean
+    let validJson: boolean
+    try {
+      const configs = await readProjectConfigs({ uri: folder.uri })
+      cfgExists = configs.cfgExists
+      jsoncExists = configs.jsoncExists
+      validJson = await projectConfigValidJson({ uri: folder.uri })
+    } catch (err) {
+      this.reportError(err, "ler a configuração do projeto falhou")
+      return false
+    }
+    if (!cfgExists && jsoncExists) {
+      this.post({
+        type: "error",
+        message:
+          "Só existe opencode.jsonc neste projeto: a extensão não cria um segundo ficheiro de config. Adiciona o preset à mão ao opencode.jsonc.",
+      })
+      return false
+    }
+    if (!validJson) {
+      this.post({
+        type: "error",
+        message: "O opencode.json do projeto não é JSON válido (comentários não são aceites aqui). Corrige-o e tenta outra vez.",
+      })
+      return false
+    }
+    if (await this.projectConfigHasPlaywright()) {
+      this.post({ type: "error", message: 'O projeto já tem um servidor MCP "playwright": nada foi alterado.' })
+      return false
+    }
+    const ok = await showModal(
+      "Adicionar o preset \"Navegador (Playwright)\" ao opencode.json do projeto? Na próxima vez que o servidor arrancar, ele descarrega e corre o pacote npm @playwright/mcp com npx e pode precisar de um navegador instalado.",
+      "Adicionar preset",
+    )
+    if (ok !== "Adicionar preset") return false
+    await this.saveMcpToProject(folder.uri, PLAYWRIGHT_MCP_SERVER, playwrightPresetConfig())
+    return true
+  }
+
+  /**
+   * `true` when the project config already has an `mcp.playwright` entry.
+   * A read failure is a pt-PT error, never a silent "no config".
+   */
+  private async projectConfigHasPlaywright(): Promise<boolean> {
+    const folder = this.baseFolder()
+    if (!folder) return false
+    try {
+      const { cfgText, cfgExists } = await readProjectConfigs({ uri: folder.uri })
+      if (!cfgExists) return false
+      const parsed = parseProjectConfigOrEmpty(cfgText)
+      return parsed !== undefined && projectHasPlaywrightMcp(parsed)
+    } catch (err) {
+      this.reportError(err, "ler a configuração do projeto falhou")
+      return false
+    }
+  }
+
+  /**
+   * `true` when the preset is saved in the project config but the running
+   * server does not list `playwright` yet (server not restarted since).
+   */
+  private async presetSavedNotRunning(servers: readonly { name: string; status: string }[]): Promise<boolean> {
+    if (servers.some((s) => s.name === PLAYWRIGHT_MCP_SERVER)) return false
+    return this.projectConfigHasPlaywright()
   }
 
   /** Menu de acções de um servidor MCP (Enter no item do painel, T53). */
@@ -2790,6 +3211,69 @@ export class ConversationController implements vscode.Disposable {
     )
   }
 
+  /** Host for the browser screenshot flow (T68): dialogs, chip and temp session. */
+  private browserHost(): BrowserHost {
+    return {
+      postError: (m) => this.post({ type: "error", message: m }),
+      log: (m) => this.output.appendLine(m),
+      bridge: () => this.bridge,
+      addChip: (item) => {
+        this.chips.set(item.chip.id, item)
+        this.postChips()
+      },
+      chipCount: () => [...this.chips.values()].filter((c) => c.chip.kind === "image").length,
+      activeSessionID: () => this.sessionID,
+      isDisposed: () => this.disposed,
+      activeModelID: () => this.activeModelID ?? this.modelOptions()[0]?.modelID,
+      modelSupportsImages: () => {
+        const id = this.activeModelID ?? this.modelOptions()[0]?.modelID
+        const option = this.modelOptions().find((m) => m.modelID === id)
+        return option?.images
+      },
+      agentForSend: () => this.effectiveAgentForSend(undefined),
+      createScreenshotSession: (bridge) => {
+        const session = new ScreenshotSession(this.browserHost(), bridge)
+        this.screenshotSession = session
+        return session
+      },
+      // Item 2: the screenshot notice runs the same action as the
+      // `@browser` mention, through this one host callback.
+      offerMcpNotConnected: (servers) => this.offerMcpNotConnected(servers),
+    }
+  }
+
+  /**
+   * Comando `opencodeChat.attachPageScreenshot` (T68): captura de página
+   * como chip de imagem. `screenshotInProgress` is set BEFORE the first
+   * await, so two quick calls cannot both pass; a second call says so.
+   * An `ensureConnected()` failure is a pt-PT error, never an unhandled
+   * rejection. The started session id is captured after the connection
+   * (item 5) inside `attachPageScreenshot` via the host.
+   */
+  async attachPageScreenshotCommand(): Promise<void> {
+    if (this.screenshotInProgress) {
+      this.post({ type: "error", message: "Já há uma captura de página a decorrer nesta conversa: espera que termine." })
+      return
+    }
+    this.screenshotInProgress = true
+    try {
+      await this.ensureConnected()
+    } catch (err) {
+      this.screenshotInProgress = false
+      this.reportError(err, "ligar ao servidor falhou")
+      return
+    }
+    const host = this.browserHost()
+    try {
+      await attachPageScreenshot(host)
+    } finally {
+      this.screenshotInProgress = false
+      const session = this.screenshotSession
+      this.screenshotSession = undefined
+      session?.dispose()
+    }
+  }
+
   /**
    * Desliga este controlador (T42): subscriptions próprias (mensagens do
    * webview, contexto implícito) e a propriedade da sessão no registo.
@@ -2800,8 +3284,17 @@ export class ConversationController implements vscode.Disposable {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    // T68: fechar a conversa apaga a sessão temporária da captura, se houver.
+    void this.screenshotSession?.delete()
+    this.screenshotSession = undefined
     // T59: fechar a conversa apaga o fork da pergunta lateral, se houver.
     this.sideQuestions.dispose(this.bridge)
+    // T71: disposing this conversation stops a dictation IT owns (the
+    // shared controller keeps running for the others; it is never
+    // disposed here).
+    void this.runtime.dictation.stopForHost(this.dictationHost())
+    // T69: closing the conversation drops its diff comments AND its host.
+    this.runtime.diffComments.unregisterHost(this.id)
     // Campo opcional: nunca criar um corredor só para o descartar.
     this.statusLineRunner?.dispose()
     this.statusLineRunner = undefined
@@ -2809,7 +3302,61 @@ export class ConversationController implements vscode.Disposable {
     for (const sub of this.implicitSubs) sub.dispose()
     this.webview = undefined
     this.webviewReady = false
+    // Chat inline (T60): nenhuma decoração "a trabalhar…" fica para trás.
+    this.hideAllInlineWorking()
+    this.inlineRequests.clear()
+    // Chat rápido (T60): fechar apaga só as sessões que esta quick chat
+    // criou (nunca a "sessão actual" às cegas); o que não se conseguir
+    // apagar agora fica pendente para a próxima ligação.
+    if (this.isQuickChat) void this.runtime.deleteQuickChatSessions(this, this.sessionID, [...this.quickCreated], this.quickKept)
     this.runtime.unregister(this)
+  }
+
+  /** Esta conversa é uma quick chat efémera (T60)? */
+  get isQuick(): boolean {
+    return this.isQuickChat
+  }
+
+  /** Sessões criadas por esta quick chat (cópia, para a runtime). */
+  quickCreatedSessionIDs(): string[] {
+    return [...this.quickCreated]
+  }
+
+  /** Marca uma sessão como criada por esta quick chat (só nascidas aqui). */
+  noteQuickCreatedSession(sessionID: string | undefined): void {
+    if (!this.isQuickChat || this.quickKept || !sessionID) return
+    if (!this.quickCreated.has(sessionID)) {
+      this.quickCreated.add(sessionID)
+      // Pendente já: uma janela que fecha/cai a seguir não perde o id.
+      this.runtime.addQuickPending([sessionID])
+    }
+  }
+
+  /** Uma conversa não-quick adoptou esta sessão: deixa de ser efémera. */
+  unmarkQuickCreatedSession(sessionID: string | undefined): void {
+    if (!sessionID) return
+    this.quickCreated.delete(sessionID)
+    this.runtime.removeQuickPending([sessionID])
+  }
+
+  /**
+   * "Manter" da quick chat (T60): a conversa deixa de ser efémera — a
+   * barra some e as sessões próprias ficam, sem apagar nada depois.
+   */
+  keepQuickChat(): void {
+    if (!this.isQuickChat || this.quickKept) return
+    this.quickKept = true
+    this.runtime.removeQuickPending([...this.quickCreated])
+    // Sessões criadas depois do "Manter" já não são efémeras.
+    this.quickCreated.clear()
+    this.post({ type: "quickChat", quick: false })
+    // O título do separador passa do fixo "Chat rápido" ao da sessão.
+    if (this.sessionID) this.runtime.notifySessionChanged(this)
+  }
+
+  /** A quick chat ainda é efémera (não foi mantida)? */
+  get quickEphemeral(): boolean {
+    return this.isQuickChat && !this.quickKept
   }
   // ---------- Webview ----------
 
@@ -2890,8 +3437,13 @@ export class ConversationController implements vscode.Disposable {
       !!editor &&
       folders.length > 0 &&
       isInsideFolders(editor.document.uri.fsPath, folders, process.platform, realPathResolver)
+    // T71: the dictation document must never appear as an implicit
+    // context suggestion or chip while dictation is running.
+    const isDictationDoc = !!editor && this.runtime.dictation.ownsDocument(editor.document.uri.toString())
     const usable =
-      enabled && editor && editor.document.uri.scheme === "file" && inside ? editor : undefined
+      enabled && editor && !isDictationDoc && editor.document.uri.scheme === "file" && inside
+        ? editor
+        : undefined
     const candidate = usable ? implicitCandidateForEditor(usable) : null
     const explicit = [...this.chips.values()].map((c) => c.chip)
     const { suggestion, changed } = this.implicitTracker.update(candidate, enabled, explicit)
@@ -3066,6 +3618,10 @@ export class ConversationController implements vscode.Disposable {
         return this.addMentionChip(msg.item)
       case "addUrlChip":
         return this.addUrlChip(msg.url)
+      case "addBrowserChip":
+        return this.addBrowserChip()
+      case "addBrowserUrlChip":
+        return this.addBrowserUrlChip(msg.url)
       case "permissionReply":
         return this.permissionReply(msg.sessionID, msg.permissionID, msg.response)
       case "permissionAlwaysProject":
@@ -3094,6 +3650,15 @@ export class ConversationController implements vscode.Disposable {
         return
       case "viewFileDiff":
         return this.viewFileDiff(msg.file)
+      case "viewAllChanges":
+        return this.viewAllChanges()
+      case "setFileReviewed":
+        // T69: webview data is untrusted — re-validate in the handler.
+        this.setFileReviewed(msg.file, msg.reviewed)
+        return
+      case "sendDiffComments":
+        void this.sendDiffComments()
+        return
       case "keepFileChange":
         return this.keepFileChange(msg.file)
       case "undoFileChange":
@@ -3149,12 +3714,21 @@ export class ConversationController implements vscode.Disposable {
         await this.sideQuestions.dismiss(this.bridge)
         this.post({ type: "sideQuestion", card: null })
         return
+      case "toggleDictation":
+        // Microphone button (T71): the webview says what it wants
+        // (`recording` = the state its button shows); the single
+        // shared controller owns the dictation.
+        return this.toggleDictation(msg.recording === true)
       case "insertCodeBlock":
         return this.insertCodeBlock(msg.text)
       case "applyCodeBlock":
         return this.applyCodeBlock(msg.file, msg.text)
       case "runCodeBlock":
         return this.runCodeBlock(msg.language, msg.text)
+      case "keepQuickChat":
+        // "Manter" da quick chat (T60): deixa de ser efémera.
+        this.keepQuickChat()
+        return
     }
   }
 
@@ -3170,6 +3744,10 @@ export class ConversationController implements vscode.Disposable {
       // Estilo de saída (T70): repõe o da sessão activa e a linha conhecida.
       this.postOutputStyle()
       this.postStatusLine()
+      // Dictation (T71): a recreated view learns whether a dictation
+      // is recording for this conversation (never a webview guess).
+      const recording = this.runtime.dictation.owner === this.dictationHost()
+      this.post({ type: "dictationState", recording })
       // Agentes da pílula (T52): repõe a lista conhecida (ou lê-a já se a
       // vista abriu durante a ligação, como o catálogo acima).
       if (!this.agentsList) {
@@ -3183,7 +3761,11 @@ export class ConversationController implements vscode.Disposable {
       this.flushQueue()
       // Vista re-resolvida: repõe o estado já existente.
       this.post({ type: "sessionReset", sessionID: this.sessionID })
+      // Barra da quick chat (T60): só nesta conversa efémera.
+      if (this.isQuickChat && !this.quickKept) this.post({ type: "quickChat", quick: true })
       this.postBookmarks()
+      // T69: a recreated webview relearns the pending diff comments.
+      this.postDiffCommentCount()
       // Barra de revisão do plano (T56): repõe-se do histórico já com o
       // turno pronto, sem voltar a abrir o documento.
       void this.resyncPlanReview()
@@ -3234,6 +3816,8 @@ export class ConversationController implements vscode.Disposable {
     }
     this.onAgentsLoaded()
     this.flushQueue()
+    // Barra da quick chat (T60): também na primeira ligação (sem sessão ainda).
+    if (this.isQuickChat && !this.quickKept) this.post({ type: "quickChat", quick: true })
     // Estilo/linha de estado (T70): fotografia da sessão, também sem ligação.
     this.postOutputStyle()
     this.postStatusLine()
@@ -3539,6 +4123,28 @@ export class ConversationController implements vscode.Disposable {
    */
   private async mentionQuery(query: string): Promise<void> {
     const parsed = parseMentionQuery(query)
+    // T68: `@browser` e `@browser:<https URL>` são imediatos (sem consulta).
+    const browser = parseBrowserMention(foldMentionQuery(query), query, safeExternalUrl)
+    if (browser.kind === "browser") {
+      this.post({
+        type: "mentionResults",
+        query,
+        files: [],
+        items: [{ kind: "browser", label: "@browser", detail: "Abrir um URL com o navegador (Playwright)" }],
+      })
+      return
+    }
+    if (browser.kind === "browserUrl") {
+      this.post({
+        type: "mentionResults",
+        query,
+        files: [],
+        // Item 7: typed `kind: "browser"` with the URL as `value` — the
+        // webview tests the kind, never a pt-PT detail string.
+        items: [{ kind: "browser", label: browser.url, value: browser.url, detail: "Navegador (Playwright)" }],
+      })
+      return
+    }
     // T58: imediatos e URL não consultam o servidor — a resposta sai já.
     if (parsed.kind === "terminal" || parsed.kind === "problems") {
       this.post({
@@ -4407,6 +5013,29 @@ export class ConversationController implements vscode.Disposable {
     return { id: full.id, sessionID: full.sessionID }
   }
 
+  /**
+   * Espera (limitada) até esta conversa ter uma sessão activa (T60, comandos
+   * de teste): uma quick chat acabada de abrir ainda está a ligar.
+   */
+  async testWaitForSessionID(timeoutMs = 30_000): Promise<string> {
+    const started = Date.now()
+    while (Date.now() - started < timeoutMs) {
+      if (this.activeSessionID) return this.activeSessionID
+      await this.ensureConnected()
+      if (this.activeSessionID) return this.activeSessionID
+      await sleep(100)
+    }
+    throw new Error("A conversa não ganhou sessão a tempo (ver o canal de saída do OpenCode).")
+  }
+
+  /** Ids e títulos das sessões do servidor (só testes de integração, T60). */
+  async testServerSessions(): Promise<Array<{ id: string; title: string }>> {
+    await this.ensureConnected()
+    if (!this.bridge) throw new Error("Sem ligação ao servidor OpenCode.")
+    const sessions = await this.bridge.listSessions()
+    return sessions.map((s) => ({ id: s.id, title: s.title }))
+  }
+
   // ----- T62: hooks do ciclo de vida -----
 
   /** Linha de aviso (`noticeRow`): posta no chat e registada no canal de saída. */
@@ -4799,10 +5428,114 @@ export class ConversationController implements vscode.Disposable {
       case "problemsAll":
         await this.addProblemsChip(true)
         return
+      case "browser": {
+        // Item 7: a `browser` item with a value uses it (validated); without
+        // a value it asks for the URL. The value is never trusted here.
+        const value = typeof item.value === "string" ? item.value : ""
+        if (value) {
+          await this.addBrowserUrlChip(value)
+        } else {
+          await this.addBrowserChip()
+        }
+        return
+      }
       default:
         this.post({ type: "error", message: "Menção desconhecida." })
         return
     }
+  }
+
+  /**
+   * Item `@browser` escolhido (T68): pede o URL num InputBox da extensão
+   * (http/https apenas, `safeExternalUrl`), lê o estado do MCP
+   * `playwright` e só anexa o chip de texto quando ele está `connected`;
+   * senão, nenhum chip e um aviso pt-PT com "Adicionar preset" (ou
+   * "Ligar"). Cancelar não faz nada.
+   */
+  private async addBrowserChip(): Promise<void> {
+    const url = await askBrowserUrl("Navegador (Playwright)")
+    if (url === undefined) return
+    await this.addBrowserUrlChip(url)
+  }
+
+  /**
+   * URL fechado `@browser:<https URL>` (T68): valida de novo, limpa para
+   * uma linha sem caracteres de controlo e anexa o chip só com o MCP
+   * `playwright` ligado — o mesmo aviso pt-PT do `addBrowserChip`. The
+   * chips belong to the composer and survive a session change (like
+   * `addFileChip`), so only the disposed check remains after the awaits:
+   * `ensureConnected()` may create the session, which must not lose the
+   * first `@browser` of a conversation.
+   */
+  private async addBrowserUrlChip(raw: string): Promise<void> {
+    const url = cleanBrowserUrl(typeof raw === "string" ? raw : "", safeExternalUrl)
+    if (!url) {
+      this.post({ type: "error", message: "URL inválido: usa um endereço https://… ou http://…" })
+      return
+    }
+    let servers: Array<{ name: string; status: string }> = []
+    try {
+      await this.ensureConnected()
+      const bridge = this.bridge
+      if (!bridge?.mcpStatus) {
+        this.post({ type: "error", message: "Sem ligação ao servidor OpenCode." })
+        return
+      }
+      servers = await bridge.mcpStatus()
+    } catch (err) {
+      this.reportError(err, "ler estado do servidor MCP falhou")
+      return
+    }
+    const playwright = servers.find((s) => s.name === PLAYWRIGHT_MCP_SERVER)
+    if (playwright?.status !== "connected") {
+      await this.offerMcpNotConnected(servers)
+      return
+    }
+    if (this.isDisposed) return
+    const label = browserChipLabel(url)
+    const already = [...this.chips.values()].some((c) => c.chip.kind === "browser" && c.chip.label === label)
+    if (already) return
+    const item = textToPart(label, browserAttachmentText(url), "browser")
+    this.chips.set(item.chip.id, item)
+    this.postChips()
+  }
+
+  /**
+   * Aviso quando o MCP `playwright` não está ligado (T68): mostra a
+   * mensagem pt-PT com "Adicionar preset" (sem servidor), "Ligar"
+   * (servidor desligado) ou "Reiniciar servidor" (preset guardado mas o
+   * servidor ainda não o conhece) e corre o fluxo correspondente. O
+   * preset usa o fluxo único `addPlaywrightPreset` (o mesmo do painel
+   * `/mcp`). Devolve `true` quando tratou a escolha; `false` em
+   * cancelamento — nada foi anexado.
+   */
+  private async offerMcpNotConnected(servers: readonly { name: string; status: string }[]): Promise<boolean> {
+    const savedNotRunning = await this.presetSavedNotRunning(servers)
+    const choice = await playwrightNoticeAction(servers, savedNotRunning)
+    if (choice === undefined) return false
+    const playwright = servers.find((s) => s.name === PLAYWRIGHT_MCP_SERVER)
+    if (choice === "Reiniciar servidor") {
+      try {
+        await this.runtime.restart()
+        await this.postMcp()
+      } catch (err) {
+        this.reportError(err, "reiniciar o servidor falhou")
+      }
+      return true
+    }
+    if (choice === "Ligar" && playwright) {
+      try {
+        await this.mcpConnect(PLAYWRIGHT_MCP_SERVER)
+      } catch (err) {
+        this.reportError(err, "ligar servidor MCP falhou")
+      }
+      return true
+    }
+    if (choice === "Adicionar preset") {
+      await this.addPlaywrightPreset()
+      return true
+    }
+    return true
   }
 
   /** URL escolhida (`@url:<https URL>`, T58): valida e anexa como texto; nunca busca. */
@@ -5686,8 +6419,14 @@ export class ConversationController implements vscode.Disposable {
    * normal do `send` — fila (T18) incluída — sem tocar nos chips do
    * input: o texto já traz tudo o que precisa. Modelo/variante são os do
    * compositor, como no envio normal.
+   *
+   * Devolve `true` quando a mensagem foi entregue (`deliverPrompt` —
+   * uma falha aí lança) ou ficou em fila; `false` quando a fila a
+   * recusou (nada foi enviado nem enfileirado). Quem envia comentários
+   * de diff só os limpa com `true` (T69): a fila recusar em silêncio não
+   * pode apagar comentários do utilizador.
    */
-  private async sendPromptText(text: string, modelID: string, agent: AgentName): Promise<void> {
+  private async sendPromptText(text: string, modelID: string, agent: AgentName): Promise<boolean> {
     await this.ensureConnected()
     const bridge = this.bridge
     const sid = this.sessionID
@@ -5708,14 +6447,14 @@ export class ConversationController implements vscode.Disposable {
     }
     if (this.messageQueue.paused) this.messageQueue.resume()
     if (shouldQueueMessage(this.busy, this.messageQueue.size)) {
-      if (this.messageQueue.enqueue(entry)) {
-        this.postQueue()
-        void this.drainQueue()
-      }
-      return
+      if (!this.messageQueue.enqueue(entry)) return false
+      this.postQueue()
+      void this.drainQueue()
+      return true
     }
     await this.deliverPrompt(bridge, sid, entry)
     this.post({ type: "redoAvailable", available: false })
+    return true
   }
 
   /**
@@ -5826,6 +6565,9 @@ export class ConversationController implements vscode.Disposable {
   /** Volta a enviar ao webview a lista visível de alterações da sessão activa (T20). */
   private postFileChanges(): void {
     this.post({ type: "fileChanges", files: this.uiChanges() })
+    // T69: the pending-comments button follows the same refresh (a kept/
+    // undone file drops its comments in the manager hook below).
+    this.postDiffCommentCount()
     // Alterações no editor (T38): a lista visível manda nas decorações —
     // ficheiro mantido/desfeito sai do editor, ficheiro novo entra.
     void this.editorChanges.refreshAll()
@@ -5918,6 +6660,80 @@ export class ConversationController implements vscode.Disposable {
     }
     this.metadataDiffs.set(source.id, change)
     void this.editorChanges.refreshAll()
+    // Primeira edição DESTA volta inline (T60): é aqui que o "a trabalhar…"
+    // sai e o bloco alterado mais perto do cursor original é revelado.
+    this.noteInlineEditLanded(change)
+  }
+
+  /**
+   * Mostra o "a trabalhar…" de um pedido inline no editor com o documento
+   * da âncora (T60). Sem editor visível com esse documento, nada é reaberto.
+   */
+  private showInlineWorking(id: number, anchor: InlineAnchor): void {
+    this.inlineWorkingShown.add(id)
+    this.editorChanges.showInlineWorking(id, anchor.fsPath, anchor.line)
+  }
+
+  /** Retira o "a trabalhar…" de um pedido (primeira edição, fim, falha). */
+  private hideInlineWorking(id: number): void {
+    this.inlineWorkingShown.delete(id)
+    this.editorChanges.hideInlineWorking(id)
+  }
+
+  /** Retira todos os "a trabalhar…" desta conversa (sessão trocada, desligar). */
+  private hideAllInlineWorking(): void {
+    // Só os desta conversa: o gestor do editor é partilhado por todas.
+    for (const id of this.inlineWorkingShown) this.editorChanges.hideInlineWorking(id)
+    this.inlineWorkingShown.clear()
+  }
+
+  /**
+   * Uma edição do metadata bateu no documento (T60): regista o ficheiro no
+   * pedido em curso (é o que suprime o "não alterou" mesmo sem fotografia)
+   * e, na primeira edição DO ALVO dessa volta, tira o "a trabalhar…" e
+   * revela o bloco mais perto do cursor original — uma só vez por pedido,
+   * sem roubar foco, sem mover um cursor que o utilizador mexeu (seguido
+   * por eventos de selecção, não por posições), e sem reabrir um ficheiro
+   * que já não está visível.
+   */
+  private noteInlineEditLanded(change: FileChange): void {
+    if (this.inlineRequests.size === 0 || !change) return
+    const sid = this.sessionID
+    if (!sid) return
+    const landed = this.inlineRequests.noteMetadataEdit(sid, change.file)
+    if (!landed) return
+    this.hideInlineWorking(landed.id)
+    void this.revealInlineChange(landed, change)
+  }
+
+  /**
+   * Revela (sem focar) o bloco alterado mais perto da âncora num editor
+   * visível com o documento (T60). A decisão é a pura
+   * (`cursorMoved`; `nearestChangedLine` escolhe o bloco) e
+   * pode ser chamada da primeira edição (metadata) ou da fotografia do
+   * fim da volta (reveal tardio, sem metadata): em qualquer caso, uma só
+   * vez por pedido (`revealAttempted`). Se o editor ainda não recarregou
+   * o documento do disco, espera (limitada) pelas faixas — ver
+   * `EditorChangesManager.waitForChangedLines`.
+   */
+  private async revealInlineChange(req: PendingInlineRequest, change: FileChange): Promise<void> {
+    if (!req || req.revealAttempted) return
+    req.revealAttempted = true
+    const anchor = req.anchor
+    const editor = this.editorChanges.visibleEditorFor(anchor.fsPath)
+    if (!editor) return
+    if (req.cursorMoved) return
+    const lines = await this.editorChanges.waitForChangedLines(anchor.fsPath, change)
+    const fresh = this.editorChanges.visibleEditorFor(anchor.fsPath)
+    if (!fresh) return
+    if (req.cursorMoved) return
+    const best = nearestChangedLine(lines, anchor.line)
+    if (best === undefined) return
+    const target = Math.min(Math.max(best, 0), Math.max(fresh.document.lineCount - 1, 0))
+    const range = new vscode.Range(target, 0, target, 0)
+    // Sem roubar o foco: só a vista rola até ao bloco e o cursor virtualiza
+    // sem activar o editor; um utilizador noutro editor não é interrompido.
+    fresh.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport)
   }
 
   /** Alterações só do metadata, já juntas por ficheiro (patches pela ordem das parts). */
@@ -5978,30 +6794,117 @@ export class ConversationController implements vscode.Disposable {
   }
 
   /**
-   * Resolve a espera do inline (T22) com uma fotografia nova das alterações
-   * desta sessão: se a volta já acabou (`idle` visto) e a fotografia traz o
-   * ficheiro-alvo, abre o diff dele pelo mesmo `viewFileDiff` do T20 — sem
-   * duplicar a reconstrução do "antes" nem os documentos virtuais. Volta
-   * sem alteração nesse ficheiro só fica registada no canal de saída.
+   * Resolve o pedido inline mais antigo que já viu o seu `idle` com a
+   * fotografia recebida (T60): UMA fotografia resolve SÓ esse pedido — a
+   * mid-turn nunca resolve nada, e um segundo pedido entregue pelo dreno
+   * da fila não acaba com o primeiro. O fim da volta já não abre o
+   * separador de diff: as decorações/CodeLens do editor (T38) mostram a
+   * alteração. Esta fotografia decide o reveal tardio (quando o metadata
+   * não o deu durante a volta) e o aviso "não alterou", que só aparece
+   * quando nem o metadata nem a fotografia (contra a base da entrega —
+   * a fotografia é cumulativa da sessão) mostram qualquer mudança DESTA
+   * volta.
    */
   private resolveInlineDiff(sessionID: string, files: readonly FileChange[]): void {
-    const decision = this.inlineDiff.takeOnDiff(sessionID, files)
-    if (!decision) return
-    if (decision.file) {
-      void this.viewFileDiff(decision.file).catch((err) => {
-        this.output.appendLine(`[chat] abrir diff do inline falhou: ${errorMessage(err)}`)
-        this.post({ type: "error", message: errorMessage(err) })
-      })
-    } else {
-      this.output.appendLine("[chat] inline: a volta não alterou o ficheiro; diff não aberto")
+    const req = this.inlineRequests.takeOnSnapshot(sessionID)
+    if (!req) return
+    this.hideInlineWorking(req.id)
+    const targetChange = this.inlineRequests.snapshotTargetChange(req, files)
+    const metadataEdits = req.firstEditSeen || req.metadataFiles.length > 0
+    const snapshotAny = this.inlineRequests.snapshotChangedAny(req, files)
+    if (!metadataEdits && !snapshotAny) {
+      void vscode.window.showInformationMessage("O OpenCode não alterou este ficheiro.")
+    }
+    // Reveal tardio: o metadata não pousou durante a volta (a fotografia só
+    // chegou agora). O pedido já saiu do rastreador, por isso a revelação
+    // usa a cópia resolvida — nunca lê de volta um registo removido.
+    if (targetChange && !req.firstEditSeen) {
+      void this.revealInlineChange(req, targetChange)
     }
   }
 
   /** Lista para o webview: caminho/contagens e, onde o patch já não bate, `undoDisabled`. */
   private uiChanges(): UiFileChange[] {
-    return this.changes
-      .visible()
-      .map((c) => toUiFileChange(c, this.beforeByKey.has(fileChangeKey(c.file)) && this.beforeByKey.get(fileChangeKey(c.file)) === undefined))
+    // T69: no pruning here. `isReviewed` already requires the stored hash
+    // to match the change as it is now, so a stale mark never shows; the
+    // 50-session cap bounds the stored size. (Pruning on session change
+    // used to delete every mark of the old session: the new list is
+    // empty at that moment.) The store is read ONCE for the whole list —
+    // the main and worktree runtimes share `workspaceState`, so there is
+    // no per-runtime cache to go stale.
+    const store = this.reviewedStore()
+    // Server order is preserved in the payload; the webview groups tests
+    // at the end from `isTest`. `reviewed` requires the hash to match.
+    return this.changes.visible().map((c) => {
+      const ui = toUiFileChange(
+        c,
+        this.beforeByKey.has(fileChangeKey(c.file)) && this.beforeByKey.get(fileChangeKey(c.file)) === undefined,
+      )
+      if (this.reviewedFor(c, store)) ui.reviewed = true
+      if (isTestFile(c.file)) ui.isTest = true
+      return ui
+    })
+  }
+
+  /** Checkbox "Revisto" (T69): validates against the visible changes, stores the mark with its hash, republishes. */
+  private setFileReviewed(file: unknown, reviewed: unknown): void {
+    if (typeof file !== "string" || file.trim() === "" || typeof reviewed !== "boolean") return
+    const sid = this.sessionID
+    if (!sid) return
+    const change = this.changes.visible().find((c) => fileChangeKey(c.file) === fileChangeKey(file))
+      ?? this.changes.find(file)
+    // The file must be a visible change of this session (no marks for
+    // kept/undone/unknown files); absolute/relative tolerance via `find`.
+    if (!change || !this.changes.isVisible(change.file)) return
+    const result = setReviewed(this.reviewedStore(), sid, change, reviewed, { platform: process.platform })
+    if (!result.changed) {
+      this.postFileChanges()
+      return
+    }
+    void this.context.workspaceState.update(REVIEWED_KEY, result.store)
+    this.postFileChanges()
+  }
+
+  /** Pending diff-comment count of this conversation (T69), for the bar button and tests. */
+  postDiffCommentCount(): void {
+    const count = this.runtime.diffComments.countFor(this.diffCommentHost())
+    this.post({ type: "diffComments", count })
+  }
+
+  /**
+   * "Enviar comentários" from the bar (T69): one prompt through the
+   * normal queue path. Threads clear ONLY when the send was accepted
+   * or queued (`sendPromptText` → `true`) — a refused enqueue or a
+   * failed delivery keeps the comments — and only
+   * the threads THIS prompt included (a comment written while the send
+   * waited must survive).
+   */
+  async sendDiffComments(): Promise<boolean> {
+    if (this.sendingDiffComments) return false
+    const comments = this.runtime.diffComments.commentsFor(this.diffCommentHost())
+    if (comments.length === 0) return false
+    const prompt = buildDiffCommentsPrompt(comments)
+    if (prompt === "") return false
+    this.sendingDiffComments = true
+    try {
+      const modelID = this.activeModelID ?? this.modelOptions()[0].modelID
+      const accepted = await this.sendPromptText(prompt, modelID, this.effectiveAgentForSend(undefined))
+      if (!accepted) {
+        this.post({ type: "error", message: "Não foi possível enviar os comentários ao agente." })
+        this.postDiffCommentCount()
+        return false
+      }
+      this.runtime.diffComments.clearThreads(comments.map((c) => c.thread))
+      this.postDiffCommentCount()
+      return true
+    } catch (err) {
+      this.output.appendLine(`[chat] enviar comentários falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: "Não foi possível enviar os comentários ao agente." })
+      this.postDiffCommentCount()
+      return false
+    } finally {
+      this.sendingDiffComments = false
+    }
   }
 
   /** Volta a enviar ao webview a fila de mensagens actual (T18); substitui a anterior. */
@@ -6098,6 +7001,7 @@ export class ConversationController implements vscode.Disposable {
     sid: string,
     restored: boolean,
     title?: string,
+    origin?: QuickChatSessionOrigin,
   ): Promise<boolean> {
     if (this.disposed || this.runtime.bridge !== bridge) return false
     const owner = this.runtime.registry.ownerOf(sid)
@@ -6105,6 +7009,10 @@ export class ConversationController implements vscode.Disposable {
     if (title) this.sessionTitle = title
     this.setSessionID(sid)
     if (this.sessionID !== sid) return false
+    // Quick chat (T60): só uma sessão NASCIDA aqui entra no conjunto próprio;
+    // a adoptada/de outra conversa nunca é marcada (nunca se apaga ao fechar).
+    if (origin === "created") this.noteQuickCreatedSession(sid)
+    else if (!this.isQuickChat) this.runtime.unmarkQuickCreatedElsewhere(sid)
     this.busy = false
     this.post({ type: "sessionReset", sessionID: sid })
     this.postBookmarks()
@@ -6159,6 +7067,9 @@ export class ConversationController implements vscode.Disposable {
       // As alterações só do metadata eram também da sessão anterior (T38, revisão).
       this.metadataDiffs.clear()
       this.beforeByKey.clear()
+      // T69: os comentários dos diffs eram da sessão anterior — caem com ela
+      // (o host fica: a conversa continua, só a sessão mudou).
+      this.runtime.diffComments.clearConversation(this.id)
       this.postFileChanges()
       this.autoReplied.clear()
       // Os provisórios por associar são da sessão anterior: trocá-la (ou
@@ -6173,8 +7084,9 @@ export class ConversationController implements vscode.Disposable {
       // As mensagens em fila eram para a sessão anterior (T18): caem com ela.
       this.messageQueue.setSession(sid)
       this.postQueue()
-      // As esperas do diff do inline (T22) eram da sessão anterior: caem também.
-      this.inlineDiff.clear()
+      // O "a trabalhar…" e os pedidos inline (T60) eram da sessão anterior.
+      this.hideAllInlineWorking()
+      this.inlineRequests.clear()
       // T63: as tarefas em execução e a notificação armada eram da sessão
       // anterior: caem com ela (a nova lista chega pelo resync/histórico).
       this.runningTaskList = []
@@ -6206,7 +7118,7 @@ export class ConversationController implements vscode.Disposable {
           this.sessionID = previous
           return
         }
-        if (this.kind === "panel") this.desiredSessionID = sid
+        if (this.kind === "panel" || this.kind === "quick") this.desiredSessionID = sid
       }
       if (sid === undefined) this.sessionTitle = undefined
     }
@@ -6224,6 +7136,12 @@ export class ConversationController implements vscode.Disposable {
       this.postOutputStyle()
       this.requestStatusLine()
       this.runtime.notifySessionChanged(this)
+    }
+    // Quick chat (T60): uma conversa não-quick que acabou de adoptar esta
+    // sessão tornou-a real — sai do conjunto próprio da quick chat criadora
+    // e dos pendentes, para nunca ser apagada ao fechar aquela.
+    if (sid !== undefined && !this.isQuickChat && sid !== previous) {
+      this.runtime.unmarkQuickCreatedElsewhere(sid)
     }
   }
 
@@ -6481,6 +7399,26 @@ export class ConversationController implements vscode.Disposable {
       return
     }
     this.post({ type: "permission", request })
+  }
+
+  /**
+   * Eventos da sessão temporária da captura de página (T68), chamados
+   * antes do encaminhamento: os pedidos de permissão/pergunta dela
+   * recusam-se sem cartão, para nunca bloquearem. Devolve `true` quando
+   * o evento era da sessão temporária.
+   */
+  onScreenshotEvent(ev: BridgeEvent): boolean {
+    const session = this.screenshotSession
+    if (!session) return false
+    if (ev.kind !== "permission" && ev.kind !== "question" && ev.kind !== "permissionResolved" && ev.kind !== "questionResolved") {
+      return false
+    }
+    const sid =
+      ev.kind === "permission" || ev.kind === "question"
+        ? ev.request.sessionID
+        : undefined
+    if (sid !== session.sessionID) return false
+    return session.onEvent(ev)
   }
 
   /**
@@ -7033,6 +7971,11 @@ export class ConversationController implements vscode.Disposable {
    * do diff do ficheiro-alvo — é neste momento, e só nele, que a volta
    * começa, mesmo que tenha esperado em fila; se o servidor recusar a
    * entrega, a espera cancela-se com o resto.
+   *
+   * Inline (T60): no mesmo momento nasce também o pedido rastreado com a
+   * âncora do editor (ficheiro/linha/coluna fotografados pelo chamador em
+   * `entry.inlineAnchor`) e o "a trabalhar…" aparece. Edições de voltas
+   * anteriores no mesmo ficheiro nunca contam como a primeira desta volta.
    */
   private async deliverPrompt(
     bridge: IOpencodeBridge,
@@ -7092,9 +8035,17 @@ export class ConversationController implements vscode.Disposable {
       this.planReviewState = undefined
       this.postPlanReview()
     }
-    const inlineWaitID = entry.inlineFileCandidates
-      ? this.inlineDiff.start(sid, entry.inlineFileCandidates)
+    // Inline (T60): a volta começa aqui, na entrega — a decoração
+    // "a trabalhar…" só nasce agora, nunca quando a mensagem entra na fila.
+    // A base é a fotografia cumulativa conhecida agora (working set):
+    // a `session.diff` é cumulativa da sessão, por isso o fim da volta só
+    // conta o que difere desta base.
+    const inlineRequestID = entry.inlineAnchor
+      ? this.inlineRequests.start(sid, entry.inlineAnchor, this.changes.all())
       : undefined
+    if (inlineRequestID !== undefined && entry.inlineAnchor) {
+      this.showInlineWorking(inlineRequestID, entry.inlineAnchor)
+    }
     // "provider/modelo" (ex.: "gateway/executor"); sem "/" usa o provider predefinido
     const parsed = this.parseModel(entry.modelID)
     // A resposta que vem é deste modelo: é contra o limite dele que o
@@ -7166,7 +8117,10 @@ export class ConversationController implements vscode.Disposable {
       this.liveTurnVariant = stillRunning ? previousVariant : undefined
       this.liveTurnAgent = stillRunning ? previousAgent : undefined
       this.pendingUserMessages.discard(tempID)
-      if (inlineWaitID !== undefined) this.inlineDiff.cancel(inlineWaitID)
+      if (inlineRequestID !== undefined) {
+        this.hideInlineWorking(inlineRequestID)
+        this.inlineRequests.cancel(inlineRequestID)
+      }
       this.busy = stillRunning
       throw err
     }
@@ -8320,9 +9274,16 @@ export class ConversationController implements vscode.Disposable {
 
   // ---------- Alterações da sessão (T20) ----------
 
-  /** URI do documento virtual com o conteúdo de antes de um ficheiro. */
+  /**
+   * URI do documento virtual com o conteúdo de antes de um ficheiro. O
+   * caminho é o do ficheiro real: o multi-diff (T69) mostra-o no título de
+   * um ficheiro apagado e, com outro caminho, marcava os restantes como
+   * mudados de nome. Quem lê o conteúdo usa só a query.
+   */
   private beforeUriFor(file: string): vscode.Uri {
-    return vscode.Uri.parse(`opencode-before:///antes?file=${encodeURIComponent(file)}`)
+    const uri = vscode.Uri.parse(`opencode-before:///antes?file=${encodeURIComponent(file)}`)
+    const target = this.resolveChangeUri(file, false)
+    return target ? uri.with({ path: target.path }) : uri
   }
 
   /** URI do documento virtual com o patch cru de um ficheiro (só leitura). */
@@ -8524,7 +9485,76 @@ export class ConversationController implements vscode.Disposable {
       }
     }
     const label = `${path.basename(target.fsPath)} (antes)`
+    // T69: a diff aberta por esta conversa é comentável deste lado.
+    this.runtime.diffComments.noteOpenedDiff(this.id, this.sessionID, target, change.file)
     await vscode.commands.executeCommand("vscode.diff", this.beforeUriFor(change.file), target, label)
+  }
+
+  /**
+   * "Ver todas" (T69): opens the VS Code multi-diff (`vscode.changes`)
+   * with every visible change of this session, original against the file
+   * on disk. Every path goes through `resolveChangeUri` (worktree
+   * conversations have another root) and every "before" is rebuilt with
+   * `resolveBefore` first; a file whose "before" cannot be rebuilt
+   * (changed after the agent) is left out and counted in a pt-PT notice
+   * afterwards. If none is left, no empty editor opens. If the session
+   * changes while the list is being prepared, it stops.
+   */
+  async viewAllChanges(): Promise<void> {
+    const sid = this.sessionID
+    if (!sid) return
+    const visible = this.changes.visible()
+    if (visible.length === 0) return
+    const resolved: { change: FileChange; before: string | undefined; resolvable: boolean; target: vscode.Uri | undefined }[] = []
+    for (const change of visible) {
+      if (this.sessionID !== sid) return
+      const target = this.resolveChangeUri(change.file, false)
+      const before = target ? await this.resolveBefore(change) : undefined
+      if (this.sessionID !== sid) return
+      resolved.push({ change, before, resolvable: target !== undefined, target })
+    }
+    if (this.sessionID !== sid) return
+    const plan = planChangesView(resolved)
+    if (plan.entries.length === 0) {
+      if (plan.skipped.length > 0) {
+        this.postFileChanges()
+        void vscode.window.showInformationMessage(
+          `Nenhum ficheiro pôde ser aberto no multi-diff: ${plan.skipped.length} ${plan.skipped.length === 1 ? "ficheiro mudou depois do agente" : "ficheiros mudaram depois do agente"}. Usa "Ver diff" num ficheiro para ver o patch.`,
+        )
+      }
+      return
+    }
+    const byKey = new Map(resolved.map((r) => [fileChangeKey(r.change.file), r]))
+    const list: [vscode.Uri, vscode.Uri | undefined, vscode.Uri | undefined][] = []
+    for (const entry of plan.entries) {
+      const item = byKey.get(fileChangeKey(entry.file))
+      const target = item?.target
+      if (!target) continue
+      // T69: fire the before-change for every file BEFORE opening, exactly
+      // as `viewFileDiff` does — an already-open "before" document must
+      // refresh its content, not show the old snapshot.
+      if (!entry.isNew) this.fireBeforeChange(entry.file)
+      const original = entry.isNew ? undefined : this.beforeUriFor(entry.file)
+      const modified = entry.isDeleted ? undefined : target
+      list.push([target, original, modified])
+      // T69: commenting is offered on the modified side of these diffs.
+      if (modified) this.runtime.diffComments.noteOpenedDiff(this.id, sid, modified, entry.file)
+    }
+    if (list.length === 0) return
+    try {
+      await vscode.commands.executeCommand("vscode.changes", "Alterações da sessão", list)
+    } catch (err) {
+      this.output.appendLine(`[chat] ver todas falhou: ${errorMessage(err)}`)
+      this.post({ type: "error", message: "Não foi possível abrir as alterações todas." })
+      return
+    }
+    if (plan.skipped.length > 0) {
+      // Notice, not an error: the multi-diff opened fine for the rest.
+      const n = plan.skipped.length
+      void vscode.window.showInformationMessage(
+        `${n} ${n === 1 ? "ficheiro ficou de fora" : "ficheiros ficaram de fora"} do multi-diff porque ${n === 1 ? "mudou" : "mudaram"} depois do agente. Usa "Ver diff" ${n === 1 ? "nesse ficheiro" : "nesses ficheiros"} para ver o patch.`,
+      )
+    }
   }
 
   /** "Manter" (T20): tira o ficheiro da lista sem tocar no disco. O caminho pode vir absoluto do diff inline (T37): canoniza-se antes. Sem entrada no working set (T38, revisão), tira o ficheiro do metadata — as decorações/CodeLens do editor desaparecem da mesma maneira. */
@@ -8532,6 +9562,8 @@ export class ConversationController implements vscode.Disposable {
   keepFileChange(file: string): void {
     file = this.changes.find(file)?.file ?? this.metadataChangeFor(file)?.file ?? file
     this.changes.keep(file)
+    // T69: um ficheiro que sai da lista perde os seus comentários.
+    this.runtime.diffComments.dropFile(this.id, file)
     this.forgetMetadataFileChange(file)
     // Republicar mesmo sem mudança (T37): é o sinal para o webview limpar
     // a espera de um "Manter" do diff inline que não tirou nada da lista.
@@ -8692,6 +9724,8 @@ export class ConversationController implements vscode.Disposable {
     }
     this.beforeByKey.delete(fileChangeKey(fresh.file))
     this.forgetMetadataFileChange(fresh.file)
+    // T69: the file leaves the list when its metadata change is undone.
+    this.runtime.diffComments.dropFile(this.id, fresh.file)
     this.fireBeforeChange(fresh.file)
     this.output.appendLine(`[chat] alteração do metadata desfeita: ${fresh.file}`)
     this.postFileChanges()
@@ -8774,6 +9808,8 @@ export class ConversationController implements vscode.Disposable {
     }
     this.beforeByKey.delete(fileChangeKey(fresh.file))
     const listed = this.changes.forget(fresh.file) !== undefined
+    // T69: um ficheiro desfeito sai da lista e perde os seus comentários.
+    this.runtime.diffComments.dropFile(this.id, fresh.file)
     // O mesmo ficheiro pode existir só no metadata (T38, revisão): desfeita
     // a alteração, as decorações dele não voltam por essa via.
     this.forgetMetadataFileChange(fresh.file)
@@ -8893,11 +9929,20 @@ export class ConversationController implements vscode.Disposable {
       await vscode.workspace.fs.writeFile(target, new TextEncoder().encode(reverted))
     }
     if (fromWorkingSet) {
-      this.changes.update(fresh.file, fileChangeWithoutEditorHunk(fresh, hunkId))
+      const remaining = fileChangeWithoutEditorHunk(fresh, hunkId)
+      this.changes.update(fresh.file, remaining)
+      // T69: undoing the LAST hunk removes the file from the list, and its
+      // comments go with it (the same drop as Manter/Desfazer do ficheiro).
+      if (remaining === undefined) {
+        this.runtime.diffComments.dropFile(this.id, fresh.file)
+      }
     } else {
       // Só do metadata (T38, revisão): a entrada do editor passa a só os
       // blocos que restam (ou sai de vez, sem resto nenhum).
-      this.replaceMetadataFileChange(fresh.file, fileChangeWithoutEditorHunk(fresh, hunkId))
+      const remaining = fileChangeWithoutEditorHunk(fresh, hunkId)
+      this.replaceMetadataFileChange(fresh.file, remaining)
+      // T69: sem blocos restantes, o ficheiro deixa de ser comentável.
+      if (remaining === undefined) this.runtime.diffComments.dropFile(this.id, fresh.file)
     }
     this.beforeByKey.delete(fileChangeKey(fresh.file))
     this.fireBeforeChange(fresh.file)
@@ -8911,6 +9956,8 @@ export class ConversationController implements vscode.Disposable {
     let changed = false
     for (const change of this.changes.visible()) {
       if (this.changes.keep(change.file)) changed = true
+      // T69: todos os ficheiros saíram da lista — os comentários caem.
+      this.runtime.diffComments.dropFile(this.id, change.file)
     }
     if (changed) this.postFileChanges()
   }
@@ -9501,9 +10548,9 @@ export class ConversationController implements vscode.Disposable {
       // provisórios pendentes já não podem ser associados com segurança
       // (o id real seguinte seria de outra mensagem), por isso a fila cai.
       this.pendingUserMessages.clear()
-      // As esperas do diff do inline (T22) não sobrevivem à queda: reabrir o
-      // diff por uma fotografia posterior seria fora do fim da volta.
-      this.inlineDiff.clear()
+      // O "a trabalhar…" (T60) também não sobrevive à queda da ligação.
+      this.hideAllInlineWorking()
+      this.inlineRequests.clear()
       this.setServerActivity("reconnecting")
       this.post({ type: "status", state: "error", message: "Ligação perdida, a reconectar…" })
       return
@@ -9563,7 +10610,9 @@ export class ConversationController implements vscode.Disposable {
     // A volta que este erro cancelou não abre diff nenhum no fim (T22):
     // a espera mais antiga desta sessão cai já, antes do `idle` a seguir.
     if (ev.kind === "error" && ev.sessionID && (pausesQueue || (ev.aborted && ev.sessionError))) {
-      this.inlineDiff.dropOldest(ev.sessionID)
+      // Inline (T60): a volta cancelada também tira o "a trabalhar…".
+      const dropped = this.inlineRequests.dropOldest(ev.sessionID)
+      if (dropped) this.hideInlineWorking(dropped.id)
     }
     this.forward(ev)
     // T63: uma part tool ao vivo pode criar/acabar uma tarefa em execução
@@ -9572,15 +10621,15 @@ export class ConversationController implements vscode.Disposable {
     if (pausesQueue) this.postQueue()
     // Ao passar a idle, a mensagem seguinte em fila é enviada (T18) — salvo
     // fila pausada, que o `drainQueue` recusa drenar (revisão T18). O `idle`
-    // marca também o fim da volta inline mais antiga (T22), antes do dreno:
-    // a espera dela resolve-se na fotografia do diff que a bridge pede
-    // neste mesmo `idle`, mesmo que o dreno já tenha entregue outra.
+    // marca também o fim da volta inline mais antiga, antes do dreno: o
+    // "a trabalhar…" sai aqui, sem esperar pela fotografia do diff.
     if (ev.kind === "status" && ev.state === "idle") {
+      const ended = this.inlineRequests.onIdle(ev.sessionID)
+      if (ended) this.hideInlineWorking(ended.id)
       // Fim de turno (T70): corrida da linha de estado em fundo; vários
       // `idle` seguidos colapsam numa só corrida (corredor) e nunca atrasam
       // o turno nem o dreno da fila.
       this.requestStatusLine()
-      this.inlineDiff.onIdle(ev.sessionID)
       // A volta acabou (T41): a variante ao vivo só vale até aqui.
       this.liveTurnVariant = undefined
       // Fim de um turno Plan com texto (T56): mostra a barra de revisão
@@ -9735,6 +10784,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   effortByModel: Record<string, string>
   /** Marcadores por sessão (T50), persistidos no `workspaceState`. */
   bookmarks: Bookmark[] = []
+  /**
+   * Diff comments (T69): ONE manager for the whole extension (shared with
+   * worktree runtimes). Reviewed marks (T69) are NOT cached here: the
+   * main and worktree runtimes share `workspaceState`, so each read goes
+   * to the state (`cleanReviewedStore(workspaceState.get(REVIEWED_KEY))`).
+   */
+  readonly diffComments: DiffCommentsManager
   /** Organização das sessões (T57): fixadas/arquivadas por id, persistida no `workspaceState`. */
   sessionMeta: Record<string, SessionMeta> = {}
   /** Decorações/CodeLens do editor (T38): um só gestor para todas as conversas. */
@@ -9759,6 +10815,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   private assignChain: Promise<void> = Promise.resolve()
   /** Cadeia que serializa a limpeza das sessões antigas (uma de cada vez). */
   private pruneChain: Promise<void> = Promise.resolve()
+  /** Sessões temporárias (commit/terminal) ainda a correr (T60): pedidos aqui são rejeitados. */
+  readonly tempSessionIDs = new Set<string>()
   /** Sessões filhas (subagentes) -> pai, aprendidas ao encaminhar permissões. */
   readonly ancestry = new SessionAncestry()
   /** "Permitir sempre" por conversa (sessão raiz), herdados pelos subagentes. */
@@ -9784,6 +10842,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    */
   readonly hookRunner: HookRunner
   /**
+   * Dictation controller (T71): ONE in the whole extension, created
+   * in `extension.ts` `activate()` and handed to every runtime
+   * (shared with worktree runtimes, T67). NOT owned/disposed here:
+   * disposing a runtime stops only a dictation its conversations own.
+   */
+  readonly dictation: DictationController
+  /**
    * Saída recente por terminal (T58, `@terminal`): uma só subscrição por
    * runtime (nunca por conversa — o aviso de listeners workspace duplicados).
    * Só com shell integration activo é que há saída para ler; sem ela, o
@@ -9798,8 +10863,9 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   /**
    * T67: runtime de worktree ligada a um segundo servidor. `undefined`
    * no servidor principal (o comportamento é exactamente o de hoje).
+   * The shared dictation controller (T71) rides in the same options.
    */
-  readonly worktreeOptions: WorktreeRuntimeOptions | undefined
+  readonly worktreeOptions: RuntimeOptions | undefined
   /** T67: true quando esta runtime criou o seu `editorChanges` (principal). */
   private readonly ownsEditorChanges: boolean
 
@@ -9810,19 +10876,28 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     readonly output: vscode.OutputChannel,
     /** Barra de estado (T26): recebe a fotografia do controlador principal. */
     private readonly onStatusBar?: (snapshot: StatusBarSnapshot) => void,
-    /** T67: opções da runtime de worktree; ausente na runtime principal. */
-    worktreeOptions?: WorktreeRuntimeOptions,
+    /** T67: opções da runtime (worktree + ditado partilhado); ausente na principal salvo o ditado. */
+    worktreeOptions?: RuntimeOptions,
   ) {
     this.worktreeOptions = worktreeOptions
     this.ownsEditorChanges = !worktreeOptions?.sharedEditorChanges
     this.traces = new TracesServer(output)
     this.graphBuilder = new GraphBuilder(output, () => this.restart())
     this.hookRunner = new HookRunner(context, output, this.worktreeRoot)
+    this.dictation = worktreeOptions?.dictation ?? (() => { throw new Error("ChatRuntime requires the shared DictationController (extension.ts).") })()
+    // Diff comments (T69): ONE manager per extension; the main runtime
+    // creates it, worktree runtimes share the handed-in one.
+    this.diffComments = worktreeOptions?.diffComments ?? (() => { throw new Error("ChatRuntime requires the shared DiffCommentsManager (extension.ts).") })()
     this.effortByModel = cleanEffortByModel(this.context.workspaceState.get(EFFORT_BY_MODEL_KEY))
     // Marcadores por sessão (T50): mesma guarda partilhada que os esforços.
     this.bookmarks = cleanBookmarks(this.context.workspaceState.get(BOOKMARKS_KEY))
     // Organização das sessões (T57): metadados do cliente por id de sessão.
     this.sessionMeta = cleanSessionMeta(this.context.workspaceState.get(SESSION_META_KEY))
+    // Quick chats (T60): ids que ficaram por apagar (janela fechada ou
+    // servidor em baixo) — saem na próxima ligação (`doConnect`).
+    this.quickPendingDelete = cleanPendingDeleteIDs(
+      this.context.workspaceState.get(QUICK_CHAT_PENDING_KEY),
+    )
     this.exitSub = server.onUnexpectedExit((detail) => {
       this.output.appendLine(`[chat] servidor terminou: ${detail}`)
       this.disposeBridge()
@@ -9973,7 +11048,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     // T67: a barra de estado é da runtime principal; uma runtime de
     // worktree nunca a pinta (não luta com a principal). O callback é
     // da construção — aqui só se ignora quando há worktree.
-    if (this.worktreeOptions) return
+    if (this.worktreeRoot) return
     const primary = this.primaryController()
     if (primary) this.onStatusBar?.(primary.statusSnapshot())
   }
@@ -10065,6 +11140,10 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       const bridge = this.bridge
       if (!bridge || this.disposed) return
       const keep = maxSessionsSetting()
+      // Quick chats (T60): as efémeras saem da lista ANTES do cálculo —
+      // não contam para o limite (não são ids protegidos nele) e nunca são
+      // retidas/apagadas pela limpeza (a quick chat apaga-as ao fechar).
+      const ephemeral = new Set([...this.quickPendingDelete, ...this.allQuickCreated()])
       const open = this.registry
         .ids()
         .map((id) => this.registry.sessionOf(id))
@@ -10079,7 +11158,7 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         this.sessionMeta = keptMeta
         void this.context.workspaceState.update(SESSION_META_KEY, keptMeta)
       }
-      const organized = mergeSessionMeta(sessions, this.sessionMeta)
+      const organized = excludeIds(mergeSessionMeta(sessions, this.sessionMeta), ephemeral)
       if (keep > 0) {
         if (sessionRetentionSetting() === "delete") {
           // Comportamento antigo (T10): apaga no servidor as que excedem.
@@ -10137,16 +11216,143 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
    * própria sessão é tratado pelo próprio `deleteSession`.
    */
   notifySessionDeleted(sessionID: string, except: ConversationController): void {
+    // T69: marks of the deleted session fall with it — written ONCE, here
+    // (the deleter calls this; the comment threads drop below, and the
+    // notifyCount in there reposts the count to the owning conversation).
+    this.forgetReviewedSession(sessionID)
+    this.diffComments.dropSession(sessionID)
     const ownerID = this.registry.ownerOf(sessionID)
     if (!ownerID || ownerID === except.id) return
     const owner = this.controllers.get(ownerID)
     if (owner) void owner.replaceDeletedSession()
   }
 
+  /**
+   * Drops a deleted session's reviewed marks from `workspaceState` (T69),
+   * computed from a fresh read (the state is shared with the worktree
+   * runtimes). The single place this write happens.
+   */
+  forgetReviewedSession(sessionID: string): void {
+    const next = reviewedWithoutSession(
+      cleanReviewedStore(this.context.workspaceState.get(REVIEWED_KEY)),
+      sessionID,
+    )
+    void this.context.workspaceState.update(REVIEWED_KEY, next)
+  }
+
   /** Guarda o mapa de esforços por modelo no `workspaceState` (T41). */
   persistEffortMap(next: Record<string, string>): void {
     this.effortByModel = next
     void this.context.workspaceState.update(EFFORT_BY_MODEL_KEY, next)
+  }
+
+  /** Ids efémeros de quick chats (T60) ainda por apagar, guardados no workspace. */
+  quickPendingDelete: string[] = []
+  /** Cadeia que serializa os apagamentos pendentes de quick chats. */
+  private quickDeleteChain: Promise<void> = Promise.resolve()
+
+  /** Guarda a lista de apagamentos pendentes de quick chats (T60) no workspace. */
+  persistQuickPending(next: readonly string[]): void {
+    this.quickPendingDelete = cleanPendingDeleteIDs(next)
+    void this.context.workspaceState.update(QUICK_CHAT_PENDING_KEY, this.quickPendingDelete)
+  }
+
+  /** "Manter" (T60): tira ids dos pendentes de apagamento. */
+  removeQuickPending(ids: readonly string[]): void {
+    if (ids.length === 0) return
+    this.persistQuickPending(removePendingDeleteIDs(this.quickPendingDelete, ids))
+  }
+
+  /** Guarda um id como pendente logo ao criar a sessão (T60): sem isto, uma janela fechada perdia-o. */
+  addQuickPending(ids: readonly string[]): void {
+    if (ids.length === 0) return
+    this.persistQuickPending(addPendingDeleteIDs(this.quickPendingDelete, ids))
+  }
+
+  /** Ids pendentes de apagamento de quick chats (T60). */
+  pendingQuickDeletes(): string[] {
+    return [...this.quickPendingDelete]
+  }
+
+  /**
+   * Apaga as sessões que uma quick chat criou ao fechar (T60): só os ids
+   * registados como criados por ela — nunca "a sessão actual" às cegas — e
+   * só quando nenhuma conversa os tem abertos agora. Os que não derem para
+   * apagar já (sem ligação/servidor em baixo) ficam pendentes no workspace
+   * e saem na próxima ligação (`deletePendingQuickSessions` no connect).
+   * O abort de uma volta em curso vem antes do apagar.
+   */
+  deleteQuickChatSessions(
+    controller: ConversationController,
+    currentSessionID: string | undefined,
+    created: readonly string[],
+    kept: boolean,
+  ): Promise<void> {
+    const targets = created.filter((id) =>
+      shouldDeleteQuickSession({ createdByQuickChat: new Set(created), sessionID: id, kept }),
+    )
+    if (targets.length === 0 && !kept) return Promise.resolve()
+    if (kept) {
+      this.removeQuickPending(targets)
+      return Promise.resolve()
+    }
+    // Mantém os ids já pendentes: a sessão actual só entra se foi criada aqui.
+    const pending = addPendingDeleteIDs(this.quickPendingDelete, targets)
+    this.persistQuickPending(pending)
+    return this.flushQuickPendingDelete()
+  }
+
+  /** Sessões criadas por quick chats ainda abertas (T60). */
+  allQuickCreated(): string[] {
+    const out: string[] = []
+    for (const c of this.controllers.values()) {
+      if (c.isQuick) out.push(...c.quickCreatedSessionIDs())
+    }
+    return out
+  }
+
+  /** Tira um id do conjunto próprio de qualquer quick chat aberta (T60). */
+  unmarkQuickCreatedElsewhere(sessionID: string): void {
+    for (const c of this.controllers.values()) {
+      if (c.isQuick && c.quickCreatedSessionIDs().includes(sessionID)) {
+        c.unmarkQuickCreatedSession(sessionID)
+      }
+    }
+    this.removeQuickPending([sessionID])
+  }
+
+  /** Tenta apagar já os pendentes de quick chats que ninguém tem abertos. */
+  async flushQuickPendingDelete(): Promise<void> {
+    const run = async (): Promise<void> => {
+      const bridge = this.bridge
+      if (!bridge || this.disposed) return
+      // Uma quick chat ainda aberta pode ter mudado de sessão cá dentro e
+      // querer voltar: os seus ids não saem enquanto ela viver.
+      const openQuick = new Set(this.allQuickCreated())
+      const deletable = deletablePendingIDs(this.quickPendingDelete, (id) =>
+        openQuick.has(id) ? "quick-open" : this.registry.ownerOf(id),
+      )
+      for (const sid of deletable) {
+        try {
+          await bridge.abort(sid).catch(() => undefined)
+          await bridge.deleteSession(sid)
+          this.output.appendLine(`[chat] sessão efémera da quick chat apagada: ${sid}`)
+          this.persistQuickPending(removePendingDeleteIDs(this.quickPendingDelete, [sid]))
+        } catch (err) {
+          if (isSessionGoneError(err)) {
+            this.persistQuickPending(removePendingDeleteIDs(this.quickPendingDelete, [sid]))
+            this.output.appendLine(`[chat] sessão efémera ${sid} já não existe no servidor (404): pendente removido`)
+          } else {
+            this.output.appendLine(`[chat] apagar sessão efémera ${sid} falhou: ${errorMessage(err)}`)
+          }
+        }
+      }
+    }
+    const next = this.quickDeleteChain.then(run, run)
+    this.quickDeleteChain = next.catch((err: unknown) => {
+      this.output.appendLine(`[chat] apagar sessões efémeras falhou: ${errorMessage(err)}`)
+    })
+    await this.quickDeleteChain
   }
 
   /** Guarda os metadados de organização das sessões (T57) no `workspaceState`. */
@@ -10252,6 +11458,10 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     this.terminalCloseSub.dispose()
     this.beforeEmitter.dispose()
     this.hookRunner.dispose()
+    // T71: the shared controller is NOT disposed with a runtime; each
+    // conversation's dispose already stopped a dictation it owned.
+    // T69: the shared diff-comments manager is likewise NOT disposed here
+    // (it lives in `extension.ts` subscriptions).
     this.bridge?.dispose()
     this.bridge = undefined
   }
@@ -10293,6 +11503,9 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
         if (this.bridge === created) this.dispatchBridgeEvent(ev)
       })
       this.bridge = created
+      // Quick chats (T60): apagamentos pendentes de sessões efémeras saem já
+      // na primeira ligação; os abertos noutra conversa ficam para depois.
+      void this.flushQuickPendingDelete()
       // T59: limpeza de forks de pergunta lateral esquecidos (crash/force-quit
       // sem dispose): primeira ligação apaga os títulos com o marcador.
       // Os forks vivos das conversas desta janela ficam (reconexão).
@@ -10363,8 +11576,11 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       }
       if (this.bridge !== bridge || controller.isDisposed || controller.activeSessionID) return
       const sid = await bridge.createSession()
-      if (this.bridge !== bridge || controller.isDisposed) return
-      await controller.adoptSession(bridge, sid, false)
+      if (this.bridge !== bridge || controller.isDisposed) {
+        if (controller.quickEphemeral) await bridge.deleteSession(sid).catch(() => undefined)
+        return
+      }
+      await controller.adoptSession(bridge, sid, false, undefined, "created")
     }
     const next = this.assignChain.then(run, run)
     this.assignChain = next.then(
@@ -10372,6 +11588,31 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       () => undefined,
     )
     return next
+  }
+
+  /**
+   * Providers reduzidos a `{id, baseURL}` da ligação actual (T61): só o
+   * `options.baseURL` do provider interessa às sugestões inline; sem
+   * ligação devolve `[]` e nada é pedido ao servidor só para isto. A
+   * resposta crua nunca sai da bridge (pode trazer um `apiKey`).
+   */
+  async providerSummaries(): Promise<Array<{ id: string; baseURL?: string }>> {
+    const bridge = this.bridge
+    if (!bridge?.providerSummaries) return []
+    try {
+      return await bridge.providerSummaries()
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Modelo activo da conversa principal (T61): o fallback de baseURL das
+   * sugestões sai do provider deste modelo. `undefined` enquanto nenhuma
+   * conversa escolheu um modelo nesta execução.
+   */
+  activeModelID(): string | undefined {
+    return this.primaryController()?.statusSnapshot().modelID
   }
 
   /**
@@ -10441,8 +11682,23 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     for (const c of this.controllers.values()) {
       if (c.sideQuestions.onEvent(ev)) return
     }
+    // T68: pedidos da sessão temporária da captura recusam-se sem cartão
+    // (o dono trata disso antes de qualquer encaminhamento).
+    for (const c of this.controllers.values()) {
+      if (c.onScreenshotEvent(ev)) return
+    }
     if (ev.kind === "disconnected" || ev.kind === "connected") {
       for (const c of this.controllers.values()) c.onEvent(ev)
+      return
+    }
+    // Sessão temporária (T60): ninguém vê o pedido e a espera duraria 180 s —
+    // rejeita já para a volta continuar ou terminar.
+    if (ev.kind === "permission" && this.tempSessionIDs.has(ev.request.sessionID)) {
+      void this.bridge?.replyPermission(ev.request.sessionID, ev.request.id, "reject").catch(() => undefined)
+      return
+    }
+    if (ev.kind === "question" && this.tempSessionIDs.has(ev.request.sessionID)) {
+      void this.bridge?.rejectQuestion?.(ev.request.id).catch(() => undefined)
       return
     }
     if (ev.kind === "permission" && ev.request.sessionID && this.registry.ownerOf(ev.request.sessionID) === undefined) {

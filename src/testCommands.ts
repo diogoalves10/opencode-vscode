@@ -10,7 +10,10 @@ import * as vscode from "vscode"
 import type { ChatViewProvider } from "./chatView"
 import type { ChatPanelManager } from "./chatPanels"
 import type { ChatRuntime } from "./conversation"
+import type { CompletionsFeature } from "./completions"
+import { sendInlineFromEditor } from "./extension"
 import type { FromWebview } from "./protocol"
+import { setTestDictationOverrides } from "./testHooks"
 import { classifierQueueLength, queueClassifierAnswer, setClassifierOverride } from "./autoMode"
 
 /** The partial PermissionRequest shape `testInjectPermission` accepts. */
@@ -23,6 +26,7 @@ export function registerTestCommands(
   runtime: ChatRuntime,
   panels: ChatPanelManager,
   context: vscode.ExtensionContext,
+  completions?: CompletionsFeature,
 ): void {
   context.subscriptions.push(
     vscode.commands.registerCommand("opencodeChat._test.ensureServer", () =>
@@ -86,6 +90,86 @@ export function registerTestCommands(
       }
       return provider.controller.testWebviewMessage(msg as FromWebview)
     }),
+    // T61 (spec 25): estado das sugestões sem chave nem texto de prompt.
+    vscode.commands.registerCommand("opencodeChat._test.completionsState", () => {
+      if (!completions) throw new Error("As sugestões não estão registadas.")
+      const s = completions.completionsState()
+      return {
+        enabled: s.enabled,
+        statusText: s.statusText,
+        paused: s.paused,
+        nextEdit: s.nextEdit,
+        atCursor: s.atCursor,
+        lastGhost: s.lastGhost,
+      }
+    }),
+    // T61 (spec 25): consentimento como a notificação o guardaria.
+    vscode.commands.registerCommand("opencodeChat._test.completionsConsent", (args?: unknown) => {
+      const input = (args ?? {}) as { origin?: unknown; allow?: unknown }
+      const origin = typeof input.origin === "string" ? input.origin : ""
+      if (!origin || typeof input.allow !== "boolean") {
+        throw new Error('opencodeChat._test.completionsConsent quer {origin, allow}.')
+      }
+      if (!completions) throw new Error("As sugestões não estão registadas.")
+      return completions.setCompletionsConsentForTest(origin, input.allow)
+    }),
+    // T60: abre uma quick chat, espera pela sessão dela e devolve id+sessionID.
+    vscode.commands.registerCommand("opencodeChat._test.quickChat", async () => {
+      const controller = await panels.openQuickChat()
+      const sessionID = await controller.testWaitForSessionID()
+      return { id: controller.id, sessionID }
+    }),
+    // T60: fotografia das quick chats abertas e dos pendentes de apagamento.
+    vscode.commands.registerCommand("opencodeChat._test.quickState", () => {
+      return { open: panels.quickChatsSnapshot(), pending: runtime.pendingQuickDeletes() }
+    }),
+    // T60: mensagem como se viesse do webview de um separador (ex.: keepQuickChat).
+    vscode.commands.registerCommand("opencodeChat._test.panelMessage", (args?: unknown) => {
+      const input = (args ?? {}) as { id?: unknown; msg?: unknown }
+      const id = typeof input.id === "string" ? input.id : ""
+      const msg = input.msg as FromWebview | undefined
+      if (!id || !msg || typeof msg !== "object" || typeof (msg as { type?: unknown }).type !== "string") {
+        throw new Error('opencodeChat._test.panelMessage quer {id, msg} com a mensagem {type, …} do webview.')
+      }
+      const controller = panels.panelController(id)
+      if (!controller) throw new Error(`Nenhum separador aberto com o id "${id}".`)
+      return controller.testWebviewMessage(msg)
+    }),
+    // T60: fecha um separador pelo id (dispara o dispose da quick chat).
+    vscode.commands.registerCommand("opencodeChat._test.closePanel", (args?: unknown) => {
+      const input = (args ?? {}) as { id?: unknown }
+      const id = typeof input.id === "string" ? input.id : ""
+      if (!id) throw new Error('opencodeChat._test.closePanel quer {id}.')
+      const controller = panels.panelController(id)
+      if (!controller) throw new Error(`Nenhum separador aberto com o id "${id}".`)
+      panels.closePanel(id)
+    }),
+    // T60: abre o ficheiro, mete o cursor na linha e envia o inline pela
+    // mesma via do comando depois da InputBox (sem caixa nem guarda de sujo).
+    vscode.commands.registerCommand("opencodeChat._test.inlineChat", async (args?: unknown) => {
+      const input = (args ?? {}) as { file?: unknown; line?: unknown; instruction?: unknown }
+      const file = typeof input.file === "string" ? input.file : ""
+      const instruction = typeof input.instruction === "string" ? input.instruction : ""
+      if (!file.trim() || !instruction.trim()) {
+        throw new Error('opencodeChat._test.inlineChat quer {file, line, instruction} não vazios.')
+      }
+      const line = typeof input.line === "number" && Number.isFinite(input.line) ? Math.max(Math.floor(input.line), 0) : 0
+      const uri = vscode.Uri.file(file)
+      const document = await vscode.workspace.openTextDocument(uri)
+      const editor = await vscode.window.showTextDocument(document, { preview: false })
+      const target = Math.min(line, Math.max(document.lineCount - 1, 0))
+      editor.selection = new vscode.Selection(target, 0, target, 0)
+      editor.revealRange(new vscode.Range(target, 0, target, 0))
+      await sendInlineFromEditor(provider, editor, instruction)
+    }),
+    // T60: os pedidos inline com "a trabalhar…" mostrados agora (id, ficheiro, linha).
+    vscode.commands.registerCommand("opencodeChat._test.inlineState", () => {
+      return runtime.editorChanges.inlineWorkingSnapshot()
+    }),
+    // T60: ids e títulos das sessões no servidor.
+    vscode.commands.registerCommand("opencodeChat._test.serverSessions", () => {
+      return provider.controller.testServerSessions()
+    }),
     // T62: aprova o conteúdo actual de `.opencode/chat-hooks.json` (hash do ficheiro tal qual está).
     vscode.commands.registerCommand("opencodeChat._test.approveHooks", async () => {
       const state = await runtime.hookRunner.readState()
@@ -122,6 +206,31 @@ export function registerTestCommands(
       }
       queueClassifierAnswer(input.text)
       return { queued: classifierQueueLength() }
+    }),
+    // T71: replace the Speech-extension check and the dictation
+    // start/stop commands, so the suite plays the part of the Speech
+    // extension by editing the dictation document itself. `{}` clears.
+    vscode.commands.registerCommand("opencodeChat._test.dictation", (args?: unknown) => {
+      return setTestDictationOverrides(args ?? {})
+    }),
+    // T71: dictation snapshot of the sidebar conversation (recording?
+    // document left behind? dictated text so far?).
+    vscode.commands.registerCommand("opencodeChat._test.dictationState", () => {
+      return provider.controller.testDictationState()
+    }),
+    // T69: reopens a session in the sidebar, as the session picker does.
+    vscode.commands.registerCommand("opencodeChat._test.switchSession", (sessionID?: unknown) => {
+      if (typeof sessionID !== "string" || !sessionID) throw new Error("opencodeChat._test.switchSession quer um id de sessão.")
+      return provider.controller.switchSession(sessionID)
+    }),
+    // T69: changes-view snapshot of the sidebar conversation.
+    vscode.commands.registerCommand("opencodeChat._test.changesView", () => {
+      return provider.controller.testChangesView()
+    }),
+    // T69: creates a diff comment as the UI would (same path after the reply).
+    vscode.commands.registerCommand("opencodeChat._test.addDiffComment", (args?: unknown) => {
+      const input = (args ?? {}) as { file?: unknown; line?: unknown; text?: unknown }
+      return provider.controller.testAddDiffComment(input)
     }),
   )
 }

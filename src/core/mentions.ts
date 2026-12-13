@@ -269,10 +269,12 @@ export function parseMentionQuery(query: unknown): MentionQueryKind {
 }
 
 /**
- * Itens imediatos do menu `@` (T58): os anexos que não precisam de
- * consulta nem de servidor. Com a query vazia mostram-se os três
- * (`@terminal`, `@problemas`, `@problemas:todos`) para serem descoberta;
- * a filtrar, só os que casam com o texto escrito.
+ * Itens imediatos do menu `@` (T58/T68): os anexos que não precisam de
+ * consulta nem de servidor. Com a query vazia mostram-se os quatro
+ * (`@terminal`, `@problemas`, `@problemas:todos`, `@browser`) para serem
+ * descoberta; a filtrar, só os que casam com o texto escrito.
+ * `@browser` pede o URL à extensão (T68) e só vira chip com o MCP
+ * `playwright` ligado.
  */
 export function immediateMentionItems(query: string): UiMentionItem[] {
   const folded = foldMentionQuery(query)
@@ -280,6 +282,7 @@ export function immediateMentionItems(query: string): UiMentionItem[] {
     { kind: "terminal", label: "@terminal", detail: "Saída recente do terminal activo" },
     { kind: "problems", label: "@problemas", detail: "Diagnósticos do ficheiro activo" },
     { kind: "problemsAll", label: "@problemas:todos", detail: "Diagnósticos de todo o workspace" },
+    { kind: "browser", label: "@browser", detail: "Abrir um URL com o navegador (Playwright)" },
   ]
   if (folded === "") return all
   return all.filter((i) => foldMentionQuery(i.label.slice(1)).startsWith(folded) || foldMentionQuery(i.label.slice(1)).includes(folded))
@@ -489,6 +492,8 @@ export function chipCategoryIcon(kind: ContextChip["kind"]): string {
       return "⚠"
     case "url":
       return "🔗"
+    case "browser":
+      return "🌐"
     case "image":
       return "🖼"
     case "selection":

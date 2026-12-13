@@ -100,6 +100,10 @@ export class EditorChangesManager implements vscode.CodeLensProvider {
 
   private readonly addedType: vscode.TextEditorDecorationType
   private readonly removedType: vscode.TextEditorDecorationType
+  /** "A trabalhar" do chat inline (T60): after-text no cursor original. */
+  private readonly workingType: vscode.TextEditorDecorationType
+  /** Pedidos inline com "a trabalhar…" mostrada: id → âncora, para repintar. */
+  private readonly working = new Map<number, { fsPath: string; line: number }>()
   /** URI do documento -> fotografia corrente (blocos nas linhas actuais). */
   private readonly cache = new Map<string, CacheEntry>()
   /** Blocos já resolvidos no editor (mantidos/desfeitos), por ficheiro. Sessão nova limpa tudo. */
@@ -124,6 +128,16 @@ export class EditorChangesManager implements vscode.CodeLensProvider {
       overviewRulerColor: new vscode.ThemeColor("diffEditor.removedLineBackground"),
       overviewRulerLane: vscode.OverviewRulerLane.Right,
       isWholeLine: true,
+    })
+    // Chat inline (T60): "a trabalhar…" depois do texto da linha original do
+    // utilizador. O anfitrião (a conversa) é quem mostra/tira — aqui só se
+    // guarda que ids estão mostrados, para nunca ficar uma decoração para trás.
+    this.workingType = vscode.window.createTextEditorDecorationType({
+      after: {
+        contentText: "  OpenCode: a trabalhar…",
+        color: new vscode.ThemeColor("editorCodeLens.foreground"),
+        fontStyle: "italic",
+      },
     })
     this.subs.push(
       vscode.commands.registerCommand("opencodeChat.editorKeepFile", (uri?: unknown) =>
@@ -166,6 +180,9 @@ export class EditorChangesManager implements vscode.CodeLensProvider {
           const entry = this.cache.get(editor.document.uri.toString())
           if (entry) this.applyDecorations(entry)
           else void this.refreshForUri(editor.document.uri)
+          // T60: um editor que volta a ficar visível recebe outra vez os
+          // "a trabalhar…" dos pedidos inline que ainda estão a correr.
+          this.paintWorkingFor(editor)
         }
       }),
     )
@@ -175,7 +192,72 @@ export class EditorChangesManager implements vscode.CodeLensProvider {
     for (const sub of this.subs.splice(0)) sub.dispose()
     this.addedType.dispose()
     this.removedType.dispose()
+    this.workingType.dispose()
     this.lensEmitter.dispose()
+  }
+
+  /**
+   * Mostra o "a trabalhar…" do chat inline (T60) no editor com o documento
+   * dado, na linha original do utilizador. Sem editor visível com esse
+   * documento, não faz nada (nunca reabre um ficheiro que já não está visível).
+   * A âncora fica guardada: repinta-se quando o editor volta a ficar
+   * visível, e cada pedido tem a sua decoração — retirar um nunca apaga
+   * a dos outros.
+   */
+  showInlineWorking(id: number, fsPath: string, line: number): void {
+    if (!Number.isFinite(id) || !fsPath) return
+    this.working.set(id, { fsPath, line })
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (!samePath(editor.document.uri.fsPath, fsPath)) continue
+      this.paintWorkingFor(editor)
+    }
+  }
+
+  /** Retira o "a trabalhar…" de um pedido inline, sem tocar nos outros. */
+  hideInlineWorking(id: number): void {
+    const shown = this.working.get(id)
+    if (!shown) return
+    this.working.delete(id)
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (!samePath(editor.document.uri.fsPath, shown.fsPath)) continue
+      this.paintWorkingFor(editor)
+    }
+  }
+
+  /** Retira todos os "a trabalhar…" mostrados (troca de sessão, desligar). */
+  hideAllInlineWorking(): void {
+    if (this.working.size === 0) return
+    this.working.clear()
+    for (const editor of vscode.window.visibleTextEditors) {
+      editor.setDecorations(this.workingType, [])
+    }
+  }
+
+  /** Fotografia dos "a trabalhar…" mostrados agora (comando `_test.inlineState`, T60). */
+  inlineWorkingSnapshot(): Array<{ id: number; fsPath: string; line: number }> {
+    return [...this.working.entries()].map(([id, shown]) => ({ id, fsPath: shown.fsPath, line: shown.line }))
+  }
+
+  /** Pinta num editor os "a trabalhar…" dos pedidos que apontam para ele. */
+  private paintWorkingFor(editor: vscode.TextEditor): void {
+    if (editor.document.uri.scheme !== "file") return
+    const shown: vscode.DecorationOptions[] = []
+    for (const { fsPath, line } of this.working.values()) {
+      if (samePath(editor.document.uri.fsPath, fsPath)) {
+        const target = Math.min(Math.max(line, 0), Math.max(editor.document.lineCount - 1, 0))
+        const at = editor.document.lineAt(target).range.end
+        shown.push({
+          range: new vscode.Range(at, at),
+          hoverMessage: "O chat inline do OpenCode está a trabalhar.",
+        })
+      }
+    }
+    editor.setDecorations(this.workingType, shown)
+  }
+
+  /** O editor visível com o documento dado (sem roubar foco nem reabrir nada). */
+  visibleEditorFor(fsPath: string): vscode.TextEditor | undefined {
+    return vscode.window.visibleTextEditors.find((e) => samePath(e.document.uri.fsPath, fsPath))
   }
 
   /** Blocos já resolvidos (mantidos/desfeitos) de um ficheiro, por chave normalizada. */
@@ -205,6 +287,7 @@ export class EditorChangesManager implements vscode.CodeLensProvider {
 
   /** Sessão trocada/perdida: as decorações e os resolvidos eram da anterior. */
   clearAll(): void {
+    this.hideAllInlineWorking()
     this.resolved.clear()
     this.cache.clear()
     for (const editor of vscode.window.visibleTextEditors) {
@@ -212,6 +295,37 @@ export class EditorChangesManager implements vscode.CodeLensProvider {
       editor.setDecorations(this.removedType, [])
     }
     this.lensEmitter.fire()
+  }
+
+  /**
+   * Linhas 0-based dos blocos DE `change` no documento aberto (T60). Só os
+   * desta alteração: o working set também tem blocos de voltas anteriores,
+   * e um deles perto do cursor escondia a edição nova. Quando o diff do
+   * metadata chega, o VS Code muitas vezes ainda não recarregou o documento
+   * do disco e nada bate: espera (limitada, ~3 s) pelo
+   * `onDidChangeTextDocument` dele. Sem correspondência devolve `[]`.
+   */
+  async waitForChangedLines(fsPath: string, change: FileChange, timeoutMs = 3_000): Promise<number[]> {
+    const read = (): number[] => {
+      const doc = vscode.workspace.textDocuments.find((d) => samePath(d.uri.fsPath, fsPath))
+      if (!doc) return []
+      return editorHunksForChange(change, doc.getText()).flatMap((h) => [h.firstLine, ...h.addedLines])
+    }
+    const first = read()
+    if (first.length > 0) return first
+    return new Promise<number[]>((resolve) => {
+      const finish = (lines: number[]): void => {
+        clearTimeout(timer)
+        sub.dispose()
+        resolve(lines)
+      }
+      const timer = setTimeout(() => finish([]), timeoutMs)
+      const sub = vscode.workspace.onDidChangeTextDocument((ev) => {
+        if (!samePath(ev.document.uri.fsPath, fsPath)) return
+        const lines = read()
+        if (lines.length > 0) finish(lines)
+      })
+    })
   }
 
   /** Repinta todos os ficheiros com alterações visíveis e limpa os que saíram da lista. */

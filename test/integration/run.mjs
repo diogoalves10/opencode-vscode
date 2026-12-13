@@ -223,7 +223,7 @@ try {
       OPENCODE_INT_MODEL: (process.env.OPENCODE_INT_MODEL || "").trim(),
       // T46: pasta para as capturas da janela de teste (opcional).
       OPENCODE_INT_SHOTS: (process.env.OPENCODE_INT_SHOTS || "").trim(),
-      // Corre só os passos da suite cujo nome contém este texto (opcional).
+      // Corre só os passos da suite cujo nome contém um destes textos, separados por vírgulas (opcional).
       OPENCODE_INT_STEP: (process.env.OPENCODE_INT_STEP || "").trim(),
     },
     launchArgs: [

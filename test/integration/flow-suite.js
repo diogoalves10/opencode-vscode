@@ -72,9 +72,11 @@ async function run() {
     await send(LONG);
     await until("a trabalhar", (s) => s.busy);
     await sleep(4000);
-    await send("Reply only with the word QUEUED.");
+    // "Forget the list": without it the model sometimes resumes the stopped
+    // answer (1 to 400) instead of replying to the message.
+    await send("Forget the list of integers. Reply only with the word QUEUED.");
     assert.equal((await call("state")).queue.length, 1);
-    await send("Reply only with the word URGENT.", "stopAndSend");
+    await send("Forget the list of integers. Reply only with the word URGENT.", "stopAndSend");
     shot("w3-stop-and-send.png");
     const s = await until("fila vazia", settled);
     assert.equal(s.paused, false);
@@ -82,7 +84,7 @@ async function run() {
     assert.deepEqual(order, ["L", "U", "Q"]);
     const roles = s.history.map((m) => m.role).join(",");
     assert.equal(roles, "user,assistant,user,assistant,user,assistant", "uma resposta por mensagem, por ordem");
-    assert.equal(count(s, "assistant", "URGENT") >= 1 && count(s, "assistant", "QUEUED") >= 1, true, "respostas em falta");
+    assert.equal(count(s, "assistant", "URGENT") >= 1 && count(s, "assistant", "QUEUED") >= 1, true, `respostas em falta: ${JSON.stringify(s.history.filter((m) => m.role === "assistant").map((m) => String(m.text).slice(-200)))}`);
   });
 
   await step("orientar a meio da volta", async () => {
@@ -143,7 +145,7 @@ async function run() {
     const mode0 = (await call("state")).mode;
     await post({ type: "setMode", mode: "plan" });
     assert.equal((await call("state")).mode, "plan");
-    await post({ type: "send", text: "Plan in two short bullet points how to create a file called plano.txt. Do not use tools. Do not ask questions.", modelID: MODEL, agent: "plan" });
+    await post({ type: "send", text: "Plan in two short bullet points how to create a file called plano.txt in the project root folder (not in a subfolder). Do not use tools. Do not ask questions.", modelID: MODEL, agent: "plan" });
     const s = await until("barra do plano", (x) => !x.busy && x.plan);
     await post({ type: "openPlanReview", messageID: s.plan });
     await sleep(1500);
