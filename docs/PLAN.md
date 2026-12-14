@@ -523,6 +523,18 @@ Waves (each wave is planned in detail before it is dispatched):
 - Pure converters in `src/core/plugins.ts` with tests (fixtures with fake plugin content only).
 - Depends on T52, T53, T62. Acceptance: gates; unit tests.
 
+### T73 Model picker by type, with the model behind each alias
+Goal: "Group the models by type in the model picker, and when I select executor, planner or another one, tell me which model is behind it by default."
+
+1. `pickModel` (`src/conversation.ts`) groups the QuickPick with separators, pt-PT labels: first the purpose aliases of the proxy (planner, executor, fast, trivial, and auto if the provider offers it), then the proxy's models by exact name, then OpenCode Go direct, then one group per other provider. Grouping is pure logic in `src/core/`. The user's setup is not hard-coded: an alias is what the endpoint below lists, with the four tier names as a fallback when the endpoint is missing. The active model is marked. Search finds an item by label, id or real model.
+2. Each alias shows the real model, its use and its fallbacks: description `agora: deepseek-v4.1-flash`, detail `Escrever código · se falhar: step-5, minimax-m4`. `auto` says that it chooses for each request.
+3. The composer model pill shows it too after a selection: `executor → deepseek-v4.1-flash`, shortened so it still works at 270 px, with the full text in the tooltip and the aria-label. Any other place where the user chooses a model by hand must agree with it.
+4. Source: `GET <proxy root>/model-proxy/aliases` with the provider's own bearer key, answering
+   `{"version":1,"profile":"ember-sub","aliases":{"executor":{"model":"deepseek-v4.1-flash","fallbacks":["step-5","minimax-m4"],"offpeak":true,"use":"writing code"},"auto":{"model":null,"fallbacks":[],"offpeak":false,"use":"...","routes_to":["planner","executor","fast","trivial"]}}}`.
+   It also lists Anthropic-named aliases such as `claude-sonnet-5-5`; they are shown only if the provider offers them as models. The base URL and the key come from `config.providers`. Only loopback addresses are called. The key stays in the extension host: never in the webview, a log, an error or a setting. Timeout 1.5 s. The answer is validated as untrusted input.
+5. The answer changes with the time of day and the profile: it is read again when the picker opens and after connecting, with a short cache. If it fails or is missing (404, old proxy, other gateway), the picker works as before, with groups and no "agora:". It never blocks the picker or a send.
+6. Acceptance: gates; unit tests for grouping, parsing, loopback check and fallback; one integration suite with a fake endpoint; README and CHANGELOG lines in pt-PT.
+
 ## Ordem e dependências
 
 `T01 → T02 → (T03, T04, T05) → T06 → T06b → T07 → T06c → T10 → T11 → (T12, T13, T14, T15) → T16 → T17 → T18 → T20 → (T21, T22, T23, T24) → T25 → T26 → T30 → T31 → T32 → T33 → T35 → T34 → T36 → T39 → T37 → T38 → T40 → T41 → T42 → T43 → (T44, T45) → (T47, T48, T49, T50) → (T51–T54) → (T55–T60) → (T61–T72)`
