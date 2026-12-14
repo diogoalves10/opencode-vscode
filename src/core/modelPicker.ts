@@ -153,7 +153,7 @@ export function buildModelPicker(input: {
   }
 
   // Group order: every proxy — a provider with at least one model in its
-  // alias group — first, in list order (`Por finalidade (<name>)`, then
+  // alias group — first, in list order (`<name> · por finalidade`, then
   // `<name> · modelos por nome exato`); then `opencode-go` direct; then one
   // plainly-labelled group per remaining provider, also in list order.
   interface ProviderGroup {
@@ -202,7 +202,7 @@ export function buildModelPicker(input: {
       for (const m of g.aliasModels) take(m)
     }
     emitGroup(
-      `Por finalidade (${g.name})`,
+      `${g.name} · por finalidade`,
       orderedAliases.map((m) => {
         const entry = g.entryOf(m)
         return { m, entry, detail: entry ? aliasDetail(entry) || undefined : undefined }

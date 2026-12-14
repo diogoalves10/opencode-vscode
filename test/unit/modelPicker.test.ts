@@ -54,7 +54,7 @@ test("buildModelPicker com endpoint: grupos por ordem, agora: e detalhe", () => 
     activeModelID: "fakeproxy/executor",
   })
   assert.deepEqual(separators(rows), [
-    "Por finalidade (Proxy de teste)",
+    "Proxy de teste · por finalidade",
     "Proxy de teste · modelos por nome exato",
     "OpenCode Go (direto)",
     "Outro",
@@ -94,7 +94,7 @@ test("buildModelPicker com endpoint: grupos por ordem, agora: e detalhe", () => 
 test("buildModelPicker sem endpoint: fallback só com pelo menos dois nomes-tier", () => {
   const rows = buildModelPicker({ models: baseModels, providers: baseProviders, aliases: undefined })
   assert.deepEqual(separators(rows), [
-    "Por finalidade (Proxy de teste)",
+    "Proxy de teste · por finalidade",
     "Proxy de teste · modelos por nome exato",
     "OpenCode Go (direto)",
     "Outro",
@@ -150,7 +150,7 @@ test("buildModelPicker: alias do endpoint que o provider não oferece não apare
   const ids = modelRows(rows).map((m) => m.modelID)
   assert.ok(!ids.some((id) => id.includes("fantasma")))
   assert.deepEqual(separators(rows), [
-    "Por finalidade (Proxy de teste)",
+    "Proxy de teste · por finalidade",
     "Proxy de teste · modelos por nome exato",
   ])
 })
@@ -166,9 +166,9 @@ test("buildModelPicker: dois proxies, cada um com os seus dois grupos", () => {
     aliases,
   })
   assert.deepEqual(separators(rows), [
-    "Por finalidade (Proxy de teste)",
+    "Proxy de teste · por finalidade",
     "Proxy de teste · modelos por nome exato",
-    "Por finalidade (Outro)",
+    "Outro · por finalidade",
     "Outro · modelos por nome exato",
   ])
   const models = modelRows(rows)
@@ -198,7 +198,7 @@ test("buildModelPicker: lista vazia, provider sem nome usa o id, marca de activo
     providers: [{ id: "semnome" }],
     activeModelID: "semnome/planner",
   })
-  assert.deepEqual(separators(rows), ["Por finalidade (semnome)"])
+  assert.deepEqual(separators(rows), ["semnome · por finalidade"])
   const planner = modelRows(rows).find((m) => m.modelID === "semnome/planner")!
   assert.equal(planner.active, true)
   assert.ok(planner.label.startsWith("$(check) "))
@@ -217,7 +217,7 @@ test("buildModelPicker: opencode-go e outro antes do proxy na lista ficam depois
     aliases: sampleAliases(),
   })
   assert.deepEqual(separators(rows), [
-    "Por finalidade (Proxy de teste)",
+    "Proxy de teste · por finalidade",
     "Proxy de teste · modelos por nome exato",
     "OpenCode Go (direto)",
     "Outro",

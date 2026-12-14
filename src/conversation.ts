@@ -886,10 +886,14 @@ export class ConversationController implements vscode.Disposable {
   // `postModelAliases`, never recomputed).
   private pickerTestState: {
     open: boolean
-    value: string
+    control?: { value: () => string; setValue: (text: string) => void }
     rows: ModelPickerRow[]
-  } = { open: false, value: "", rows: [] }
+  } = { open: false, rows: [] }
   private lastPostedModelAliases: { modelID: string; model: string | null; detail: string }[] = []
+  /** Sets the text of the open model picker (T73, tests only). */
+  modelPickerTestType(text: string): void {
+    if (this.pickerTestState.open) this.pickerTestState.control?.setValue(text)
+  }
   /** Snapshot for `_test.modelPicker`: open/value/rows + recorded aliases + active model. */
   modelPickerTestSnapshot(): {
     open: boolean
@@ -900,7 +904,7 @@ export class ConversationController implements vscode.Disposable {
   } {
     return {
       open: this.pickerTestState.open,
-      value: this.pickerTestState.value,
+      value: this.pickerTestState.open ? (this.pickerTestState.control?.value() ?? "") : "",
       rows: this.pickerTestState.rows,
       aliases: this.lastPostedModelAliases,
       activeModelID: this.activeModelID,
@@ -8485,7 +8489,7 @@ export class ConversationController implements vscode.Disposable {
     // No-argument path (T73): grouped picker. Shown at once with the known
     // data; the refresh runs in the background and never blocks the picker.
     // Cancelling changes nothing.
-    this.pickerTestState = { open: true, value: "", rows: [] }
+    this.pickerTestState = { open: false, rows: [] }
     const pick: ModelPickerResult = await showModelPicker({
       models,
       providers: this.catalog?.providers,
@@ -8495,11 +8499,9 @@ export class ConversationController implements vscode.Disposable {
       onRows: (rows) => {
         this.pickerTestState.rows = rows
       },
-      onOpen: () => {
+      onOpen: (control) => {
         this.pickerTestState.open = true
-      },
-      onValue: (value) => {
-        this.pickerTestState.value = value
+        this.pickerTestState.control = control
       },
       onHide: () => {
         this.pickerTestState.open = false

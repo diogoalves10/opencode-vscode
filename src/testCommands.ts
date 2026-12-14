@@ -101,7 +101,10 @@ export function registerTestCommands(
     // T73: the open/last model picker of the sidebar conversation — open
     // (between show and hide), the typed text, its rows, the last
     // modelAliases message really posted to its webview and its active model.
-    vscode.commands.registerCommand("opencodeChat._test.modelPicker", () => {
+    // `{type: text}` sets the text of the open picker first.
+    vscode.commands.registerCommand("opencodeChat._test.modelPicker", (args?: unknown) => {
+      const text = (args as { type?: unknown } | undefined)?.type
+      if (typeof text === "string") provider.controller.modelPickerTestType(text)
       return provider.controller.modelPickerTestSnapshot()
     }),
     // T61 (spec 25): estado das sugestões sem chave nem texto de prompt.

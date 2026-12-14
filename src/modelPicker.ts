@@ -64,10 +64,8 @@ export async function showModelPicker(input: {
   activeModelID?: string
   refresh: () => Promise<AliasesByProvider>
   onRows?: (rows: ModelPickerRow[]) => void
-  /** Test hook: the picker is between show and hide. */
-  onOpen?: () => void
-  /** Test hook: the typed text changed. */
-  onValue?: (value: string) => void
+  /** Test hook: the picker is open; reads and sets the text of the real QuickPick. */
+  onOpen?: (control: { value: () => string; setValue: (text: string) => void }) => void
   /** Test hook: the picker hid. */
   onHide?: () => void
 }): Promise<ModelPickerResult> {
@@ -91,7 +89,6 @@ export async function showModelPicker(input: {
     const activeItem = picker.items.find((i) => i.modelID === activeID)
     if (activeItem) picker.activeItems = [activeItem]
   }
-  picker.onDidChangeValue((value) => input.onValue?.(value))
   let hidden = false
   let accepted: string | undefined
   const done = new Promise<string | undefined>((resolve) => {
@@ -107,7 +104,12 @@ export async function showModelPicker(input: {
     })
   })
   picker.show()
-  input.onOpen?.()
+  input.onOpen?.({
+    value: () => picker.value,
+    setValue: (text) => {
+      picker.value = text
+    },
+  })
   // Background refresh: replaces the items when they change, preserving the
   // typed text and the highlighted model (QuickPick resets activeItems when
   // items change). Ignored after hide; equal rows never flicker.

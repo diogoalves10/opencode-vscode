@@ -11,7 +11,7 @@
  * that server, apiKey "fake-key-for-tests", models planner/executor/fast/
  * trivial/auto/claude-sonnet-5-5/step-5) and a second provider `outro`
  * whose server answers 404 on the aliases path. The suite drives the real
- * picker through the same `/model` path the user gets: rows come from
+ * picker through the click on the model pill: rows come from
  * `opencodeChat._test.modelPicker` (open/value/rows/aliases/activeModelID —
  * what the QuickPick really holds, never the rows of a previous picker).
  */
@@ -27,7 +27,9 @@ const FAKE_KEY = "fake-key-for-tests";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const exec = (name, ...args) => vscode.commands.executeCommand(name, ...args);
 const pickerState = () => exec("opencodeChat._test.modelPicker");
-const slashModel = () => exec("opencodeChat._test.webviewMessage", { type: "slash", name: "model", args: "", modelID: "fakeproxy/executor", agent: "build" });
+// The click on the pill. Not `/model`: that message carries a model id and
+// sets the active model itself, which would hide a picker that chooses nothing.
+const clickPill = () => exec("opencodeChat._test.webviewMessage", { type: "pickModel" });
 const setActive = (modelID) => exec("opencodeChat._test.webviewMessage", { type: "selectModel", modelID });
 
 function testWindow(action, extra = []) {
@@ -55,14 +57,14 @@ async function poll(what, read, test, timeoutMs = 15_000) {
 }
 
 /**
- * Open the picker for real: slashModel() only starts the async `/model`
+ * Open the picker for real: clickPill() only starts the async
  * dispatch — `open === true` (between show and hide) is what proves the
  * QuickPick is up. Returns `{elapsed, done}`; `done` resolves when the
  * picker closes (accept or cancel).
  */
 async function openPicker() {
   const started = Date.now();
-  const done = slashModel();
+  const done = clickPill();
   done.catch(() => undefined);
   await poll("picker realmente aberto", pickerState, (s) => s.open === true);
   return { elapsed: Date.now() - started, done };
@@ -161,7 +163,7 @@ async function run() {
   // config below points at them, so the first catalog read already sees
   // the loopback baseURLs (and their keys) via config.providers.
   const proxy = await listen(fakeProxy());
-  proxy.body = aliasesBody("real-executor-um", "sim");
+  proxy.body = aliasesBody("real-executor-um-bem-longo", "sim");
   const outro = await listen(fakeProxy());
   outro.status = 404;
   outro.body = "{}";
@@ -213,13 +215,13 @@ async function run() {
       const state = await poll(
         "linhas do picker",
         pickerState,
-        (s) => s.open === true && modelRows(s).some((m) => (m.description || "").includes("agora: real-executor-um")),
+        (s) => s.open === true && modelRows(s).some((m) => (m.description || "").includes("agora: real-executor-um-bem-longo")),
       );
       const seps = separators(state);
       // Full relative order the suite controls, by index positions (the
       // user's global config may add other providers between them):
       // proxy groups < OpenCode Go (when present) < Outro (plain label).
-      const iProxy = seps.indexOf("Por finalidade (Proxy de teste)");
+      const iProxy = seps.indexOf("Proxy de teste · por finalidade");
       const iExact = seps.indexOf("Proxy de teste · modelos por nome exato");
       const iGo = seps.indexOf("OpenCode Go (direto)");
       const iOutro = seps.indexOf("Outro");
@@ -228,7 +230,7 @@ async function run() {
       assert.ok(iOutro > iExact && (iGo < 0 || iOutro > iGo), seps.join(" | "));
       const executor = modelRows(state).find((m) => m.modelID === "fakeproxy/executor");
       assert.ok(executor, "executor em falta");
-      assert.ok(executor.description.includes("agora: real-executor-um"), executor.description);
+      assert.ok(executor.description.includes("agora: real-executor-um-bem-longo"), executor.description);
       assert.ok((executor.detail || "").includes("se falhar: step-5"), executor.detail);
       const auto = modelRows(state).find((m) => m.modelID === "fakeproxy/auto");
       assert.ok(auto.detail.includes("Escolhe o modelo em cada pedido"), auto.detail);
@@ -257,11 +259,11 @@ async function run() {
     await setActive("fakeproxy/planner");
     const { done } = await openPicker();
     try {
-      keys("real-executor-um"); // sem {ENTER}: só digitar, sem aceitar ainda
+      keys("real-executor-um-bem-longo"); // sem {ENTER}: só digitar, sem aceitar ainda
       const typed = await poll(
         "texto digitado no picker",
         pickerState,
-        (s) => s.open === true && s.value.includes("real-executor-um"),
+        (s) => s.open === true && s.value.includes("real-executor-um-bem-longo"),
       );
       assert.ok(typed);
       await exec("workbench.action.acceptSelectedQuickOpenItem");
@@ -272,27 +274,18 @@ async function run() {
       shot("t73-pill.png");
       const picker = await pickerState();
       const entry = (picker.aliases || []).find((a) => a.modelID === "fakeproxy/executor");
-      assert.ok(entry && entry.model === "real-executor-um", JSON.stringify(entry));
+      assert.ok(entry && entry.model === "real-executor-um-bem-longo", JSON.stringify(entry));
     } catch (err) {
       await closePicker(done).catch(() => undefined);
       throw err;
     }
   });
 
-  await step("captura da pílula com a sidebar estreita", async () => {
-    await exec("opencodeChat.view.focus");
-    for (let i = 0; i < 3; i++) await exec("workbench.action.decreaseViewSize");
-    await sleep(800);
-    try {
-      shot("t73-pill-narrow.png");
-    } finally {
-      for (let i = 0; i < 3; i++) await exec("workbench.action.increaseViewSize");
-    }
-  });
-
   await step("cancelar não muda nada", async () => {
     const before = (await pickerState()).activeModelID;
+    assert.equal(before, "fakeproxy/executor");
     const { done } = await openPicker();
+    await exec("opencodeChat._test.modelPicker", { type: "trivial" });
     await closePicker(done);
     const after = await pickerState();
     assert.equal(after.activeModelID, before);
@@ -304,8 +297,10 @@ async function run() {
     proxy.body = aliasesBody("real-executor-dois");
     const { done } = await openPicker();
     try {
-      keys("trivial");
-      await poll("texto digitado", pickerState, (s) => s.open === true && s.value.includes("trivial"));
+      // Not `keys`: it starts a process and takes longer than the refresh.
+      await exec("opencodeChat._test.modelPicker", { type: "trivial" });
+      const typed = await poll("texto digitado", pickerState, (s) => s.open === true && s.value === "trivial");
+      assert.ok(!JSON.stringify(typed.rows).includes("real-executor-dois"), "o refresh chegou antes do texto");
       // O refresh (1 s) substitui as linhas já com o corpo novo, sem apagar
       // o que foi digitado.
       const refreshed = await poll(
@@ -337,7 +332,7 @@ async function run() {
         modelRows(state).some((m) => (m.description || "").includes("agora: real-executor-dois")),
         "o agora: antigo devia estar nas linhas ao abrir",
       );
-      assert.ok(separators(state).includes("Por finalidade (Proxy de teste)"), "os grupos mantêm-se");
+      assert.ok(separators(state).includes("Proxy de teste · por finalidade"), "os grupos mantêm-se");
       // Picker ABERTO: o timeout (1,5 s) do fetch faz cair o agora: antigo.
       await poll(
         "agora: antigo removido com o picker aberto",
@@ -346,7 +341,7 @@ async function run() {
         10_000,
       );
       const after = await pickerState();
-      assert.ok(separators(after).includes("Por finalidade (Proxy de teste)"), "os grupos mantêm-se após o timeout");
+      assert.ok(separators(after).includes("Proxy de teste · por finalidade"), "os grupos mantêm-se após o timeout");
       assert.ok(separators(after).includes("Proxy de teste · modelos por nome exato"), "os grupos mantêm-se após o timeout");
     } finally {
       await closePicker(done);
@@ -384,7 +379,7 @@ async function run() {
         (s) => s.open === true && !hasAgora(s),
         20_000,
       );
-      assert.ok(separators(state).includes("Por finalidade (Proxy de teste)"));
+      assert.ok(separators(state).includes("Proxy de teste · por finalidade"));
       assert.ok(!hasAgora(state));
     } finally {
       await closePicker(done);
