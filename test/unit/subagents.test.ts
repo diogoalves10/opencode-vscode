@@ -118,6 +118,20 @@ test("toUiToolSummary: nome, estado e título só quando vem", () => {
   assert.deepEqual(toUiToolSummary(toolPart()), { id: "prt_1", tool: "read", status: "completed" })
 })
 
+test("toUiToolSummary: tool em erro leva o texto do erro, truncado", () => {
+  assert.deepEqual(toUiToolSummary(toolPart({ tool: "bash", status: "error", output: "  regra bloqueou  \n" })), {
+    id: "prt_1",
+    tool: "bash",
+    status: "error",
+    error: "regra bloqueou",
+  })
+  const long = toUiToolSummary(toolPart({ status: "error", output: "x".repeat(600) }))
+  assert.equal(long.error, "x".repeat(500) + "…")
+  // Sem texto ou fora de erro: sem campo `error`.
+  assert.equal("error" in toUiToolSummary(toolPart({ status: "error", output: "   " })), false)
+  assert.equal("error" in toUiToolSummary(toolPart({ status: "completed", output: "ok" })), false)
+})
+
 test("toUiSubagentTools: só parts tool, por ordem de aparição, repetida actualiza no sítio dela", () => {
   const text: UiPart = { id: "p_text", messageID: "m", type: "text", text: "olá" }
   const tools = toUiSubagentTools([

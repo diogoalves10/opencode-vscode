@@ -5338,6 +5338,12 @@
             const row = h("div", "tool-child-line")
             row.title = childLine.label
             row.append(h("span", "tool-child-prefix", "⎿"), toolDot(validToolStatus(t.status)), h("span", "tool-arg", childLine.label))
+            // Erro da tool filha: primeira linha na própria linha, texto
+            // completo (já truncado pela extensão) no tooltip.
+            const childError = t.status === "error" && typeof t.error === "string" ? t.error : undefined
+            const summary = toolResultSummary({ status: t.status, output: childError })
+            if (summary) row.append(h("span", "tool-child-summary", summary))
+            if (childError) row.title = childLine.label + "\n" + childError
             box.append(row)
           }
         } else {

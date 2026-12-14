@@ -138,10 +138,20 @@ export function subagentStatusLabel(status: UiSubagentStatus): string {
   }
 }
 
-/** Resumo de uma part tool para a lista de tools da filha; título só quando vem. */
+const TOOL_ERROR_MAX = 500
+
+/**
+ * Resumo de uma part tool para a lista de tools da filha; título só quando
+ * vem. Numa tool em erro guarda o texto do erro (a `output` da part),
+ * truncado, para o erro do subagente não aparecer só como "erro".
+ */
 export function toUiToolSummary(part: UiToolPart): UiToolSummary {
   const summary: UiToolSummary = { id: part.id, tool: part.tool, status: part.status }
   if (part.title) summary.title = part.title
+  if (part.status === "error" && typeof part.output === "string") {
+    const text = part.output.trim()
+    if (text) summary.error = text.length > TOOL_ERROR_MAX ? text.slice(0, TOOL_ERROR_MAX) + "…" : text
+  }
   return summary
 }
 

@@ -95,13 +95,16 @@ export interface ImplicitContextSuggestion {
 /**
  * Resumo de uma tool usada pela sessão filha de um subagente (T16), para a
  * lista dentro do bloco colapsável da tool `task`. É a part tool da filha
- * reduzida ao nome/título/estado (sem input/output).
+ * reduzida ao nome/título/estado (sem input/output); numa tool em erro leva
+ * também o texto do erro, truncado, para o webview o mostrar.
  */
 export interface UiToolSummary {
   id: string
   tool: string
   status: "pending" | "running" | "completed" | "error"
   title?: string
+  /** Só com `status: "error"`: texto do erro da tool (até ~500 chars). */
+  error?: string
 }
 
 /**

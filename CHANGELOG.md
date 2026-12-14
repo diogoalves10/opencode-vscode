@@ -4,6 +4,7 @@ Todas as versões relevantes da extensão OpenCode Chat. Datas em formato ISO.
 
 ## [Unreleased]
 
+- Subagentes: uma tool do subagente que falha mostra agora o motivo ("⎿ erro: …") na lista de tools, com o texto completo no tooltip, em vez de só "erro".
 - Plugins: `/plugins` lista, adiciona e remove os plugins do `opencode.json` do projeto. "Importar plugin do Claude Code…" copia agentes, comandos, skills, servidores MCP e hooks de uma pasta local: mostra antes os comandos que vão correr, nunca substitui um ficheiro sem perguntar, e os hooks só correm depois de aprovados em `/hooks`.
 - Modo Automático (no seletor de modos): cada pedido passa por uma lista de recusa e depois por um classificador sem ferramentas; só um "allow" claro aprova, uma vez, e fica uma linha no chat. Qualquer dúvida mostra o cartão normal.
 - Permissões do projeto: "Sempre neste projeto" no cartão e o editor `/permissions` guardam regras no `opencode.json`, e avisam antes de tirar o efeito a uma regra `deny`.
