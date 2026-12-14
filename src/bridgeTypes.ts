@@ -21,6 +21,9 @@ import type {
   UiToolsList,
 } from "./protocol"
 import type { McpServerConfig } from "./core/mcp"
+// T73: alias data of the proxy providers (parsed inside the bridge; the
+// raw answer and the provider keys never leave it).
+import type { ProviderAliases } from "./core/modelAliases"
 
 /**
  * Catálogo de modelos de uma ligação (T26; limites do T15): os modelos dos
@@ -32,6 +35,10 @@ export interface ProviderCatalog {
   models: ModelOption[]
   /** Limites de contexto por `"providerID/modelo"` (`toContextLimits`). */
   contextLimits: Record<string, number>
+  // T73: provider display names from the same raw `config.providers`
+  // answer (id + name only; the key never leaves the bridge). Optional so
+  // old test fakes keep compiling.
+  providers?: { id: string; name: string }[]
 }
 
 /**
@@ -288,6 +295,15 @@ export interface IOpencodeBridge extends vscode.Disposable {
    * bridge — só id e baseURL são mapeados (`providerSummaries`).
    */
   providerSummaries?(): Promise<Array<{ id: string; baseURL?: string }>>
+  /**
+   * T73: proxy alias data per provider (`GET <root>/model-proxy/aliases`
+   * with each provider's own bearer key, read inside the bridge from the
+   * same raw `config.providers` answer). Only providers whose endpoint
+   * answered with valid data are returned; the key never leaves the
+   * bridge. Optional on the interface for old test fakes; the real client
+   * implements it always.
+   */
+  modelAliases?(): Promise<Array<{ providerID: string; aliases: ProviderAliases }>>
   /**
    * `Config.instructions` entries of the server (`client.config.get()`,
    * SDK v1; T66): the instruction files/patterns the server loads, for the

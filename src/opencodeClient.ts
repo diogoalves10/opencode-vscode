@@ -15,6 +15,8 @@ import { validStartedAt } from "./core/composerBar"
 import { toContextLimits } from "./core/contextUsage"
 import { variantFromMessageInfo } from "./core/effort"
 import { imagesOfParts } from "./core/attachments"
+// T73: proxy aliases (fetch + raw provider projection stay inside the bridge).
+import { fetchAliases, type ProviderAliases } from "./core/modelAliases"
 import { providerSummaries } from "./core/completions"
 import { toModelOptions } from "./core/model"
 import { mergeFileChanges, toFileChanges, type FileChange } from "./core/diff"
@@ -49,6 +51,50 @@ import type {
   UiSkillsList,
   UiToolsList,
 } from "./protocol"
+
+// T73: provider display names and alias targets from the raw
+// `config.providers` payload. Only id/name and (inside the bridge only)
+// baseURL + key are read; names are capped text.
+function rawProviderList(raw: unknown): Array<Record<string, unknown>> {
+  const list = Array.isArray(raw)
+    ? raw
+    : (raw as { providers?: unknown } | null | undefined)?.providers
+  if (!Array.isArray(list)) return []
+  return list.filter(
+    (e): e is Record<string, unknown> => !!e && typeof e === "object" && !Array.isArray(e),
+  )
+}
+
+function providerNames(raw: unknown): { id: string; name: string }[] {
+  const out: { id: string; name: string }[] = []
+  for (const rec of rawProviderList(raw)) {
+    const id = typeof rec.id === "string" ? rec.id.trim() : ""
+    if (!id) continue
+    const name = typeof rec.name === "string" ? rec.name.trim().slice(0, 100) : ""
+    out.push({ id, name: name || id })
+  }
+  return out
+}
+
+function aliasTargets(raw: unknown): Array<{ id: string; baseURL: string; apiKey?: string }> {
+  const out: Array<{ id: string; baseURL: string; apiKey?: string }> = []
+  for (const rec of rawProviderList(raw)) {
+    const id = typeof rec.id === "string" ? rec.id.trim() : ""
+    if (!id) continue
+    const opts =
+      rec.options && typeof rec.options === "object" && !Array.isArray(rec.options)
+        ? (rec.options as Record<string, unknown>)
+        : undefined
+    const base = opts?.baseURL
+    const baseURL = typeof base === "string" && base.trim() ? base.trim() : ""
+    if (!baseURL) continue
+    const fromOptions = typeof opts?.apiKey === "string" && opts.apiKey.trim() !== "" ? opts.apiKey : undefined
+    const fromKey = typeof rec.key === "string" && rec.key.trim() !== "" ? rec.key : undefined
+    const apiKey = fromOptions ?? fromKey
+    out.push(apiKey ? { id, baseURL, apiKey } : { id, baseURL })
+  }
+  return out
+}
 
 const BACKOFF_MS = [1000, 2000, 5000]
 
@@ -352,6 +398,8 @@ export class OpencodeBridge implements IOpencodeBridge {
         .then((raw) => ({
           models: toModelOptions(raw),
           contextLimits: toContextLimits(raw),
+          // T73: provider names from the same raw answer (id + name only).
+          providers: providerNames(raw),
         }))
         .catch((err: unknown) => {
           this.catalogPromise = undefined
@@ -373,6 +421,35 @@ export class OpencodeBridge implements IOpencodeBridge {
     } catch {
       return []
     }
+  }
+
+  /**
+   * T73: alias data of each proxy provider, fetched in parallel from the
+   * same raw `config.providers` answer (one read per connection). The
+   * provider key is read here and never leaves the bridge: only
+   * `{providerID, aliases}` for providers that answered is returned.
+   * Key rule (verified on 1.19.6): `options.apiKey` when non-empty text,
+   * else `provider.key`.
+   */
+  async modelAliases(): Promise<Array<{ providerID: string; aliases: ProviderAliases }>> {
+    let raw: unknown
+    try {
+      raw = await this.rawProvidersOnce()
+    } catch {
+      return []
+    }
+    const targets = aliasTargets(raw)
+    const results = await Promise.all(
+      targets.map(async (t) => {
+        try {
+          const aliases = await fetchAliases({ baseURL: t.baseURL, apiKey: t.apiKey })
+          return aliases ? { providerID: t.id, aliases } : undefined
+        } catch {
+          return undefined
+        }
+      }),
+    )
+    return results.filter((r): r is { providerID: string; aliases: ProviderAliases } => r !== undefined)
   }
 
   private rawProvidersPromise: Promise<unknown> | undefined

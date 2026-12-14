@@ -98,6 +98,12 @@ export function registerTestCommands(
       }
       return provider.controller.testWebviewMessage(msg as FromWebview)
     }),
+    // T73: the open/last model picker of the sidebar conversation — open
+    // (between show and hide), the typed text, its rows, the last
+    // modelAliases message really posted to its webview and its active model.
+    vscode.commands.registerCommand("opencodeChat._test.modelPicker", () => {
+      return provider.controller.modelPickerTestSnapshot()
+    }),
     // T61 (spec 25): estado das sugestões sem chave nem texto de prompt.
     vscode.commands.registerCommand("opencodeChat._test.completionsState", () => {
       if (!completions) throw new Error("As sugestões não estão registadas.")

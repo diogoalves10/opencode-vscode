@@ -704,6 +704,12 @@ pre.err { color: var(--vscode-errorForeground); }
    abaixo. O esforço vive na pílula seguinte (T41) e nunca trunca: o
    modelo encolhe primeiro, até ao mínimo da sua pílula. */
 .composer-model-name { flex-shrink: 0; max-width: 12ch; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* T73: modelo real atrás do alias — encolhe primeiro (o nome curto fica
+   legível a 270px); o texto completo vai no title/aria da pílula. */
+.composer-model-behind {
+  flex: 0 1 auto; min-width: 0; max-width: 20ch; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--vscode-descriptionForeground);
+}
 .composer-effort-label { flex: none; white-space: nowrap; }
 .composer-mode-icon { flex: none; flex-shrink: 0; font-weight: 700; }
 /* pílula do grafo (T45): logo a seguir à do esforço; nunca trunca a idade */

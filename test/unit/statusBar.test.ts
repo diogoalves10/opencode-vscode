@@ -22,6 +22,14 @@ test("statusBarText: modelo activo aparece quando pronto e quando a trabalhar", 
   assert.equal(statusBarText({ activity: "busy", modelID: "  " }), "$(sync~spin) OpenCode: a trabalhar")
 })
 
+test("statusBarTooltip (T73): modelo real atrás do alias só no tooltip", () => {
+  const tip = statusBarTooltip({ activity: "ready", modelID: "gateway/executor", aliasModel: "deepseek-v4.1-flash" })
+  assert.ok(tip.includes("Modelo: gateway/executor → deepseek-v4.1-flash"))
+  // O texto da barra fica curto, sem o modelo real.
+  assert.equal(statusBarText({ activity: "ready", modelID: "gateway/executor", aliasModel: "deepseek-v4.1-flash" }), "$(check) OpenCode · gateway/executor")
+  assert.ok(!statusBarTooltip({ activity: "ready", modelID: "gateway/executor", aliasModel: "  " }).includes("→"))
+})
+
 test("statusBarTooltip: diz o estado, o modelo e que o clique foca o chat", () => {
   const ready = statusBarTooltip({ activity: "ready", modelID: "gateway/executor" })
   assert.ok(ready.includes("servidor pronto"))

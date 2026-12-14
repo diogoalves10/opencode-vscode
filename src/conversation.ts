@@ -126,7 +126,11 @@ import {
 } from "./core/editorChanges"
 import { EditorChangesManager, type EditorChangeSnapshot } from "./editorDecorations"
 import { safeExternalUrl } from "./core/links"
+// T73: model picker grouping + proxy alias data (pure cores).
 import { parseModelID, resolveModelOptions } from "./core/model"
+import { aliasDetail, type ProviderAliases } from "./core/modelAliases"
+import { showModelPicker, type ModelPickerResult } from "./modelPicker"
+import type { ModelPickerRow } from "./core/modelPicker"
 import type { ServerActivity, StatusBarSnapshot } from "./core/statusBar"
 import {
   findModelOption,
@@ -361,6 +365,19 @@ import type {
 } from "./protocol"
 
 type MakeBridge = (baseUrl: string, password: string, directory: string) => IOpencodeBridge
+
+// T73: whether two alias snapshots differ (deep compare of the entries).
+function aliasDataChanged(
+  a: Map<string, ProviderAliases>,
+  b: Map<string, ProviderAliases>,
+): boolean {
+  if (a.size !== b.size) return true
+  for (const [providerID, data] of a) {
+    const other = b.get(providerID)
+    if (!other || JSON.stringify(data.entries) !== JSON.stringify(other.entries)) return true
+  }
+  return false
+}
 
 const DEFAULT_MODELS: ModelOption[] = [{ label: "executor · proxy", modelID: "gateway/executor" }]
 
@@ -862,6 +879,32 @@ export class ConversationController implements vscode.Disposable {
   }
   private get catalogPromise(): Promise<ProviderCatalog> | undefined {
     return this.runtime.catalogPromise
+  }
+  // T73: snapshot of the model picker of this conversation (test hook):
+  // the rows it holds, whether it is open, its typed text, and the last
+  // `modelAliases` message really posted to this webview (recorded in
+  // `postModelAliases`, never recomputed).
+  private pickerTestState: {
+    open: boolean
+    value: string
+    rows: ModelPickerRow[]
+  } = { open: false, value: "", rows: [] }
+  private lastPostedModelAliases: { modelID: string; model: string | null; detail: string }[] = []
+  /** Snapshot for `_test.modelPicker`: open/value/rows + recorded aliases + active model. */
+  modelPickerTestSnapshot(): {
+    open: boolean
+    value: string
+    rows: ModelPickerRow[]
+    aliases: { modelID: string; model: string | null; detail: string }[]
+    activeModelID: string | undefined
+  } {
+    return {
+      open: this.pickerTestState.open,
+      value: this.pickerTestState.value,
+      rows: this.pickerTestState.rows,
+      aliases: this.lastPostedModelAliases,
+      activeModelID: this.activeModelID,
+    }
   }
   /**
    * Barra de estado (T26): actividade do servidor e modelo do seletor
@@ -1574,7 +1617,14 @@ export class ConversationController implements vscode.Disposable {
 
   /** Fotografia para a barra de estado (T26): actividade e modelo desta conversa. */
   statusSnapshot(): StatusBarSnapshot {
-    return { activity: this.serverActivity, modelID: this.activeModelID }
+    // T73: the real model behind the active alias joins the tooltip only.
+    const active = this.activeModelID
+    const behind = active ? this.runtime.aliasBehindFor(active) : undefined
+    return {
+      activity: this.serverActivity,
+      modelID: this.activeModelID,
+      ...(behind ? { aliasModel: behind } : {}),
+    }
   }
 
   /** Foca o anfitrião desta conversa (a sidebar ou o separador dela). */
@@ -3762,6 +3812,8 @@ export class ConversationController implements vscode.Disposable {
       // mesma leitura em curso, para o `init` não sair com a lista provisória.
       if (!this.catalog) await this.loadProviderCatalog(this.bridge)
       this.post(this.initMessage())
+      // T73: the recreated webview relearns the alias data (pill).
+      this.postModelAliases()
       // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
       this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
       // Estilo de saída (T70): repõe o da sessão activa e a linha conhecida.
@@ -3826,6 +3878,8 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "error", message: errorMessage(err) })
     }
     this.post(this.initMessage())
+    // T73: the recreated webview relearns the alias data (pill).
+    this.postModelAliases()
     // Esforço do modelo inicial (T41): restaura o guardado desse modelo.
     this.postEffortChangedFor(this.activeModelID ?? this.modelOptions()[0].modelID)
     // Agentes da pílula (T52): a ligação acabou de nascer — lê a lista já
@@ -3889,6 +3943,19 @@ export class ConversationController implements vscode.Disposable {
   private postModels(): void {
     const models = this.modelOptions()
     this.post({ type: "models", models, defaultModelID: models[0].modelID })
+    // T73: the alias list is projected onto the (possibly new) model list.
+    this.postModelAliases()
+  }
+
+  // T73: alias data for the composer pill — replaces the previous list;
+  // an empty list clears it. Built from the runtime's last known aliases,
+  // restricted to models in the current list.
+  private postModelAliases(): void {
+    const msg = this.runtime.aliasesMessageFor(this.modelOptions())
+    // T73: record the last message really posted (test hook reads this,
+    // it does not recompute the alias list).
+    this.lastPostedModelAliases = msg.aliases
+    this.post(msg)
   }
 
   /**
@@ -6981,6 +7048,12 @@ export class ConversationController implements vscode.Disposable {
     return this.runtime.loadProviderCatalog()
   }
 
+  /** T73: alias data changed — repaint pill and status bar tooltip. */
+  onAliasesChanged(): void {
+    this.postModelAliases()
+    this.emitStatusBar()
+  }
+
   /** O catálogo chegou/chamou-se: repõe modelos e esforço do activo (T26/T41). */
   onCatalogLoaded(): void {
     this.logMissingConfiguredModels()
@@ -8397,6 +8470,9 @@ export class ConversationController implements vscode.Disposable {
     if (this.bridge && !this.catalog) await this.loadProviderCatalog(this.bridge)
     const models = this.modelOptions()
     if (args.trim()) {
+      // `/model <text>` (T73): the alias's real model name alone never
+      // selects the alias — an exact text hit on the real model is not a
+      // choice (keep the error), exactly as today.
       const found = findModelOption(models, args)
       if (!found) {
         this.post({ type: "error", message: `Modelo não encontrado: ${args.trim()}` })
@@ -8406,13 +8482,33 @@ export class ConversationController implements vscode.Disposable {
       this.post({ type: "modelChanged", modelID: found.modelID })
       return
     }
-    const pick = await vscode.window.showQuickPick(
-      models.map((m) => ({ label: m.label, description: m.modelID, modelID: m.modelID })),
-      { title: "Modelo", placeHolder: "Escolhe um modelo" },
-    )
+    // No-argument path (T73): grouped picker. Shown at once with the known
+    // data; the refresh runs in the background and never blocks the picker.
+    // Cancelling changes nothing.
+    this.pickerTestState = { open: true, value: "", rows: [] }
+    const pick: ModelPickerResult = await showModelPicker({
+      models,
+      providers: this.catalog?.providers,
+      aliases: this.runtime.aliasesByProvider(),
+      activeModelID: this.activeModelID ?? models[0]?.modelID,
+      refresh: () => this.runtime.refreshAliases(),
+      onRows: (rows) => {
+        this.pickerTestState.rows = rows
+      },
+      onOpen: () => {
+        this.pickerTestState.open = true
+      },
+      onValue: (value) => {
+        this.pickerTestState.value = value
+      },
+      onHide: () => {
+        this.pickerTestState.open = false
+      },
+    })
+    this.pickerTestState.open = false
     if (pick) {
-      this.setActiveModel(pick.modelID)
-      this.post({ type: "modelChanged", modelID: pick.modelID })
+      this.setActiveModel(pick)
+      this.post({ type: "modelChanged", modelID: pick })
     }
   }
 
@@ -10806,6 +10902,13 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
   /** Catálogo da ligação actual (`config.providers`), uma leitura por ligação. */
   catalog: ProviderCatalog | undefined
   catalogPromise: Promise<ProviderCatalog> | undefined
+  // T73: last known alias data of the current bridge (per provider), the
+  // in-flight refresh (shared) and its cache stamp. Cleared with the
+  // bridge in `disposeBridge`; a provider that stops answering loses its
+  // aliases (a stale "agora:" would be a lie).
+  private aliasData: Map<string, ProviderAliases> = new Map()
+  private aliasesInFlight: Promise<void> | undefined
+  private aliasesFetchedAt = 0
   /** Esforço guardado por modelo (T41), persistido no `workspaceState`. */
   effortByModel: Record<string, string>
   /** Marcadores por sessão (T50), persistidos no `workspaceState`. */
@@ -11546,6 +11649,8 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
       // já no arranque, para o primeiro `init` trazer a lista real.
       await this.loadProviderCatalog()
       if (gen !== this.generation || this.bridge !== created || this.disposed) return
+      // T73: alias data in the background — never awaited on connect.
+      void this.refreshAliases()
       for (const c of this.controllers.values()) {
         void c.postSlashCommands()
         // Agentes da pílula (T52): a mesma leitura por ligação, em fundo.
@@ -11632,6 +11737,82 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     }
   }
 
+  // ----- T73: proxy alias data (picker + pill + status bar) -----
+
+  /** Known alias data of the current bridge, per provider (T73). */
+  aliasesByProvider(): Map<string, ProviderAliases> {
+    return new Map(this.aliasData)
+  }
+
+  /** Real model behind one alias modelID, when known (T73 status bar/pill). */
+  aliasBehindFor(modelID: string): string | undefined {
+    const slash = modelID.indexOf("/")
+    if (slash <= 0) return undefined
+    const data = this.aliasData.get(modelID.slice(0, slash))
+    const entry = data?.entries.find((e) => e.name === modelID.slice(slash + 1))
+    return entry?.model ?? undefined
+  }
+
+  /** Webview alias message projected onto a model list (T73). */
+  aliasesMessageFor(models: readonly ModelOption[]): {
+    type: "modelAliases"
+    aliases: { modelID: string; model: string | null; detail: string }[]
+  } {
+    const listed = new Set(models.map((m) => m.modelID))
+    const aliases: { modelID: string; model: string | null; detail: string }[] = []
+    for (const [providerID, data] of this.aliasData) {
+      for (const entry of data.entries) {
+        const modelID = `${providerID}/${entry.name}`
+        if (!listed.has(modelID)) continue
+        aliases.push({ modelID, model: entry.model, detail: aliasDetail(entry) })
+      }
+    }
+    return { type: "modelAliases", aliases }
+  }
+
+  /**
+   * Refresh the alias data in the background (T73): shares one request in
+   * flight, uses a 10 s cache, and drops an answer that arrives after the
+   * bridge changed. A provider that stops answering loses its aliases.
+   * When the data changes, every controller is told (webview message +
+   * status bar repaint). Never awaited by any send path.
+   */
+  refreshAliases(): Promise<Map<string, ProviderAliases>> {
+    const bridge = this.bridge
+    if (!bridge?.modelAliases) return Promise.resolve(new Map(this.aliasData))
+    const now = Date.now()
+    if (this.aliasesInFlight) return this.aliasesInFlight.then(() => new Map(this.aliasData))
+    if (now - this.aliasesFetchedAt < 10_000 && this.aliasesFetchedAt > 0) {
+      return Promise.resolve(new Map(this.aliasData))
+    }
+    const fetchAliases = bridge.modelAliases!
+    const run = (async (): Promise<void> => {
+      let fresh: Array<{ providerID: string; aliases: ProviderAliases }>
+      try {
+        fresh = await fetchAliases.call(bridge)
+      } catch {
+        fresh = []
+      }
+      // Late answer after a bridge change: drop it.
+      if (this.bridge !== bridge) return
+      this.aliasesFetchedAt = Date.now()
+      const next = new Map<string, ProviderAliases>()
+      for (const item of fresh) next.set(item.providerID, item.aliases)
+      const changed = aliasDataChanged(this.aliasData, next)
+      this.aliasData = next
+      if (changed) {
+        for (const c of this.controllers.values()) c.onAliasesChanged()
+      }
+    })()
+    const tracked = run.finally(() => {
+      // Clear only our own request: disposeBridge may have dropped us and a
+      // new connection may already have started its own refresh.
+      if (this.aliasesInFlight === tracked) this.aliasesInFlight = undefined
+    })
+    this.aliasesInFlight = tracked
+    return tracked.then(() => new Map(this.aliasData))
+  }
+
   /**
    * Modelo activo da conversa principal (T61): o fallback de baseURL das
    * sugestões sai do provider deste modelo. `undefined` enquanto nenhuma
@@ -11686,6 +11867,16 @@ export class ChatRuntime implements vscode.TextDocumentContentProvider, vscode.D
     this.bridge = undefined
     this.catalog = undefined
     this.catalogPromise = undefined
+    // T73: alias data of the previous connection goes with the bridge. The
+    // controllers are told, so the pill/tooltip do not keep the old model
+    // while (or if) the reconnection fails.
+    const hadAliases = this.aliasData.size > 0
+    this.aliasData = new Map()
+    this.aliasesFetchedAt = 0
+    this.aliasesInFlight = undefined
+    if (hadAliases) {
+      for (const c of [...this.controllers.values()]) c.onAliasesChanged()
+    }
     for (const c of [...this.controllers.values()]) c.onBridgeLost()
   }
 

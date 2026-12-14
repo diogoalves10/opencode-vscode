@@ -11,6 +11,9 @@ export type ServerActivity = "off" | "starting" | "ready" | "busy" | "reconnecti
 export interface StatusBarSnapshot {
   activity: ServerActivity
   modelID?: string
+  // T73: real model behind the active alias, when known (tooltip only;
+  // the bar text stays short).
+  aliasModel?: string
 }
 
 /** Texto curto da barra; o modelo activo entra quando pronto/a trabalhar e é conhecido. */
@@ -48,7 +51,10 @@ export function statusBarTooltip(snapshot: StatusBarSnapshot): string {
               ? "OpenCode: erro (ver o chat ou reiniciar o servidor)"
               : "OpenCode: servidor desligado",
   ]
-  if (model) lines.push(`Modelo: ${model}`)
+  if (model) {
+    const behind = snapshot.aliasModel?.trim()
+    lines.push(behind ? `Modelo: ${model} → ${behind}` : `Modelo: ${model}`)
+  }
   lines.push("Clica para focar o chat do OpenCode.")
   return lines.join("\n")
 }

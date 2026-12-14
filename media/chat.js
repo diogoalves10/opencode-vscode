@@ -203,6 +203,10 @@
     // Imagens (T51): anexadas à próxima mensagem, ainda a ser lidas, e envio à espera delas.
     images: 0,
     imagesReading: 0,
+    // T73: modelo real atrás de cada alias, por modelID (vem da extensão em
+    // `modelAliases`, substitui o anterior; vazia limpa). Só se pinta a
+    // pílula do modelo — nome curto + "→ real" que encolhe primeiro.
+    modelAliases: {},
     sendAfterImages: false,
     // Entrega escolhida para o envio à espera de imagens lidas (T55): a
     // mesma de `send(delivery)`, guardada para o `send()` que corre quando a
@@ -1887,11 +1891,14 @@
     renderAgentsPop()
   })
   const modelNameEl = h("span", "composer-model-name")
+  // T73: modelo real atrás do alias ("→ deepseek-v4.1-flash"); encolhe
+  // primeiro (CSS) e esconde-se sem alias — o nome curto fica legível.
+  const modelBehindEl = h("span", "composer-model-behind hidden")
   const modelPill = h("button", "composer-pill composer-model-pill")
   modelPill.type = "button"
   modelPill.title = "Escolher o modelo"
   modelPill.setAttribute("aria-label", "Modelo. Escolher modelo")
-  modelPill.append(h("span", "composer-pill-prefix", "Modelo:"), modelNameEl)
+  modelPill.append(h("span", "composer-pill-prefix", "Modelo:"), modelNameEl, modelBehindEl)
   modelPill.addEventListener("click", () => post({ type: "pickModel" }))
   // Pílula do esforço (T41): mostra a variante guardada do modelo activo
   // (`⚡ high`) ou `Padrão`; esconde-se quando o modelo não tem variantes.
@@ -2191,10 +2198,27 @@
     const option = S.models.find((o) => o && o.modelID === S.model)
     const pill = option ? { name: shortModelName(option.modelID) } : { name: shortModelName(S.model) }
     modelNameEl.textContent = pill.name || S.model || ""
-    modelPill.setAttribute(
-      "aria-label",
-      "Modelo: " + (S.model || "não escolhido") + ". Escolher modelo",
-    )
+    // T73: modelo real atrás do alias activo (só texto, via textContent);
+    // o span "→ real" encolhe primeiro e o title/aria carregam o texto
+    // completo. Sem alias, a pílula fica como antes.
+    const aliasInfo = S.model && S.modelAliases ? S.modelAliases[S.model] : undefined
+    const behind = aliasInfo && typeof aliasInfo.model === "string" && aliasInfo.model ? aliasInfo.model : ""
+    if (behind) {
+      modelBehindEl.textContent = "→ " + behind
+      modelBehindEl.classList.remove("hidden")
+    } else {
+      modelBehindEl.textContent = ""
+      modelBehindEl.classList.add("hidden")
+    }
+    const fullName = S.model || "não escolhido"
+    const detailText = aliasInfo && typeof aliasInfo.detail === "string" ? aliasInfo.detail.trim() : ""
+    const pillTitle = behind
+      ? "Modelo: " + fullName + " → " + behind + (detailText ? ". " + detailText : "") + ". Escolher modelo"
+      : detailText
+        ? "Modelo: " + fullName + ". " + detailText + ". Escolher modelo"
+        : "Modelo: " + fullName + ". Escolher modelo"
+    modelPill.title = pillTitle
+    modelPill.setAttribute("aria-label", pillTitle)
     // Pílula do esforço (T41): logo a seguir à do modelo e no único lugar
     // onde o esforço aparece na barra; esconde-se (e fecha o menu) quando o
     // modelo activo não oferece variantes.
@@ -6271,6 +6295,24 @@
         // Lista recalculada (T26): só o seletor muda, o resto fica como está.
         applyModels(m.models, m.defaultModelID)
         break
+      case "modelAliases": {
+        // T73: modelo real atrás de cada alias (substitui; vazia limpa).
+        // Só se pinta a pílula do modelo, por textContent.
+        const byID = {}
+        if (Array.isArray(m.aliases)) {
+          for (const a of m.aliases) {
+            if (a && typeof a.modelID === "string" && a.modelID) {
+              byID[a.modelID] = {
+                model: typeof a.model === "string" && a.model ? a.model : null,
+                detail: typeof a.detail === "string" ? a.detail : "",
+              }
+            }
+          }
+        }
+        S.modelAliases = byID
+        renderComposerBar()
+        break
+      }
       case "status":
         setStatus(m.state, m.message)
         break

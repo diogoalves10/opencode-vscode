@@ -1290,6 +1290,11 @@ export type ToWebview =
    * dictation, shown in the chat by the webview.
    */
   | { type: "dictationState"; recording: boolean; error?: string }
+  // T73: proxy alias data for the composer model pill (real model behind
+  // each alias). `modelID` is "provider/alias", only for models in the
+  // model list; `detail` is the same text as the picker detail. Replaces
+  // the previous list; an empty list clears it. No key, no URL.
+  | { type: "modelAliases"; aliases: { modelID: string; model: string | null; detail: string }[] }
   /**
    * Dictated text finished (T71): the webview inserts it at the
    * composer caret (never replacing, never sending automatically).
