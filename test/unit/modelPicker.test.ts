@@ -55,9 +55,8 @@ test("buildModelPicker com endpoint: grupos por ordem, agora: e detalhe", () => 
   })
   assert.deepEqual(separators(rows), [
     "Proxy de teste · por finalidade",
-    "Proxy de teste · modelos por nome exato",
-    "OpenCode Go (direto)",
-    "Outro",
+    "Mais capazes · índice 40 ou mais",
+    "Sem avaliação · Outro",
   ])
   const models = modelRows(rows)
   // Every model appears exactly once.
@@ -85,19 +84,19 @@ test("buildModelPicker com endpoint: grupos por ordem, agora: e detalhe", () => 
   assert.equal(planner.description, "agora: muse-ember · fakeproxy/planner")
   assert.equal(planner.detail, "Planear e analisar")
   const step = models.find((m) => m.modelID === "fakeproxy/step-5")!
-  assert.equal(step.description, "fakeproxy/step-5")
+  assert.equal(step.description, "fakeproxy/step-5 · índice 40")
   assert.equal(step.detail, undefined)
   const go = models.find((m) => m.modelID === "opencode-go/minimax-m4")!
-  assert.equal(go.description, "opencode-go/minimax-m4")
+  assert.equal(go.description, "opencode-go/minimax-m4 · índice 47")
 })
 
 test("buildModelPicker sem endpoint: fallback só com pelo menos dois nomes-tier", () => {
   const rows = buildModelPicker({ models: baseModels, providers: baseProviders, aliases: undefined })
   assert.deepEqual(separators(rows), [
     "Proxy de teste · por finalidade",
-    "Proxy de teste · modelos por nome exato",
-    "OpenCode Go (direto)",
-    "Outro",
+    "Mais capazes · índice 40 ou mais",
+    "Sem avaliação · Proxy de teste",
+    "Sem avaliação · Outro",
   ])
   const models = modelRows(rows)
   const aliasGroup = models.slice(0, 5).map((m) => m.modelID)
@@ -120,7 +119,7 @@ test("buildModelPicker: um só modelo chamado fast não é alias (fallback)", ()
     models: [opt("outro/fast"), opt("outro/modelo-x")],
     providers: [{ id: "outro", name: "Outro" }],
   })
-  assert.deepEqual(separators(rows), ["Outro"])
+  assert.deepEqual(separators(rows), ["Sem avaliação · Outro"])
   assert.deepEqual(modelRows(rows).map((m) => m.modelID), ["outro/fast", "outro/modelo-x"])
 })
 
@@ -129,7 +128,7 @@ test("buildModelPicker: opencode-go nunca usa o fallback de aliases", () => {
     models: [opt("opencode-go/planner"), opt("opencode-go/executor"), opt("opencode-go/fast")],
     providers: baseProviders,
   })
-  assert.deepEqual(separators(rows), ["OpenCode Go (direto)"])
+  assert.deepEqual(separators(rows), ["Sem avaliação · OpenCode Go"])
 })
 
 test("buildModelPicker: alias do endpoint que o provider não oferece não aparece", () => {
@@ -151,7 +150,7 @@ test("buildModelPicker: alias do endpoint que o provider não oferece não apare
   assert.ok(!ids.some((id) => id.includes("fantasma")))
   assert.deepEqual(separators(rows), [
     "Proxy de teste · por finalidade",
-    "Proxy de teste · modelos por nome exato",
+    "Mais capazes · índice 40 ou mais",
   ])
 })
 
@@ -167,9 +166,9 @@ test("buildModelPicker: dois proxies, cada um com os seus dois grupos", () => {
   })
   assert.deepEqual(separators(rows), [
     "Proxy de teste · por finalidade",
-    "Proxy de teste · modelos por nome exato",
     "Outro · por finalidade",
-    "Outro · modelos por nome exato",
+    "Mais capazes · índice 40 ou mais",
+    "Sem avaliação · Outro",
   ])
   const models = modelRows(rows)
   assert.equal(models.find((m) => m.modelID === "outro/planner")!.description, "agora: real-b · outro/planner")
@@ -218,8 +217,42 @@ test("buildModelPicker: opencode-go e outro antes do proxy na lista ficam depois
   })
   assert.deepEqual(separators(rows), [
     "Proxy de teste · por finalidade",
-    "Proxy de teste · modelos por nome exato",
-    "OpenCode Go (direto)",
-    "Outro",
+    "Mais capazes · índice 40 ou mais",
+    "Sem avaliação · Outro",
   ])
+})
+
+test("buildModelPicker: capacidade por índice, entre providers, e o resto por provider", () => {
+  const rows = buildModelPicker({
+    models: [
+      opt("opencode/deepseek-v4.1-flash-free"),
+      opt("opencode/big-pickle"),
+      opt("opencode-go/gpt-6-luna"),
+      opt("opencode-go/step-5"),
+      opt("opencode-go/mimo-v2.6-pro"),
+      opt("opencode-go/hy4"),
+      opt("opencode-go/kimi-k3.1-pro"),
+      opt("opencode-go/constructor"),
+    ],
+    providers: [{ id: "opencode", name: "OpenCode Zen" }, { id: "opencode-go", name: "OpenCode Go" }],
+    activeModelID: "opencode-go/step-5",
+  })
+  assert.deepEqual(
+    rows.map((r) => (r.kind === "separator" ? `# ${r.label}` : r.description)),
+    [
+      "# Mais capazes · índice 40 ou mais",
+      "opencode-go/kimi-k3.1-pro · índice 47",
+      "opencode-go/step-5 · índice 40 · atual",
+      "# Capacidade média · índice 30 a 39",
+      "opencode/deepseek-v4.1-flash-free · índice 32",
+      "opencode-go/mimo-v2.6-pro · índice 30",
+      "# Mais simples · índice abaixo de 30",
+      "opencode-go/gpt-6-luna · índice 28",
+      "# Sem avaliação · OpenCode Zen",
+      "opencode/big-pickle",
+      "# Sem avaliação · OpenCode Go",
+      "opencode-go/hy4",
+      "opencode-go/constructor",
+    ],
+  )
 })

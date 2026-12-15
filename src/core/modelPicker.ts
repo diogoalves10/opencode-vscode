@@ -1,7 +1,7 @@
 /**
  * Pure grouping for the model picker (T73): alias models of a proxy first
- * (by purpose), then the proxy's models by exact name, then OpenCode Go,
- * then one group per other provider. No vscode import: the rows returned
+ * (by purpose), then every other model by capability (`modelRating.ts`),
+ * then the unrated ones by provider. No vscode import: the rows returned
  * here are plain data; `src/modelPicker.ts` turns them into a QuickPick.
  *
  * An alias of a provider P is a model whose short id is listed in P's alias
@@ -15,6 +15,7 @@
 import type { ModelOption } from "../protocol"
 import { aliasDetail, breakCodicon, type ModelAliasEntry, type ProviderAliases } from "./modelAliases.ts"
 import { shortModelName } from "./composerBar.ts"
+import { CAPABILITY_GROUPS, capabilityIndex } from "./modelRating.ts"
 
 /** Alias data per provider id (only providers that answered). */
 export type AliasesByProvider = Record<string, ProviderAliases | undefined> | Map<string, ProviderAliases | undefined>
@@ -95,15 +96,17 @@ export function aliasEntryOf(
 
 /**
  * Description of one picker row: `agora: <real> · <modelID>` for a known
- * alias (when there is a real model), else the modelID; the active model
- * ends with ` · atual`.
+ * alias (when there is a real model), else the modelID, with the capability
+ * index when there is one; the active model ends with ` · atual`.
  */
 export function modelDescription(
   modelID: string,
   entry: ModelAliasEntry | undefined,
   active: boolean,
+  index?: number,
 ): string {
-  const head = entry && entry.model ? `agora: ${entry.model} · ${modelID}` : modelID
+  const base = entry && entry.model ? `agora: ${entry.model} · ${modelID}` : modelID
+  const head = index === undefined ? base : `${base} · índice ${index}`
   return active ? `${head} · atual` : head
 }
 
@@ -133,33 +136,31 @@ export function buildModelPicker(input: {
   const shortIDsOf = (pid: string): Set<string> =>
     new Set((byProvider.get(pid) ?? []).map((m) => shortModelName(m.modelID)))
 
-  const pushModel = (m: ModelOption, entry: ModelAliasEntry | undefined, detail: string | undefined): void => {
+  const pushModel = (m: ModelOption, entry: ModelAliasEntry | undefined, detail: string | undefined, index: number | undefined): void => {
     const active = m.modelID === activeModelID
     const label = `${active ? "$(check) " : ""}${breakCodicon(cleanLabel(m.label) || m.modelID)}`
     rows.push({
       kind: "model",
       modelID: m.modelID,
       label,
-      description: breakCodicon(modelDescription(m.modelID, entry, active)),
+      description: breakCodicon(modelDescription(m.modelID, entry, active, index)),
       ...(detail ? { detail: breakCodicon(detail) } : {}),
       active,
     })
   }
 
-  const emitGroup = (label: string, items: Array<{ m: ModelOption; entry: ModelAliasEntry | undefined; detail?: string }>): void => {
+  const emitGroup = (label: string, items: Array<{ m: ModelOption; entry: ModelAliasEntry | undefined; detail?: string; index?: number }>): void => {
     if (items.length === 0) return
     rows.push({ kind: "separator", label: breakCodicon(label) })
-    for (const item of items) pushModel(item.m, item.entry, item.detail)
+    for (const item of items) pushModel(item.m, item.entry, item.detail, item.index)
   }
 
   // Group order: every proxy — a provider with at least one model in its
-  // alias group — first, in list order (`<name> · por finalidade`, then
-  // `<name> · modelos por nome exato`); then `opencode-go` direct; then one
-  // plainly-labelled group per remaining provider, also in list order.
+  // alias group — first, in list order (`<name> · por finalidade`); then the
+  // capability groups; then `Sem avaliação · <name>` per provider.
   interface ProviderGroup {
     pid: string
     name: string
-    list: ModelOption[]
     aliasModels: ModelOption[]
     rest: ModelOption[]
     entryOf: (m: ModelOption) => ModelAliasEntry | undefined
@@ -181,7 +182,7 @@ export function buildModelPicker(input: {
       const short = shortModelName(m.modelID)
       return data?.entries.find((e) => e.name === short)
     }
-    groups.push({ pid, name, list, aliasModels, rest, entryOf })
+    groups.push({ pid, name, aliasModels, rest, entryOf })
   }
 
   const emitProxy = (g: ProviderGroup): void => {
@@ -208,17 +209,25 @@ export function buildModelPicker(input: {
         return { m, entry, detail: entry ? aliasDetail(entry) || undefined : undefined }
       }),
     )
-    emitGroup(`${g.name} · modelos por nome exato`, g.rest.map((m) => ({ m, entry: g.entryOf(m) })))
   }
 
-  for (const g of groups) {
-    if (g.pid !== "opencode-go" && g.aliasModels.length > 0) emitProxy(g)
+  for (const g of groups) if (g.aliasModels.length > 0) emitProxy(g)
+
+  // Every other model, whatever its provider (the row shows it): rated ones
+  // by capability, strongest first (ties keep list order); the rest by provider.
+  const rated = groups
+    .flatMap((g) => g.rest)
+    .map((m) => ({ m, entry: undefined, index: capabilityIndex(shortModelName(m.modelID)) }))
+    .filter((r): r is typeof r & { index: number } => r.index !== undefined)
+    .sort((a, b) => b.index - a.index)
+  let max = Infinity
+  for (const group of CAPABILITY_GROUPS) {
+    emitGroup(group.label, rated.filter((r) => r.index >= group.min && r.index < max))
+    max = group.min
   }
-  const go = groups.find((g) => g.pid === "opencode-go")
-  if (go) emitGroup("OpenCode Go (direto)", go.list.map((m) => ({ m, entry: undefined })))
   for (const g of groups) {
-    if (g.pid === "opencode-go" || g.aliasModels.length > 0) continue
-    emitGroup(g.name, g.list.map((m) => ({ m, entry: g.entryOf(m) })))
+    const unrated = g.rest.filter((m) => capabilityIndex(shortModelName(m.modelID)) === undefined)
+    emitGroup(`Sem avaliação · ${g.name}`, unrated.map((m) => ({ m, entry: undefined })))
   }
   return rows
 }

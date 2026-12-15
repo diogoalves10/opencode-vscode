@@ -220,14 +220,12 @@ async function run() {
       const seps = separators(state);
       // Full relative order the suite controls, by index positions (the
       // user's global config may add other providers between them):
-      // proxy groups < OpenCode Go (when present) < Outro (plain label).
+      // proxy aliases < capability groups < unrated models by provider.
       const iProxy = seps.indexOf("Proxy de teste · por finalidade");
-      const iExact = seps.indexOf("Proxy de teste · modelos por nome exato");
-      const iGo = seps.indexOf("OpenCode Go (direto)");
-      const iOutro = seps.indexOf("Outro");
-      assert.ok(iProxy >= 0 && iExact > iProxy, seps.join(" | "));
-      if (iGo >= 0) assert.ok(iGo > iExact, seps.join(" | "));
-      assert.ok(iOutro > iExact && (iGo < 0 || iOutro > iGo), seps.join(" | "));
+      const iTop = seps.indexOf("Mais capazes · índice 40 ou mais");
+      const iOutro = seps.indexOf("Sem avaliação · Outro");
+      assert.ok(iProxy >= 0 && iTop > iProxy, seps.join(" | "));
+      assert.ok(iOutro > iTop, seps.join(" | "));
       const executor = modelRows(state).find((m) => m.modelID === "fakeproxy/executor");
       assert.ok(executor, "executor em falta");
       assert.ok(executor.description.includes("agora: real-executor-um-bem-longo"), executor.description);
@@ -342,7 +340,7 @@ async function run() {
       );
       const after = await pickerState();
       assert.ok(separators(after).includes("Proxy de teste · por finalidade"), "os grupos mantêm-se após o timeout");
-      assert.ok(separators(after).includes("Proxy de teste · modelos por nome exato"), "os grupos mantêm-se após o timeout");
+      assert.ok(separators(after).includes("Mais capazes · índice 40 ou mais"), "os grupos mantêm-se após o timeout");
     } finally {
       await closePicker(done);
       proxy.hang = false;
